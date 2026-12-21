@@ -704,6 +704,7 @@ dependencies = [
  "nitpick-fmt",
  "nitpick-hir",
  "nitpick-limits",
+ "nitpick-oracle",
  "nitpick-proto",
  "nitpick-syntax",
  "serde",

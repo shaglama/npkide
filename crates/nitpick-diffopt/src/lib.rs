@@ -48,6 +48,47 @@ pub fn compare_leg_outcomes(
     }
 }
 
+/// How long one LLVM tool may run before the comparison gives up on it.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs one build tool and turns a failure into an error that says which tool
+/// failed and what it printed, so the Diff pane can show the cause.
+async fn run_tool(tool: &str, command: &mut Command) -> ProtoResult<()> {
+    let failed = |detail: String| NitpickProtoError::OracleExecFailed { detail };
+    let run = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let output = tokio::time::timeout(TOOL_TIMEOUT, run)
+        .await
+        .map_err(|_| failed(format!("{tool} timed out after {}s", TOOL_TIMEOUT.as_secs())))?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                failed(format!(
+                    "{tool} not found on PATH (install LLVM 20; `nitpickd --doctor` lists what is missing)"
+                ))
+            } else {
+                failed(format!("failed to run {tool}: {e}"))
+            }
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let said: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .collect();
+    Err(failed(if said.is_empty() {
+        format!("{tool} failed ({})", output.status)
+    } else {
+        format!("{tool} failed ({}): {}", output.status, said.join(" | "))
+    }))
+}
+
 #[derive(Debug, Clone)]
 pub struct DiffOptRunnerService {
     npkc_path: Option<PathBuf>,
@@ -78,21 +119,15 @@ impl DiffOptRunnerService {
     ) -> ProtoResult<(OptLegOutcome, String)> {
         let ir_out = if label == "-O2" {
             let opt_ll = work_dir.join("opt.ll");
-            let status = Command::new("opt")
-                .args(["-O2", "-S"])
-                .arg(ll_path)
-                .arg("-o")
-                .arg(&opt_ll)
-                .status()
-                .await
-                .map_err(|e| NitpickProtoError::OracleExecFailed {
-                    detail: format!("failed to run opt: {e}"),
-                })?;
-            if !status.success() {
-                return Err(NitpickProtoError::OracleExecFailed {
-                    detail: "opt -O2 failed".to_owned(),
-                });
-            }
+            run_tool(
+                "opt -O2",
+                Command::new("opt")
+                    .args(["-O2", "-S"])
+                    .arg(ll_path)
+                    .arg("-o")
+                    .arg(&opt_ll),
+            )
+            .await?;
             opt_ll
         } else {
             ll_path.to_path_buf()
@@ -103,38 +138,25 @@ impl DiffOptRunnerService {
         let bin_path = work_dir.join(format!("prog_{label}"));
         let llc_opt = if label == "-O2" { "-O2" } else { "-O0" };
 
-        let llc_status = Command::new("llc")
-            .args([llc_opt, "-filetype=obj", "-relocation-model=static"])
-            .arg(&ir_out)
-            .arg("-o")
-            .arg(&obj_path)
-            .status()
-            .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("failed to run llc: {e}"),
-            })?;
-        if !llc_status.success() {
-            return Err(NitpickProtoError::OracleExecFailed {
-                detail: format!("llc {llc_opt} failed"),
-            });
-        }
-
-        let link_status = Command::new("ld.lld")
-            .arg("-static")
-            .arg(&obj_path)
-            .arg(&self.npkrt_obj)
-            .arg("-o")
-            .arg(&bin_path)
-            .status()
-            .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("failed to run ld.lld: {e}"),
-            })?;
-        if !link_status.success() {
-            return Err(NitpickProtoError::OracleExecFailed {
-                detail: format!("ld.lld failed for {label}"),
-            });
-        }
+        run_tool(
+            &format!("llc {llc_opt}"),
+            Command::new("llc")
+                .args([llc_opt, "-filetype=obj", "-relocation-model=static"])
+                .arg(&ir_out)
+                .arg("-o")
+                .arg(&obj_path),
+        )
+        .await?;
+        run_tool(
+            &format!("ld.lld ({label} leg)"),
+            Command::new("ld.lld")
+                .arg("-static")
+                .arg(&obj_path)
+                .arg(&self.npkrt_obj)
+                .arg("-o")
+                .arg(&bin_path),
+        )
+        .await?;
 
         let output = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
@@ -220,6 +242,30 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tool_failures_name_the_tool_and_its_message() {
+        let said =
+            |outcome: ProtoResult<()>| outcome.err().map(|e| e.to_string()).unwrap_or_default();
+        let missing = said(
+            run_tool(
+                "no-such-llvm-tool",
+                &mut Command::new("no-such-llvm-tool-xyz"),
+            )
+            .await,
+        );
+        assert!(
+            missing.contains("no-such-llvm-tool not found on PATH"),
+            "{missing}"
+        );
+        if cfg!(unix) {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", "echo 'bad input: line 3' >&2; exit 4"]);
+            let failed = said(run_tool("llc -O0", &mut sh).await);
+            assert!(failed.contains("llc -O0 failed"), "{failed}");
+            assert!(failed.contains("bad input: line 3"), "{failed}");
+        }
+    }
 
     #[test]
     fn detects_planted_divergence() {

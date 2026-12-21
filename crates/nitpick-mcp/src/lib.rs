@@ -2,6 +2,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod auth;
+pub mod catalog;
 pub mod tools;
 pub mod transport;
 

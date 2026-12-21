@@ -1,7 +1,7 @@
 {
   "name": "nitpick-vscode",
   "displayName": "Nitpick (Anvil Language Support)",
-  "description": "Nitpick syntax highlighting, completions, document symbols, quick fixes and formatting with nitpickd",
+  "description": "Nitpick syntax highlighting, compiler diagnostics, go to definition, completions, document symbols, quick fixes and formatting with nitpickd",
   "version": "0.0.2",
   "publisher": "alternative-intelligence-cp",
   "license": "AGPL-3.0-only",
@@ -42,6 +42,10 @@
       {
         "command": "nitpick.showFailsafe",
         "title": "Nitpick: Inspect Failsafe Source"
+      },
+      {
+        "command": "nitpick.restartServer",
+        "title": "Nitpick: Restart Language Server"
       }
     ],
     "configuration": {
@@ -52,6 +56,11 @@
           "default": "nitpickd",
           "scope": "machine",
           "description": "Path to the nitpickd executable."
+        },
+        "nitpick.compilerDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compile the file with npkc when it is opened or saved and show the compiler's diagnostics. Needs npkc on PATH and an open folder."
         }
       }
     }

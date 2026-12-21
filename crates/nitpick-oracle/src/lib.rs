@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
@@ -14,6 +16,66 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::CompilerOraclePort;
+
+/// How long one compiler run may take: `NITPICK_NPKC_TIMEOUT_SECS`, else two minutes.
+fn compiler_deadline() -> Duration {
+    let secs = env::var("NITPICK_NPKC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
+/// Runs a command to completion or kills it at the deadline. `None` means it
+/// was killed. Output is drained on threads so a full pipe cannot stall the child.
+fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    Ok(status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
 
 pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
     let p = Path::new(rel_path);
@@ -353,10 +415,16 @@ impl NpkcOracle {
             cmd.arg("--extra-picky=no-wildx");
         }
 
-        let output = cmd
-            .output()
+        let deadline = compiler_deadline();
+        let output = run_with_deadline(&mut cmd, deadline)
             .map_err(|e| NitpickProtoError::OracleExecFailed {
                 detail: format!("failed to spawn {}: {e}", npkc.display()),
+            })?
+            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+                detail: format!(
+                    "npkc did not finish within {}s and was stopped (set NITPICK_NPKC_TIMEOUT_SECS to allow longer)",
+                    deadline.as_secs()
+                ),
             })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let mut diagnostics = parse_stderr_diagnostics(&stderr);
@@ -427,6 +495,25 @@ impl CompilerOraclePort for NpkcOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_command_is_stopped_at_the_deadline() -> std::io::Result<()> {
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let done = run_with_deadline(&mut quick, Duration::from_secs(20))?;
+        let done = done.ok_or_else(|| std::io::Error::other("stopped early"))?;
+        assert_eq!(done.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&done.stdout), "out\n");
+        assert_eq!(String::from_utf8_lossy(&done.stderr), "err\n");
+
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        assert!(run_with_deadline(&mut hung, Duration::from_millis(150))?.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        Ok(())
+    }
 
     #[test]
     fn parses_real_stderr_and_reach_samples() {

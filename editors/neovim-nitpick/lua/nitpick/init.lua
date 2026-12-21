@@ -11,6 +11,9 @@ function M.setup(opts)
         name = "nitpickd",
         cmd = opts.cmd or { "nitpickd", "--lsp" },
         root_dir = vim.fs.root(path, { "nitpick.toml", ".git" }) or vim.fs.dirname(path),
+        -- Compiler diagnostics on open and save; `compiler_diagnostics = false` keeps
+        -- the server to lexical checks.
+        init_options = { compilerDiagnostics = opts.compiler_diagnostics ~= false },
       }, { bufnr = ev.buf })
     end,
   })

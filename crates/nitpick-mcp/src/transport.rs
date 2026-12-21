@@ -230,7 +230,7 @@ async fn handle_mcp_post(
         "prompts/list" => Ok(list_prompts_payload()),
         "prompts/get" => {
             let pn = params.get("name").and_then(Value::as_str).unwrap_or("");
-            get_prompt(pn)
+            get_prompt(pn, params.get("arguments").unwrap_or(&Value::Null))
         }
         _ => Err((-32601, format!("method not found: `{method}`"))),
     };
@@ -644,11 +644,13 @@ async fn api_diffopt(State(state): State<AppState>, Json(req): Json<DiffOptReq>)
         .run_dual_leg(&full.display().to_string(), &[], 5_000)
         .await
     {
-        Ok(rep) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(rep).unwrap_or_default()),
-        )
-            .into_response(),
+        Ok(rep) => {
+            // Keep the result where a connected agent can read it too.
+            let mut report = serde_json::to_value(rep).unwrap_or_default();
+            report["relPath"] = json!(req.rel_path);
+            state.wb.set_pane_snapshot("diffopt", report.clone());
+            (StatusCode::OK, Json(report)).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
