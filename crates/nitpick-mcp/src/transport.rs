@@ -1151,10 +1151,32 @@ async fn api_trap(State(state): State<AppState>, Json(req): Json<SavedRunReq>) -
         Ok(full) => full,
         Err(err) => return err.into_response(),
     };
-    match nitpick_dap::trap::trap_backtrace(&full.display().to_string(), &req.args).await {
+    let no_wildx = match no_wildx_setting(&state).await {
+        Ok(on) => on,
+        Err(err) => return err.into_response(),
+    };
+    match nitpick_dap::trap::trap_backtrace(&full.display().to_string(), &req.args, no_wildx).await
+    {
         Ok(report) => Json(report).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
+}
+
+/// The user's `extra_picky_no_wildx` refusal, read fresh for each run so
+/// that Compare and Trace refuse what Analyze refuses.
+async fn no_wildx_setting(state: &AppState) -> Result<bool, (StatusCode, Json<Value>)> {
+    let root = state.wb.workspace_root().display().to_string();
+    state
+        .manifest
+        .load_ide_config(&root)
+        .await
+        .map(|cfg| cfg.toolchain.extra_picky_no_wildx)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+        })
 }
 
 async fn api_diffopt(State(state): State<AppState>, Json(req): Json<SavedRunReq>) -> Response {
@@ -1162,8 +1184,15 @@ async fn api_diffopt(State(state): State<AppState>, Json(req): Json<SavedRunReq>
         Ok(full) => full,
         Err(err) => return err.into_response(),
     };
+    let no_wildx = match no_wildx_setting(&state).await {
+        Ok(on) => on,
+        Err(err) => return err.into_response(),
+    };
     match state
         .diffopt
+        .as_ref()
+        .clone()
+        .with_no_wildx(no_wildx)
         .run_dual_leg(&full.display().to_string(), &req.args, 5_000)
         .await
     {

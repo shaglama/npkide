@@ -102,11 +102,19 @@ fn main() -> ExitCode {
                 }
             }
             let program_args = args.get(split + 1..).unwrap_or(&[]);
+            // The user's `no-wildx` refusal holds here as it does in Analyze.
+            let no_wildx = match nitpick_hir::user_toolchain_config() {
+                Ok(toolchain) => toolchain.is_some_and(|t| t.extra_picky_no_wildx),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(2);
+                }
+            };
             let report = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
-                .and_then(|runtime| runtime.block_on(trap_backtrace(path, program_args)));
+                .and_then(|runtime| runtime.block_on(trap_backtrace(path, program_args, no_wildx)));
             match report {
                 Ok(report) => {
                     print_trap_report(path, &report, as_json);

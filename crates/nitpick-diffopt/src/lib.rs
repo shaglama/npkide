@@ -251,6 +251,8 @@ async fn run_tool(tool: &str, command: &mut Command) -> ProtoResult<()> {
 pub struct DiffOptRunnerService {
     npkc_path: Option<PathBuf>,
     npkrt_obj: PathBuf,
+    /// The user's `extra_picky_no_wildx` refusal, passed on to `npkc`.
+    no_wildx: bool,
 }
 
 impl Default for DiffOptRunnerService {
@@ -258,6 +260,7 @@ impl Default for DiffOptRunnerService {
         Self {
             npkc_path: discover_npkc(None),
             npkrt_obj: discover_runtime().unwrap_or_default(),
+            no_wildx: false,
         }
     }
 }
@@ -265,6 +268,14 @@ impl Default for DiffOptRunnerService {
 impl DiffOptRunnerService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Builds with `--extra-picky=no-wildx` when `on` is true. Compare and
+    /// Trace run what they build, so they must refuse what Analyze refuses.
+    #[must_use]
+    pub fn with_no_wildx(mut self, on: bool) -> Self {
+        self.no_wildx = on;
+        self
     }
 
     /// Compiles `entry_path` to LLVM IR in `work_dir`.
@@ -282,13 +293,14 @@ impl DiffOptRunnerService {
             });
         }
         let ll_path = work_dir.join("out.ll");
+        let mut cmd = Command::new(npkc);
+        cmd.arg(entry_path).arg("-o").arg(&ll_path);
+        if self.no_wildx {
+            cmd.arg("--extra-picky=no-wildx");
+        }
         // Through `run_tool` like every other tool here, so a hung compiler
         // times out instead of hanging the comparison forever.
-        run_tool(
-            "npkc",
-            Command::new(npkc).arg(entry_path).arg("-o").arg(&ll_path),
-        )
-        .await?;
+        run_tool("npkc", &mut cmd).await?;
         Ok(ll_path)
     }
 
@@ -585,6 +597,51 @@ mod tests {
         name_failsafe_arms(&entry, [&mut again, &mut other]);
         assert_eq!(again.trapped_failsafe_error, None);
         assert_eq!(other.trapped_failsafe_error.as_deref(), Some("IntOverflow"));
+        Ok(())
+    }
+
+    /// A stand-in `npkc` that records its arguments and writes an empty `.ll`.
+    #[cfg(unix)]
+    fn argv_recording_npkc(dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("argv.txt");
+        let script = dir.join("npkc");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then : > \"$2\"; fi\n  shift\ndone\n",
+                log.display()
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        Ok((script, log))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn emit_ll_passes_the_no_wildx_refusal_to_npkc() -> ProtoResult<()> {
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        let (npkc, log) = argv_recording_npkc(dir.path()).map_err(io)?;
+        let runtime = dir.path().join("npkrt.o");
+        std::fs::write(&runtime, b"").map_err(io)?;
+        for on in [false, true] {
+            let svc = DiffOptRunnerService {
+                npkc_path: Some(npkc.clone()),
+                npkrt_obj: runtime.clone(),
+                no_wildx: false,
+            }
+            .with_no_wildx(on);
+            svc.emit_ll("entry.npk", dir.path()).await?;
+            let argv = std::fs::read_to_string(&log).map_err(io)?;
+            assert_eq!(
+                argv.lines().any(|a| a == "--extra-picky=no-wildx"),
+                on,
+                "no_wildx={on}, npkc argv: {argv:?}"
+            );
+        }
         Ok(())
     }
 

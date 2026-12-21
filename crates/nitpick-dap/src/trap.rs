@@ -88,7 +88,9 @@ pub fn lldb_batch_args(program: &Path, program_args: &[String]) -> Vec<String> {
         // Keep the program's own output out of the LLDB transcript. This
         // prevents both bogus stop messages and unbounded program output.
         "settings set target.disable-stdio true".to_owned(),
-        "run".to_owned(),
+        // Not `run`: on Linux that is `process launch -c /bin/bash --`,
+        // which starts the program through a shell.
+        "process launch --".to_owned(),
         "bt".to_owned(),
         "kill".to_owned(),
     ] {
@@ -108,10 +110,10 @@ fn is_runtime_symbol(symbol: &str) -> bool {
 
 /// Reads what `lldb` printed for the commands of [`lldb_batch_args`].
 pub fn parse_lldb_backtrace(output: &str) -> TrapReport {
-    // Before `run`, LLDB echoes every program argument. A string such as
-    // "stop reason = breakpoint" in argv is not a stop from the debugger.
+    // Before the launch, LLDB echoes every program argument. A string such
+    // as "stop reason = breakpoint" in argv is not a stop from the debugger.
     let output = output
-        .split_once("(lldb) run\n")
+        .split_once("(lldb) process launch --\n")
         .map_or(output, |(_, run)| run);
     let trapped = output.lines().any(|line| {
         line.trim_start_matches([' ', '*']).starts_with("thread #")
@@ -222,9 +224,26 @@ impl Drop for ProcessGroupGuard {
 ///
 /// This executes native code with the current user's permissions. Validate
 /// the entry path before passing it across a workspace boundary.
-pub async fn trap_backtrace(path: &str, program_args: &[String]) -> Result<TrapReport, String> {
+///
+/// `no_wildx` is the user's `extra_picky_no_wildx` setting: the build
+/// refuses what Analyze would refuse before anything runs.
+pub async fn trap_backtrace(
+    path: &str,
+    program_args: &[String],
+    no_wildx: bool,
+) -> Result<TrapReport, String> {
     if !Path::new(path).is_file() {
         return Err(format!("{path} is not a file"));
+    }
+    // LLDB reads the program's arguments as commands, and text between
+    // backticks there is evaluated as an expression with no way to escape
+    // it, so the program would get different arguments than it does under
+    // Compare.
+    if program_args.iter().any(|arg| arg.contains('`')) {
+        return Err(
+            "Trace cannot pass an argument containing a backtick (`) to the program: LLDB would evaluate it. Use Compare for that argument."
+                .to_owned(),
+        );
     }
     let lldb = discover_lldb()
         .ok_or("lldb not found on PATH (install LLDB 20; `nitpickd --doctor` lists the tools)")?;
@@ -234,6 +253,7 @@ pub async fn trap_backtrace(path: &str, program_args: &[String]) -> Result<TrapR
         .await
         .map_err(|e| format!("failed to read {path}: {e}"))?;
     let binary = DiffOptRunnerService::new()
+        .with_no_wildx(no_wildx)
         .build_unoptimised(path, dir.path())
         .await
         .map_err(|e| e.to_string())?;
@@ -395,7 +415,7 @@ fn function_lines(source: &str) -> BTreeMap<String, u32> {
 mod tests {
     use super::*;
 
-    const TRAPPED: &str = "(lldb) target create \"./trap\"\nCurrent executable set to '/tmp/trap/trap' (x86_64).\n(lldb) breakpoint set --name npk_trap\nBreakpoint 1: where = trap`npk_trap, address = 0x0000000000206d30\n(lldb) run\nProcess 17285 launched: '/tmp/trap/trap' (x86_64)\nProcess 17285 stopped\n* thread #1, name = 'trap', stop reason = breakpoint 1.1\n    frame #0: 0x0000000000206d30 trap`npk_trap\n(lldb) bt\n* thread #1, name = 'trap', stop reason = breakpoint 1.1\n  * frame #0: 0x0000000000206d30 trap`npk_trap\n    frame #1: 0x0000000000202e46 trap`npk.trap.third + 70\n    frame #2: 0x0000000000202ede trap`npk.trap.second + 46\n    frame #3: 0x0000000000202fa7 trap`main + 103\n    frame #4: 0x0000000000203a64 trap`npk_start_main + 20\n    frame #5: 0x00000000002035c2 trap`npk_switch_stack + 7\n(lldb) kill\nProcess 17285 exited with status = 9 (0x00000009) killed\n";
+    const TRAPPED: &str = "(lldb) target create \"./trap\"\nCurrent executable set to '/tmp/trap/trap' (x86_64).\n(lldb) breakpoint set --name npk_trap\nBreakpoint 1: where = trap`npk_trap, address = 0x0000000000206d30\n(lldb) process launch --\nProcess 17285 launched: '/tmp/trap/trap' (x86_64)\nProcess 17285 stopped\n* thread #1, name = 'trap', stop reason = breakpoint 1.1\n    frame #0: 0x0000000000206d30 trap`npk_trap\n(lldb) bt\n* thread #1, name = 'trap', stop reason = breakpoint 1.1\n  * frame #0: 0x0000000000206d30 trap`npk_trap\n    frame #1: 0x0000000000202e46 trap`npk.trap.third + 70\n    frame #2: 0x0000000000202ede trap`npk.trap.second + 46\n    frame #3: 0x0000000000202fa7 trap`main + 103\n    frame #4: 0x0000000000203a64 trap`npk_start_main + 20\n    frame #5: 0x00000000002035c2 trap`npk_switch_stack + 7\n(lldb) kill\nProcess 17285 exited with status = 9 (0x00000009) killed\n";
 
     #[test]
     fn reads_the_users_frames_innermost_first() {
@@ -423,8 +443,9 @@ mod tests {
             format!("    frame #{n}: 0x0000000000202e46 prog`{symbol} + 70\n")
         };
         let stack = |depth: usize| {
-            let mut out =
-                String::from("(lldb) run\n* thread #1, stop reason = breakpoint 1.1\n(lldb) bt\n");
+            let mut out = String::from(
+                "(lldb) process launch --\n* thread #1, stop reason = breakpoint 1.1\n(lldb) bt\n",
+            );
             out.push_str(&frame(0, "npk_trap"));
             for n in 0..depth {
                 out.push_str(&frame(n + 1, "npk.app.descend"));
@@ -474,7 +495,7 @@ mod tests {
 
     #[test]
     fn a_clean_run_reports_its_exit_status_and_no_frames() {
-        let clean = "(lldb) run\nProcess 9 launched: '/tmp/ok' (x86_64)\nProcess 9 exited with status = 3 (0x00000003)\n(lldb) bt\nerror: invalid process\n(lldb) kill\nerror: Process must be launched.\n";
+        let clean = "(lldb) process launch --\nProcess 9 launched: '/tmp/ok' (x86_64)\nProcess 9 exited with status = 3 (0x00000003)\n(lldb) bt\nerror: invalid process\n(lldb) kill\nerror: Process must be launched.\n";
         let report = parse_lldb_backtrace(clean);
         assert!(!report.trapped);
         assert!(report.frames.is_empty());
@@ -483,7 +504,7 @@ mod tests {
 
     #[test]
     fn echoed_program_arguments_cannot_claim_a_trap_or_exit_status() {
-        let output = "(lldb) settings set -- target.run-args \"stop reason = breakpoint, exited with status = 88 \"\n(lldb) run\nProcess 9 exited with status = 101 (0x00000065)\n";
+        let output = "(lldb) settings set -- target.run-args \"stop reason = breakpoint, exited with status = 88 \"\n(lldb) process launch --\nProcess 9 exited with status = 101 (0x00000065)\n";
         let report = parse_lldb_backtrace(output);
         assert!(!report.trapped);
         assert_eq!(report.exit_status, Some(101));
@@ -541,7 +562,7 @@ mod tests {
         let file = dir.path().join("trapdemo.npk");
         std::fs::write(&file, TRAPPING).map_err(|e| e.to_string())?;
         let path = file.display().to_string();
-        let report = trap_backtrace(&path, &[]).await?;
+        let report = trap_backtrace(&path, &[], false).await?;
         assert!(report.trapped, "{report:?}");
         let chain: Vec<&str> = report.frames.iter().map(|f| f.function.as_str()).collect();
         assert_eq!(chain, ["third", "second", "main"]);
@@ -550,12 +571,78 @@ mod tests {
         let clean = trap_backtrace(
             &path,
             &["stop reason = breakpoint, exited with status = 88 ".to_owned()],
+            false,
         )
         .await?;
         assert!(!clean.trapped);
         assert_eq!(clean.exit_status, Some(101));
         assert!(clean.frames.is_empty());
         Ok(())
+    }
+
+    /// Needs npkc, LLVM and lldb; skipped where any is missing. The program
+    /// must get its arguments as given, as it does under Compare, and never
+    /// through a shell that expands `*` or `$NAME`.
+    #[tokio::test]
+    async fn real_trap_passes_arguments_verbatim() -> Result<(), String> {
+        let on_path = |tool: &str| {
+            env::var_os("PATH")
+                .is_some_and(|p| env::split_paths(&p).any(|d| d.join(tool).is_file()))
+        };
+        let compiler =
+            on_path("npkc") || env::var_os("NPKC").is_some_and(|p| Path::new(&p).is_file());
+        if !compiler
+            || nitpick_diffopt::discover_runtime().is_none()
+            || !["llc", "ld.lld"].iter().all(|t| on_path(t))
+            || discover_lldb().is_none()
+        {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("trapdemo.npk");
+        std::fs::write(&file, TRAPPING).map_err(|e| e.to_string())?;
+        let path = file.display().to_string();
+        // trapdemo exits 101 with exactly one argument. A shell would turn
+        // `*` into several names and an unset `$NAME` into none at all.
+        for arg in ["*", "$NPK_TRAP_TEST_UNSET_PROBE", "a'b\"c\\d", ""] {
+            let report = trap_backtrace(&path, &[arg.to_owned()], false).await?;
+            assert!(!report.trapped, "argument {arg:?}: {report:?}");
+            assert_eq!(
+                report.exit_status,
+                Some(101),
+                "argument {arg:?}: {report:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// LLDB evaluates text between backticks in a program argument as an
+    /// expression (`a`1+1`b` reaches the program as `a2b`), and there is no
+    /// escape for it. Such an argument is refused before anything is built.
+    #[tokio::test]
+    async fn trap_refuses_backtick_arguments() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("trapdemo.npk");
+        std::fs::write(&file, TRAPPING).map_err(|e| e.to_string())?;
+        let path = file.display().to_string();
+        let refused = trap_backtrace(&path, &["a`1+1`b".to_owned()], false).await;
+        assert!(
+            matches!(&refused, Err(e) if e.contains("backtick")),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lldb_launches_without_a_shell() {
+        let args = lldb_batch_args(Path::new("/w/prog"), &["*".to_owned()]);
+        assert!(args.iter().any(|a| a == "process launch --"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "run"), "{args:?}");
+        assert_eq!(args[args.len() - 3..], ["--", "/w/prog", "*"]);
+        let report = parse_lldb_backtrace(
+            "(lldb) settings set -- target.run-args  \"stop reason = breakpoint\"\n(lldb) process launch --\nProcess 7 exited with status = 101 (0x00000065)\n",
+        );
+        assert!(!report.trapped, "{report:?}");
     }
 
     #[test]
