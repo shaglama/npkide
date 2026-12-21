@@ -310,6 +310,64 @@ def main() -> None:
             st, info = http_req(f"{base_url}/api/workbench/file?relPath=hello.npk")
             assert st == 200 and not json.loads(info)["isDirty"]
             assert json.loads(info)["content"] == "// approved by E2E\n" + hello_text
+
+            # 7. What an agent is told about the tools, and what it sees of the editor
+            def mcp(method: str, params: dict[str, object]) -> dict:
+                st, txt = http_req(f"{base_url}/mcp", "POST", {
+                    "jsonrpc": "2.0", "id": 20, "method": method, "params": params,
+                }, {"Authorization": f"Bearer {token}"})
+                assert st == 200, (method, txt)
+                reply = json.loads(txt)
+                assert "result" in reply, reply
+                return reply["result"]
+
+            def call(name: str, arguments: dict[str, object]) -> dict:
+                return mcp("tools/call", {"name": name, "arguments": arguments})["structuredContent"]
+
+            for tool in json.loads(tools_txt)["result"]["tools"]:
+                assert len(tool["description"]) > 40, tool["name"]
+                assert isinstance(tool["inputSchema"]["properties"], dict), tool["name"]
+            prompts = mcp("prompts/list", {})["prompts"]
+            assert len(prompts) == 5 and all(p["description"] and p["arguments"] for p in prompts)
+            prompt = mcp("prompts/get", {
+                "name": "nitpick/resolve-failsafe-and-defers", "arguments": {"entryRelPath": "hello.npk"},
+            })["messages"][0]["content"]["text"]
+            assert "`hello.npk`" in prompt and "nitpick.graph.failsafe" in prompt
+            resources = mcp("resources/list", {})["resources"]
+            assert len(resources) == 6 and all(r["description"] for r in resources)
+
+            current = hello_file.read_text(encoding="utf-8")
+            part = call("ide.workbench.read_buffer", {"relPath": "hello.npk", "startLine": 2, "endLine": 3})
+            assert part["sha256"] == hashlib.sha256(current.encode("utf-8")).hexdigest()
+            assert part["content"] == "".join(line + "\n" for line in current.splitlines()[1:3])
+            assert part["numberedContent"].splitlines()[0].split(" | ")[0].strip() == "2"
+            assert part["totalLines"] == len(current.splitlines())
+
+            # The UI reports what is open; an agent reads it back and can ask for a place to be shown.
+            st, _ = http_req(f"{base_url}/api/workbench/context", "POST", {
+                "activeFileRelPath": "hello.npk", "cursorLine": 4, "cursorCol": 9,
+                "selectionText": "exit", "openTabs": ["hello.npk", "../outside.npk"],
+            })
+            assert st == 200
+            seen = call("ide.workbench.get_context", {})
+            assert seen["activeFileRelPath"] == "hello.npk" and seen["cursorLine"] == 4
+            assert seen["selectionText"] == "exit" and seen["openTabs"] == ["hello.npk"]
+            st, ctx_txt = http_req(f"{base_url}/api/workbench/context")
+            assert st == 200 and json.loads(ctx_txt)["reveal"] is None
+            assert call("ide.workbench.open_location", {"relPath": "draft.npk", "line": 1, "col": 3})["opened"]
+            st, ctx_txt = http_req(f"{base_url}/api/workbench/context")
+            assert json.loads(ctx_txt)["reveal"] == {"seq": 1, "relPath": "draft.npk", "line": 1, "col": 3}
+            assert call("ide.pane.get_snapshot", {"pane": "diffopt"})["relPath"] == "hello.npk"
+
+            # 8. A file in a subfolder: the compiler names it `main.npk`, the workbench by its path.
+            (ws / "src").mkdir()
+            nested = "mod:main;\nfunc:main = int32(cstring[]:_~argv) {\n    exit missing_name;\n};\n"
+            st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                "relPath": "src/main.npk", "content": nested, "includeSemanticTokens": False,
+            })
+            nested_report = json.loads(response)
+            assert st == 200 and nested_report["diagnostics"], nested_report
+            assert {d["relPath"] for d in nested_report["diagnostics"]} == {"src/main.npk"}
             print("Workbench, compiler, Z3, LLVM, MCP, chat and proposal checks passed")
         finally:
             proc.terminate()

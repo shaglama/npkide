@@ -105,7 +105,7 @@
         },
         {
           "name": "constant.numeric.float.nitpick",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:f32|f64|f128|f256|f512|flt32|flt64|flt128|flt256|flt512)?\\b"
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)(?:f32|f64|f128|f256|f512|flt32|flt64|flt128|flt256|flt512)?\\b"
         },
         {
           "name": "constant.numeric.integer.nitpick",

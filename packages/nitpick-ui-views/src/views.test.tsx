@@ -68,6 +68,25 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
   });
 });
 
+describe("Optimization comparison", () => {
+  it("shows stderr and names what differs between the two builds", () => {
+    const quiet = renderToStaticMarkup(<DiffOptLocksPane diffOpt={MOCK_DUAL_OPT_DIFF} />);
+    expect(quiet).not.toContain("differ in");
+    const noisy = renderToStaticMarkup(
+      <DiffOptLocksPane
+        diffOpt={{
+          ...MOCK_DUAL_OPT_DIFF,
+          identicalBehavior: false,
+          legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stderr: "trap: IntOverflow", exitCode: 93 },
+        }}
+      />,
+    );
+    expect(noisy).toContain("DIVERGENCE");
+    expect(noisy).toContain("The two builds differ in exit code, stderr.");
+    expect(noisy).toContain("trap: IntOverflow");
+  });
+});
+
 describe("Limit scratchpad", () => {
   it("keeps exact integers and never passes an unsupported comparison", () => {
     expect(parseSimpleLiteral("9_007_199_254_740_993u64")).toBe(9007199254740993n);

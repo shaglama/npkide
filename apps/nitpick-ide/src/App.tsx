@@ -34,9 +34,11 @@ import {
   fetchConfig,
   fetchDoctor,
   fetchOllamaModels,
+  fetchReveal,
   formatCode,
   patchConfig,
   postChat,
+  reportView,
   runDualOpt,
   searchDocs,
   type AnalyzePayload,
@@ -198,24 +200,84 @@ export function App() {
     const data = await fetchChat();
     if (data) setChat((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
   }, []);
+  // Keep the agent tools honest: tell nitpickd what is open and where the
+  // cursor is, and follow a place an agent asked to be shown.
+  const sentView = useRef("");
+  const seenReveal = useRef<number | null>(null);
+  const latest = useRef({ path, drafts, goTo, jumpTo: jump });
+  latest.current = { path, drafts, goTo, jumpTo: jump };
+  const syncContext = useCallback(async () => {
+    const now = latest.current;
+    const position = editor.current?.getPosition();
+    const selection = editor.current?.getSelection();
+    const selected =
+      selection && !selection.isEmpty()
+        ? (editor.current?.getModel()?.getValueInRange(selection) ?? null)
+        : null;
+    const view = {
+      activeFileRelPath: now.path || null,
+      cursorLine: position?.lineNumber ?? 1,
+      cursorCol: position?.column ?? 1,
+      selectionText: selected ? selected.slice(0, 4000) : null,
+      openTabs: [...new Set([now.path, ...now.drafts].filter(Boolean))],
+    };
+    const encoded = JSON.stringify(view);
+    if (encoded !== sentView.current && (await reportView(view))) sentView.current = encoded;
+    const reveal = await fetchReveal();
+    if (reveal === undefined) return;
+    const seq = reveal?.seq ?? 0;
+    // A request made before this page loaded is history, not something to follow.
+    if (seenReveal.current !== null && reveal && seq > seenReveal.current) {
+      latest.current.goTo(reveal.relPath, reveal.line, reveal.col);
+      setStatus(`An agent pointed to ${reveal.relPath}:${reveal.line}`);
+    }
+    seenReveal.current = seq;
+  }, []);
   useEffect(() => {
     if (!online) return;
     void fetchDoctor().then((data) => setDoctor(data ?? undefined));
     void fetchConfig().then(setConfig);
     void search("failsafe");
     void refreshChat();
+    void syncContext();
     void fetchOllamaModels().then(setModels);
     const timer = window.setInterval(() => {
-      if (!document.hidden) void refreshChat();
+      if (document.hidden) return;
+      void refreshChat();
+      void syncContext();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [online, refreshChat, search]);
+  }, [online, refreshChat, search, syncContext]);
 
   function jump(line: number, column = 1) {
     show("editor");
     editor.current?.revealLineInCenter(line);
     editor.current?.setPosition({ lineNumber: line, column });
     editor.current?.focus();
+  }
+
+  // A jump into another file waits here until that file is the open one.
+  const pendingJump = useRef<{ path: string; line: number; column: number } | null>(null);
+  useEffect(() => {
+    const target = pendingJump.current;
+    if (!target || active?.path !== target.path) return;
+    pendingJump.current = null;
+    // The editor for a newly opened file is created in this same commit.
+    const timer = window.setTimeout(() => latest.current.jumpTo(target.line, target.column), 0);
+    return () => window.clearTimeout(timer);
+  }, [active]);
+
+  function goTo(file: string | undefined, line: number, column = 1) {
+    if (!file || file === path) return jump(line, column);
+    if (!files.includes(file)) return setStatus(`${file} is not a file in this workspace.`);
+    const target = { path: file, line, column };
+    pendingJump.current = target;
+    void open(file).then(() =>
+      window.setTimeout(() => {
+        // The file did not open (a draft was kept, or it is gone): forget the jump.
+        if (pendingJump.current === target) pendingJump.current = null;
+      }, 2000),
+    );
   }
 
   function apply(edits: readonly TextEditHunk[]) {
@@ -406,8 +468,9 @@ export function App() {
           <button
             key={i}
             className="npk-link-btn diagnostic"
-            disabled={!!d.relPath && d.relPath !== path}
-            onClick={() => jump(d.range.startLine, d.range.startCol)}
+            disabled={!!d.relPath && d.relPath !== path && !files.includes(d.relPath)}
+            title={d.relPath && d.relPath !== path ? `Open ${d.relPath}` : undefined}
+            onClick={() => goTo(d.relPath, d.range.startLine, d.range.startCol)}
           >
             <strong>{d.code}</strong> · {d.relPath}:{d.range.startLine}:{d.range.startCol} ·{" "}
             {d.message}
