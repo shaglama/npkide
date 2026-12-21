@@ -6,6 +6,25 @@ export interface UiChatMessage {
   readonly role: string;
   readonly agentBadge: string;
   readonly markdown: string;
+  /** ISO-8601 UTC, or `epoch:<seconds>` in chats stored before 0.0.3. */
+  readonly timestampUtc?: string;
+}
+
+/** A message's time of day in the reader's zone, or nothing if it has none. */
+export function messageTime(timestampUtc: string | undefined): string {
+  if (!timestampUtc) return "";
+  const legacy = /^epoch:(\d+)$/.exec(timestampUtc);
+  const date = legacy ? new Date(Number(legacy[1]) * 1000) : new Date(timestampUtc);
+  if (Number.isNaN(date.getTime())) return "";
+  const sameDay = date.toDateString() === new Date().toDateString();
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : date.toLocaleString([], {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
 }
 
 export interface UiDiffProposal {
@@ -105,7 +124,9 @@ export function InvertedChatDock({
             <div key={m.msgId} className={`npk-chat-msg npk-chat-${m.role}`}>
               <div className="npk-card-title-row">
                 <span className="npk-badge npk-badge-info">{m.agentBadge}</span>
-                <span className="npk-sub">#{m.seq}</span>
+                <span className="npk-sub" title={m.timestampUtc}>
+                  {messageTime(m.timestampUtc)} #{m.seq}
+                </span>
               </div>
               <div className="npk-chat-body">{m.markdown}</div>
             </div>

@@ -109,6 +109,52 @@ impl DiffOptRunnerService {
         Self::default()
     }
 
+    /// Compiles `entry_path` to LLVM IR in `work_dir`.
+    async fn emit_ll(&self, entry_path: &str, work_dir: &Path) -> ProtoResult<PathBuf> {
+        let npkc = self
+            .npkc_path
+            .as_deref()
+            .filter(|p| p.is_file())
+            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+                detail: "npkc binary not found".to_owned(),
+            })?;
+        if !self.npkrt_obj.is_file() {
+            return Err(NitpickProtoError::OracleExecFailed {
+                detail: "npkrt.o missing (set NPKRT_O or place it beside npkc)".to_owned(),
+            });
+        }
+        let ll_path = work_dir.join("out.ll");
+        let emit = Command::new(npkc)
+            .arg(entry_path)
+            .arg("-o")
+            .arg(&ll_path)
+            .output()
+            .await
+            .map_err(|e| NitpickProtoError::OracleExecFailed {
+                detail: format!("failed to run npkc: {e}"),
+            })?;
+        if !emit.status.success() {
+            let stderr = String::from_utf8_lossy(&emit.stderr);
+            return Err(NitpickProtoError::OracleExecFailed {
+                detail: format!("npkc failed: {stderr}"),
+            });
+        }
+        Ok(ll_path)
+    }
+
+    /// Builds `entry_path` without optimisation into a static binary in
+    /// `work_dir` and returns its path, for running under a debugger.
+    pub async fn build_unoptimised(
+        &self,
+        entry_path: &str,
+        work_dir: &Path,
+    ) -> ProtoResult<PathBuf> {
+        let ll_path = self.emit_ll(entry_path, work_dir).await?;
+        self.build_leg("-O0", &ll_path, work_dir)
+            .await
+            .map(|(bin_path, _)| bin_path)
+    }
+
     async fn build_and_run_leg(
         &self,
         label: &str,
@@ -117,6 +163,44 @@ impl DiffOptRunnerService {
         args: &[String],
         timeout_ms: u64,
     ) -> ProtoResult<(OptLegOutcome, String)> {
+        let (bin_path, ir_text) = self.build_leg(label, ll_path, work_dir).await?;
+        let output = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            Command::new(&bin_path)
+                .current_dir(work_dir)
+                .kill_on_drop(true)
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .map_err(|_| NitpickProtoError::OracleExecFailed {
+            detail: format!("binary timed out after {timeout_ms}ms"),
+        })?
+        .map_err(|e| NitpickProtoError::OracleExecFailed {
+            detail: format!("failed to run binary: {e}"),
+        })?;
+
+        Ok((
+            OptLegOutcome {
+                opt_label: label.to_owned(),
+                exit_code: output.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                trapped_failsafe_error: None,
+            },
+            ir_text,
+        ))
+    }
+
+    /// Optimises (for `-O2`), compiles and links one leg; returns the binary and its IR.
+    async fn build_leg(
+        &self,
+        label: &str,
+        ll_path: &Path,
+        work_dir: &Path,
+    ) -> ProtoResult<(PathBuf, String)> {
         let ir_out = if label == "-O2" {
             let opt_ll = work_dir.join("opt.ll");
             run_tool(
@@ -158,34 +242,7 @@ impl DiffOptRunnerService {
         )
         .await?;
 
-        let output = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            Command::new(&bin_path)
-                .current_dir(work_dir)
-                .kill_on_drop(true)
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-        )
-        .await
-        .map_err(|_| NitpickProtoError::OracleExecFailed {
-            detail: format!("binary timed out after {timeout_ms}ms"),
-        })?
-        .map_err(|e| NitpickProtoError::OracleExecFailed {
-            detail: format!("failed to run binary: {e}"),
-        })?;
-
-        Ok((
-            OptLegOutcome {
-                opt_label: label.to_owned(),
-                exit_code: output.status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                trapped_failsafe_error: None,
-            },
-            ir_text,
-        ))
+        Ok((bin_path, ir_text))
     }
 }
 
@@ -197,37 +254,10 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
         args: &[String],
         timeout_ms: u64,
     ) -> ProtoResult<DualLegDiffReport> {
-        let npkc = self
-            .npkc_path
-            .as_deref()
-            .filter(|p| p.is_file())
-            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
-                detail: "npkc binary not found".to_owned(),
-            })?;
-        if !self.npkrt_obj.is_file() {
-            return Err(NitpickProtoError::OracleExecFailed {
-                detail: "npkrt.o missing (set NPKRT_O or place it beside npkc)".to_owned(),
-            });
-        }
         let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
             detail: e.to_string(),
         })?;
-        let ll_path = dir.path().join("out.ll");
-        let emit = Command::new(npkc)
-            .arg(entry_rel_path)
-            .arg("-o")
-            .arg(&ll_path)
-            .output()
-            .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("failed to run npkc: {e}"),
-            })?;
-        if !emit.status.success() {
-            let stderr = String::from_utf8_lossy(&emit.stderr);
-            return Err(NitpickProtoError::OracleExecFailed {
-                detail: format!("npkc failed: {stderr}"),
-            });
-        }
+        let ll_path = self.emit_ll(entry_rel_path, dir.path()).await?;
 
         let (o0, ir0) = self
             .build_and_run_leg("-O0", &ll_path, dir.path(), args, timeout_ms)

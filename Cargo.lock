@@ -871,8 +871,12 @@ name = "npkdb"
 version = "0.0.2"
 dependencies = [
  "nitpick-dap",
+ "nitpick-diffopt",
  "nitpick-proto",
+ "nitpick-syntax",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

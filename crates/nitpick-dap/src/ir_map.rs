@@ -8,7 +8,9 @@ pub fn map_ll_functions(ll_text: &str) -> BTreeMap<u32, (String, u32)> {
         let trimmed = line.trim();
         if trimmed.starts_with("define ") {
             if let Some(at_pos) = trimmed.find('@') {
+                // Module-qualified names are quoted: `@"npk.app.main"`.
                 let fn_name: String = trimmed[at_pos + 1..]
+                    .trim_start_matches('"')
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                     .collect();
