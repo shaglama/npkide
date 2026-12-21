@@ -1,5 +1,6 @@
 import type {
   DocCard,
+  DocSection,
   DualOptDiffResponse,
   NitpickIdeConfigV1,
   TextEditHunk,
@@ -32,6 +33,7 @@ import {
   decideProposal,
   fetchChat,
   fetchConfig,
+  fetchDocSection,
   fetchDoctor,
   fetchOllamaModels,
   fetchReveal,
@@ -192,6 +194,7 @@ export function App() {
     examples: [],
   });
   const searchId = useRef(0);
+  const [docSection, setDocSection] = useState<DocSection | null>(null);
   const [config, setConfig] = useState<NitpickIdeConfigV1 | null>(null);
   const [doctor, setDoctor] = useState<Record<string, DoctorEntry>>();
   const [chat, setChat] = useState<Awaited<ReturnType<typeof fetchChat>>>(null);
@@ -233,12 +236,21 @@ export function App() {
     document.title = `${title} — Anvil`;
   }, [title]);
 
+  // Searches and section reads share one counter, so only the latest answer shows.
   const search = useCallback(async (q: string) => {
     const id = ++searchId.current;
+    setDocSection(null);
     const data = await searchDocs(q);
     if (id !== searchId.current) return;
     if (data) setDocs(data);
     else setStatus("Docs search failed · showing previous results");
+  }, []);
+  const openSection = useCallback(async (sectionId: number) => {
+    const id = ++searchId.current;
+    const section = await fetchDocSection(sectionId);
+    if (id !== searchId.current) return;
+    if (section) setDocSection(section);
+    else setStatus("Could not load that section of the reference");
   }, []);
   const refreshChat = useCallback(async () => {
     const data = await fetchChat();
@@ -621,7 +633,13 @@ export function App() {
     docs: (
       <OfflineDocsPane
         {...docs}
+        section={docSection}
         onSearch={(q) => void search(q)}
+        onOpenSection={(id) => void openSection(id)}
+        onCloseSection={() => {
+          ++searchId.current;
+          setDocSection(null);
+        }}
         onLoadExample={(ex) => {
           if (files.includes(ex.filename))
             return setStatus(

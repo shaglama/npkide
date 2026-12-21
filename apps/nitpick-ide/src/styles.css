@@ -352,6 +352,12 @@ body,
   overflow-y: auto;
 }
 
+/* A whole reference section: wrap long lines and let the pane scroll. */
+.npk-doc-section {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .npk-code-block {
   display: block;
   padding: 6px 8px;

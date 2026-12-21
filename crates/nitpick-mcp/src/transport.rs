@@ -160,6 +160,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/workbench/analyze", post(api_analyze))
             .route("/api/workbench/docs", get(api_docs_search))
             .route("/api/workbench/docs/example", get(api_docs_example))
+            .route("/api/workbench/docs/section", get(api_docs_section))
             .route("/api/workbench/diffopt", post(api_diffopt))
             .route("/api/workbench/chat", get(api_chat_get).post(api_chat_post))
             .route(
@@ -322,15 +323,35 @@ fn probe_bounded(bin: &str, args: &[&str]) -> Value {
         bin.to_owned(),
         args.iter().map(|a| (*a).to_owned()).collect(),
     );
+    let tool = bin.clone();
     std::thread::spawn(move || {
         let _ = tx.send(std::process::Command::new(bin).args(args).output());
     });
     match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(o)) => json!({
-            "found": true,
-            "ok": o.status.success(),
-            "detail": String::from_utf8_lossy(if !o.stdout.is_empty() { &o.stdout } else { &o.stderr }).lines().next().unwrap_or("").trim().to_owned()
-        }),
+        Ok(Ok(o)) => {
+            let text = String::from_utf8_lossy(if !o.stdout.is_empty() {
+                &o.stdout
+            } else {
+                &o.stderr
+            })
+            .into_owned();
+            // `llc --version` opens with a banner; show the line with the version.
+            let detail = text
+                .lines()
+                .find(|l| l.contains("version"))
+                .or_else(|| text.lines().next())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let too_old = matches!(tool.as_str(), "llc" | "opt")
+                .then(|| nitpick_diffopt::llvm_too_old(&tool, &text))
+                .flatten();
+            json!({
+                "found": true,
+                "ok": o.status.success() && too_old.is_none(),
+                "detail": too_old.unwrap_or(detail),
+            })
+        }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             json!({ "found": false, "ok": false, "detail": "not found" })
         }
@@ -701,35 +722,45 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
 
 #[derive(Debug, Deserialize)]
 struct DocsQuery {
-    #[serde(default)]
     q: Option<String>,
-    /// `1` returns each stored section whole. Hover and MCP keep the excerpt.
-    #[serde(default)]
-    full: Option<String>,
 }
 
 async fn api_docs_search(State(state): State<AppState>, Query(q): Query<DocsQuery>) -> Json<Value> {
     let query = q.q.unwrap_or_default();
-    let complete = q
-        .full
-        .as_deref()
-        .is_some_and(|value| value != "0" && value != "false");
-    let term = if query.trim().is_empty() {
-        "failsafe"
-    } else {
-        query.as_str()
-    };
-    let limit = if query.trim().is_empty() { 10 } else { 15 };
-    let hits = if complete {
-        state.docs.search_complete(term, limit).unwrap_or_default()
-    } else {
+    let hits = if query.trim().is_empty() {
         state
             .docs
-            .search_docs(term, limit)
+            .search_docs("failsafe", 10)
             .await
             .unwrap_or_default()
+    } else {
+        state.docs.search_docs(&query, 15).await.unwrap_or_default()
     };
     Json(json!({ "hits": hits, "examples": state.docs.list_runnable_examples() }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SectionQuery {
+    id: u32,
+}
+
+/// One section of the offline reference, whole, for the Docs pane's reader.
+async fn api_docs_section(
+    State(state): State<AppState>,
+    Query(q): Query<SectionQuery>,
+) -> Response {
+    match state.docs.section(q.id) {
+        Some(section) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(section).unwrap_or_default()),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "section not found" })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]

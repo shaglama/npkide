@@ -36,6 +36,7 @@ Expect an initialization reply and a documentation result. If discovery fails, c
 | `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to the default thread shown in Anvil. |
 | `ide.chat.propose_diff` | Supply `title`, `rationaleMarkdown` and `hunks`. Each file needs one entry with `relPath`, `expectedBaseSha256` and `unifiedDiff`. |
 | `ide.workbench.get_diff_status` | Supply the returned `proposalId` to check the decision. |
+| `nitpick.docs.lookup` | Supply `query`, or `errorCode` for one diagnostic. Each result is the start of a section and carries a `sectionId`. Pass `sectionId` to read that section whole, with its subsections. |
 
 Every tool in `tools/list` carries a description and a JSON schema for its arguments, so a client can discover the rest from there. `prompts/list` offers five ready-made workflows, such as `nitpick/discharge-z3-obligation`, each of which takes the entry file as its argument.
 

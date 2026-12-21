@@ -1,4 +1,4 @@
-import type { DocCard } from "@nitpick/protocol";
+import type { DocCard, DocSection } from "@nitpick/protocol";
 import { useState } from "react";
 
 export interface OfflineDocsExample {
@@ -11,15 +11,81 @@ export interface OfflineDocsExample {
 export interface OfflineDocsPaneProps {
   readonly hits: readonly DocCard[];
   readonly examples: readonly OfflineDocsExample[];
+  /** The section being read whole; results show again when it is `null`. */
+  readonly section?: DocSection | null;
   readonly onSearch?: (query: string) => void;
   readonly onLoadExample?: (ex: OfflineDocsExample) => void;
+  readonly onOpenSection?: (sectionId: number) => void;
+  readonly onCloseSection?: () => void;
+}
+
+function SectionReader({
+  section,
+  onOpenSection,
+  onCloseSection,
+}: {
+  readonly section: DocSection;
+  readonly onOpenSection?: (sectionId: number) => void;
+  readonly onCloseSection?: () => void;
+}) {
+  const { previousId, nextId } = section;
+  return (
+    <div className="npk-section">
+      <div className="npk-inline-row">
+        {onCloseSection ? (
+          <button type="button" className="npk-btn" onClick={onCloseSection}>
+            Back to results
+          </button>
+        ) : null}
+        {onOpenSection ? (
+          <>
+            <button
+              type="button"
+              className="npk-btn"
+              disabled={previousId === null}
+              onClick={() => previousId !== null && onOpenSection(previousId)}
+            >
+              Previous section
+            </button>
+            <button
+              type="button"
+              className="npk-btn"
+              disabled={nextId === null}
+              onClick={() => nextId !== null && onOpenSection(nextId)}
+            >
+              Next section
+            </button>
+          </>
+        ) : null}
+      </div>
+      <div className="npk-card">
+        <div className="npk-card-title-row">
+          <strong>{section.title}</strong>
+          <span className="npk-mono npk-sub">{section.relPath}</span>
+        </div>
+        {section.decisionIds.length > 0 ? (
+          <div className="npk-chip-grid">
+            {section.decisionIds.map((d) => (
+              <span key={d} className="npk-badge npk-badge-info">
+                {d}
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <pre className="npk-pre npk-doc-section">{section.markdown}</pre>
+      </div>
+    </div>
+  );
 }
 
 export function OfflineDocsPane({
   hits,
   examples,
+  section = null,
   onSearch,
   onLoadExample,
+  onOpenSection,
+  onCloseSection,
 }: OfflineDocsPaneProps) {
   const [query, setQuery] = useState("failsafe");
 
@@ -49,52 +115,69 @@ export function OfflineDocsPane({
         </button>
       </form>
 
-      {examples.length > 0 ? (
-        <div className="npk-section">
-          <div className="npk-section-label">Runnable Scratchpad Examples</div>
-          <div className="npk-chip-grid">
-            {examples.map((ex) => (
-              <button
-                key={ex.id}
-                type="button"
-                className="npk-btn"
-                onClick={() => onLoadExample?.(ex)}
-              >
-                Open {ex.title}
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      <div className="npk-section">
-        <div className="npk-section-label">Results ({hits.length})</div>
-        {hits.map((doc, idx) => (
-          <div key={`${doc.title}-${idx}`} className="npk-card">
-            <div className="npk-card-title-row">
-              <strong>{doc.title}</strong>
-              <span className="npk-mono npk-sub">
-                {doc.tutorialRelPath ?? doc.specRelPath ?? ""}
-              </span>
-            </div>
-            {doc.decisionIds.length > 0 ? (
+      {section ? (
+        <SectionReader
+          section={section}
+          {...(onOpenSection ? { onOpenSection } : {})}
+          {...(onCloseSection ? { onCloseSection } : {})}
+        />
+      ) : (
+        <>
+          {examples.length > 0 ? (
+            <div className="npk-section">
+              <div className="npk-section-label">Runnable Scratchpad Examples</div>
               <div className="npk-chip-grid">
-                {doc.decisionIds.slice(0, 6).map((d) => (
-                  <span key={d} className="npk-badge npk-badge-info">
-                    {d}
-                  </span>
+                {examples.map((ex) => (
+                  <button
+                    key={ex.id}
+                    type="button"
+                    className="npk-btn"
+                    onClick={() => onLoadExample?.(ex)}
+                  >
+                    Open {ex.title}
+                  </button>
                 ))}
               </div>
-            ) : null}
-            <pre className="npk-pre">{doc.markdownExcerpt}</pre>
-            {doc.markdownExcerpt.length >= 4000 ? (
-              <div className="npk-sub">
-                Showing the first 4,000 characters stored for this section.
-              </div>
-            ) : null}
+            </div>
+          ) : null}
+
+          <div className="npk-section">
+            <div className="npk-section-label">Results ({hits.length})</div>
+            {hits.map((doc, idx) => {
+              const sectionId = doc.sectionId ?? null;
+              return (
+                <div key={`${doc.title}-${idx}`} className="npk-card">
+                  <div className="npk-card-title-row">
+                    <strong>{doc.title}</strong>
+                    <span className="npk-mono npk-sub">
+                      {doc.tutorialRelPath ?? doc.specRelPath ?? ""}
+                    </span>
+                  </div>
+                  {doc.decisionIds.length > 0 ? (
+                    <div className="npk-chip-grid">
+                      {doc.decisionIds.slice(0, 6).map((d) => (
+                        <span key={d} className="npk-badge npk-badge-info">
+                          {d}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <pre className="npk-pre">{doc.markdownExcerpt}</pre>
+                  {sectionId !== null && onOpenSection ? (
+                    <button
+                      type="button"
+                      className="npk-btn"
+                      onClick={() => onOpenSection(sectionId)}
+                    >
+                      Read whole section
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
-        ))}
-      </div>
+        </>
+      )}
     </div>
   );
 }

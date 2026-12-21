@@ -19,7 +19,7 @@ cp share/nitpick-ide/onboarding/lesson_01.npk demo/
 ./bin/anvil --workspace "$PWD/demo" --port 4317
 ```
 
-Open [127.0.0.1:4317](http://127.0.0.1:4317). The first lesson shows how to handle an error returned by a function. With `npkc` installed, click **Analyze** and look for `lesson_01.EBadInput` in **Failsafe**. Use **Docs** to search for `D-179` or load another example. Stop the daemon with Ctrl+C, which also removes its endpoint and token files. If the port is busy, use `--port 0` and open the address printed in the terminal.
+Open [127.0.0.1:4317](http://127.0.0.1:4317). The first lesson shows how to handle an error returned by a function. With `npkc` installed, click **Analyze** and look for `lesson_01.EBadInput` in **Failsafe**. Use **Docs** to search for `D-179`, then **Read whole section** to read it with its subsections, or load another example. Stop the daemon with Ctrl+C, which also removes its endpoint and token files. If the port is busy, use `--port 0` and open the address printed in the terminal.
 
 **Use a trusted local workspace.** Anvil binds to IPv4 loopback. The workbench API can write files and run native code, so every call needs a per-start token that only the page Anvil serves carries. A website open in your browser and a connected MCP agent therefore cannot write files or approve diffs; an MCP client approving its own proposal is refused. Other software running on this computer can still fetch that page and read the token, so keep the port private and avoid running Anvil on an untrusted shared host. The compiler and programs run with your account's permissions.
 
@@ -34,7 +34,7 @@ The archive includes the UI, daemon, formatter, MCP bridge, debugger helpers, gr
 | **-O0/-O2** | `npkc`, `npkrt.o` beside the compiler or at `NPKRT_O`, and LLVM 20 tools `llc`, `opt` and `ld.lld` on `PATH` |
 | LLDB discovery | `lldb-dap-20` or `lldb-dap` |
 
-Run `./bin/nitpickd --doctor` to check the host, or add `--json` for a machine-readable report. The exit status covers the compiler, runtime object and LLVM tools. Check the individual Z3 result before verifying. The probes for IKOS, Ollama, the package builder and LLDB are optional.
+Run `./bin/nitpickd --doctor` to check the host, or add `--json` for a machine-readable report. The exit status covers the compiler, runtime object and LLVM tools. An `llc` or `opt` older than LLVM 20 is found but reported as not usable, since it cannot be relied on to read the compiler's IR. Check the individual Z3 result before verifying. The probes for IKOS, Ollama, the package builder and LLDB are optional.
 
 Tool paths can also live in your own settings file, `$XDG_CONFIG_HOME/nitpick-ide/config.toml` (normally `~/.config/nitpick-ide/config.toml`). An environment variable wins over the file, and a path that does not exist is reported and skipped.
 
@@ -54,8 +54,8 @@ Z3 4.16 is the tested solver. Older solvers that do not know the `lp.dio` option
 - **Edit and save.** Switch between `.npk`, `.toml` and `.md` files without losing drafts. Ctrl/Cmd+S saves. Ctrl/Cmd+Shift+S saves a copy under a new name. If a file changed on disk, use **Save as** to preserve your draft or **Reload** to read the disk version. When renaming a Nitpick file, update its `mod:` declaration to match the new filename.
 - **Inspect a program.** **Analyze** checks the active buffer in a temporary workspace. Save changes in other modules first. Click a diagnostic to jump to its source. A diagnostic in another workspace file, including one in a subfolder, opens that file at the reported line. Formatting and suggested edits are undoable; Shift+Alt+F formats in the editor and Ctrl+. offers the same fixes there. The **Borrows** pane follows the function around the cursor, and the file list picks up files created outside Anvil. Review generated `failsafe` branches and choose appropriate exit codes before saving.
 - **Verify obligations.** **Verify Z3** runs the compiler and solver on demand. Review open obligations separately from discharged ones. The results apply to the current input and solver limits. Editing or switching files clears previous results.
-- **Compare builds.** Save first. After confirmation, Anvil builds and executes the program at `-O0` and `-O2`, then compares output and exit status and displays an LLVM IR diff. The pane says which of the two differ and shows what each run wrote to standard error. A run killed by a signal reports `-signal`, so two different crashes never compare as matching. When an exit status is the `exit` of exactly one failsafe arm, and no other `exit` in the file uses that status, the pane names that arm. Several errors that share one `exit` are listed together. A status that another function also exits with, or that only the `*` arm uses, stays unnamed. Both runs can have side effects.
-- **Search the docs.** **Docs** searches the offline bundle and shows each stored section. A section longer than 4,000 characters was cut at that limit when the bundle was built, and the pane says so. Hover in VS Code or Neovim still shows a short excerpt.
+- **Compare builds.** Save first. After confirmation, Anvil builds and executes the program at `-O0` and `-O2`, then compares output and exit status and displays an LLVM IR diff. The pane says which of the two differ and shows what each run wrote to standard error. A signal death is shown as a negative signal number. When a run ends in a `failsafe` arm, the pane names the error that arm handles, such as `lesson_01.EBadInput`. It reads this from the source by exit status, so it names an arm only when nothing else in the program exits with the same status. Both runs can have side effects.
+- **Search the docs.** Select **Read whole section** in **Docs** to open the full text and its subsections. Hover in VS Code or Neovim shows a short excerpt.
 - **Review proposals.** Connect an external client using the [MCP walkthrough](packaging/onboarding/06_inverted_mcp_harness.md). **Chat & Diffs** shows the default thread with the time of each message and lets you review proposed edits. A connected client can ask which file and line you are looking at, and can point the editor at a location. Anvil does not generate replies itself.
 
 Drafts live in the current window. Save before closing. The selected theme and layout are remembered in this browser; **Reset layout** restores the selected arrangement without discarding drafts. The workspace profile is stored in `.nitpick/ide.toml`, with optional user defaults in `$XDG_CONFIG_HOME/nitpick-ide/config.toml` (normally `~/.config/nitpick-ide/config.toml`). Keep `.nitpick/state/` and `.nitpick/mcp-endpoint.json` out of version control.
@@ -150,7 +150,7 @@ python3 tests/e2e/stdio.py
 npm run test:browser
 ```
 
-With Neovim installed, run `nvim --headless -u NONE -i NONE -n -l tests/e2e/neovim.lua`. The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. The live tests exercise implemented operations. `npm test` includes a check that runs the editor's Nitpick grammar through Monaco's own tokenizer. Some Rust tests, and the compiler-diagnostics block in `stdio.py`, skip — and print that they skipped — when `npkc`, Z3, LLVM or LLDB is missing. `run_e2e.py` and the browser suite need the full toolchain and fail loudly without it, so run `nitpickd --doctor` first to know what a green run covered.
+With Neovim installed, run `nvim --headless -u NONE -i NONE -n -l tests/e2e/neovim.lua`. The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. The live tests exercise implemented operations. `npm test` includes a check that runs the editor's Nitpick grammar through Monaco's own tokenizer. Tests that need `npkc`, Z3, LLVM or LLDB skip themselves when the tool is missing, and `run_e2e.py` prints each group of checks it skipped. Run `nitpickd --doctor` first to know what a green run covered.
 
 ### Package a release
 
@@ -162,7 +162,7 @@ python3 scripts/package_release.py
 (cd release/v0.0.6 && sha256sum --check SHA256SUMS.txt)
 ```
 
-To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`. Rebuild the Rust binaries after changing the bundle.
+To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`, or pass their paths with `--docs` and `--nitpick`. The bundle keeps every section whole and records the commit of each checkout. Rebuild the Rust binaries after changing the bundle.
 
 ## License
 

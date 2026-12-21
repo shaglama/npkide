@@ -2,6 +2,7 @@ import type {
   BorrowRangesResponse,
   CompilerDiagnostic,
   DocCard,
+  DocSection,
   DualOptDiffResponse,
   FailsafePathsResponse,
   LimitInferenceResponse,
@@ -167,9 +168,20 @@ export async function searchDocs(query: string): Promise<{
   examples: OfflineDocsExample[];
 } | null> {
   try {
-    const res = await apiFetch(`/api/workbench/docs?q=${encodeURIComponent(query)}&full=1`);
+    const res = await apiFetch(`/api/workbench/docs?q=${encodeURIComponent(query)}`);
     if (!res.ok) return null;
     return (await res.json()) as { hits: DocCard[]; examples: OfflineDocsExample[] };
+  } catch {
+    return null;
+  }
+}
+
+/** One section of the offline reference, whole; `null` when it cannot be read. */
+export async function fetchDocSection(id: number): Promise<DocSection | null> {
+  try {
+    const res = await apiFetch(`/api/workbench/docs/section?id=${encodeURIComponent(String(id))}`);
+    if (!res.ok) return null;
+    return (await res.json()) as DocSection;
   } catch {
     return null;
   }

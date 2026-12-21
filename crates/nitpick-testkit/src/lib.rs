@@ -801,6 +801,7 @@ impl DocsIndexPort for MockDocsIndex {
             markdown_excerpt: "Every reachable error must be explicitly named in `failsafe`."
                 .to_owned(),
             runnable_example_id: Some("01_hello".to_owned()),
+            section_id: None,
         }])
     }
 
@@ -812,6 +813,7 @@ impl DocsIndexPort for MockDocsIndex {
             decision_ids: vec!["D-179".to_owned()],
             markdown_excerpt: format!("Diagnostic documentation for `{error_code}`."),
             runnable_example_id: None,
+            section_id: None,
         }))
     }
 
@@ -823,6 +825,7 @@ impl DocsIndexPort for MockDocsIndex {
             decision_ids: vec!["D-004".to_owned()],
             markdown_excerpt: format!("Lexical entry for `{token_text}`."),
             runnable_example_id: None,
+            section_id: None,
         }))
     }
 }

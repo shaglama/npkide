@@ -415,6 +415,11 @@ export interface OptLegOutcome {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  /**
+   * The `failsafe` arm the exit status belongs to, such as `lesson_01.EBadInput`
+   * or `*` for the catch-all. Read from source; `null` for a clean exit or when
+   * another `exit` in the program could have written the same status.
+   */
   readonly trappedFailsafeError: string | null;
 }
 
@@ -437,6 +442,20 @@ export interface DocCard {
   readonly decisionIds: readonly string[];
   readonly markdownExcerpt: string;
   readonly runnableExampleId: string | null;
+  /** The bundle section this card starts, for reading it whole. */
+  readonly sectionId: number | null;
+}
+
+/** One section of the offline reference, whole, with its subsections. */
+export interface DocSection {
+  readonly id: number;
+  readonly title: string;
+  readonly sourceKind: "tutorial" | "spec";
+  readonly relPath: string;
+  readonly markdown: string;
+  readonly decisionIds: readonly string[];
+  readonly previousId: number | null;
+  readonly nextId: number | null;
 }
 
 export interface PackageGraphParams {
