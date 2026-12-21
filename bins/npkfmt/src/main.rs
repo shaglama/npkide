@@ -11,13 +11,19 @@ use nitpick_proto::domain::FormatConfig;
 use similar::TextDiff;
 
 fn print_help() {
-    println!("npkfmt 0.1.0 — Nitpick lossless formatter");
+    println!("npkfmt {VERSION} — Nitpick lossless formatter");
     println!("USAGE: npkfmt [--check] [--diff] [--stdin] [--max-width N] <file.npk...>");
     println!("EXIT: 0 clean/formatted, 1 diff needed (--check), 2 error or token-drift refusal");
 }
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("npkfmt {VERSION}");
+        return ExitCode::SUCCESS;
+    }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return ExitCode::SUCCESS;
@@ -44,16 +50,24 @@ fn main() -> ExitCode {
                         eprintln!("invalid --max-width value: {val}");
                         return ExitCode::from(2);
                     }
+                } else {
+                    eprintln!("missing --max-width value");
+                    return ExitCode::from(2);
                 }
             }
-            "--range" => {
-                i += 1; // reserved for line-range formatting
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown option: {flag}");
+                return ExitCode::from(2);
             }
             path => files.push(path.to_owned()),
         }
         i += 1;
     }
 
+    if use_stdin != files.is_empty() {
+        eprintln!("expected one or more file paths or --stdin");
+        return ExitCode::from(2);
+    }
     let cfg = FormatConfig {
         format_on_save: true,
         max_width,
@@ -69,8 +83,11 @@ fn main() -> ExitCode {
         }
         return match fmt.format_source(&buf, &cfg) {
             Ok(out) => {
-                if show_diff && out.changed {
-                    print!("{}", TextDiff::from_lines(&buf, &out.formatted_text).unified_diff());
+                if show_diff {
+                    print!(
+                        "{}",
+                        TextDiff::from_lines(&buf, &out.formatted_text).unified_diff()
+                    );
                 } else {
                     print!("{}", out.formatted_text);
                 }

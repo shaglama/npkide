@@ -12,7 +12,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::ChatStorePort;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use tokio::sync::Notify;
 
 fn now_utc_iso() -> String {
@@ -84,7 +84,8 @@ impl SqliteChatStore {
                 diff_proposal_id TEXT,
                 timestamp_utc TEXT NOT NULL,
                 UNIQUE(correlation_id, chunk_index)
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS thread_seq ON chat_messages(thread_id, seq);",
         )
         .map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to init chat schema: {e}"),
@@ -96,19 +97,22 @@ impl SqliteChatStore {
     }
 
     pub fn list_threads(&self) -> ProtoResult<Vec<String>> {
-        let guard = self.conn.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "chat mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "chat mutex poisoned".to_owned(),
+            })?;
         let mut stmt = guard
             .prepare("SELECT DISTINCT thread_id FROM chat_messages ORDER BY thread_id")
             .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
             })?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| NitpickProtoError::StorageOrIo {
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
-            })?;
+            }
+        })?;
         let mut threads = Vec::new();
         for r in rows {
             threads.push(r.map_err(|e| NitpickProtoError::StorageOrIo {
@@ -121,16 +125,13 @@ impl SqliteChatStore {
         Ok(threads)
     }
 
-    pub fn submit_user_reply(&self, thread_id: &str, markdown: &str) -> ProtoResult<ChatMessageRecord> {
-        let record = self.insert_message(
-            thread_id,
-            ChatRole::User,
-            "User",
-            markdown,
-            &format!("user-{}", now_utc_iso()),
-            0,
-            None,
-        )?;
+    pub fn submit_user_reply(
+        &self,
+        thread_id: &str,
+        markdown: &str,
+    ) -> ProtoResult<ChatMessageRecord> {
+        let record =
+            self.insert_message(thread_id, ChatRole::User, "User", markdown, "", 0, None)?;
         self.reply_notify.notify_waiters();
         Ok(record)
     }
@@ -146,9 +147,26 @@ impl SqliteChatStore {
         chunk_index: u32,
         diff_proposal_id: Option<&str>,
     ) -> ProtoResult<ChatMessageRecord> {
-        let guard = self.conn.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "chat mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "chat mutex poisoned".to_owned(),
+            })?;
+        // Use a distinct key for every non-streaming message without a caller ID.
+        let generated;
+        let correlation_id = if correlation_id.is_empty() {
+            generated = guard
+                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: e.to_string(),
+                })?;
+            generated.as_str()
+        } else {
+            correlation_id
+        };
         // Idempotent check on (correlation_id, chunk_index)
         if let Ok(existing) = guard.query_row(
             "SELECT seq, msg_id, thread_id, role, agent_badge, markdown, diff_proposal_id, timestamp_utc
@@ -204,6 +222,25 @@ impl SqliteChatStore {
         })
     }
 
+    pub async fn read_latest(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> ProtoResult<Vec<ChatMessageRecord>> {
+        let after = {
+            let db = self
+                .conn
+                .lock()
+                .map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: e.to_string(),
+                })?;
+            db.query_row("SELECT COALESCE((SELECT seq FROM chat_messages WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2), 0)",
+                params![thread_id, limit as i64], |r| r.get::<_,u64>(0))
+                .map_err(|e| NitpickProtoError::StorageOrIo { detail: e.to_string() })?
+        };
+        self.read_thread(Some(thread_id), after, limit).await
+    }
+
     fn latest_seq_in_thread(&self, thread_id: &str) -> u64 {
         self.conn
             .lock()
@@ -229,9 +266,12 @@ impl ChatStorePort for SqliteChatStore {
         limit: usize,
     ) -> ProtoResult<Vec<ChatMessageRecord>> {
         let tid = thread_id.unwrap_or("default");
-        let guard = self.conn.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "chat mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "chat mutex poisoned".to_owned(),
+            })?;
         let mut stmt = guard
             .prepare(
                 "SELECT seq, msg_id, thread_id, role, agent_badge, markdown, diff_proposal_id, timestamp_utc
@@ -293,44 +333,53 @@ impl ChatStorePort for SqliteChatStore {
         timeout_sec: u32,
     ) -> ProtoResult<McpChatAwaitReplyResponse> {
         let tid = thread_id.unwrap_or("default");
-        let baseline = self.latest_seq_in_thread(tid);
-        let _ = self.insert_message(
+        let question = self.insert_message(
             tid,
             ChatRole::Auditor,
             "Question",
             prompt_markdown,
-            &format!("await-{baseline}-{}", now_utc_iso()),
+            "",
             0,
             None,
         )?;
-        // Hard cap at 50s (safely under Codex CLI's 60s tool timeout!)
+        let baseline = question.seq;
         let capped_secs = timeout_sec.min(50) as u64;
         if capped_secs == 0 {
             return Ok(McpChatAwaitReplyResponse {
                 status: AwaitReplyStatus::InputRequired,
                 latest_seq: self.latest_seq_in_thread(tid),
                 reply_markdown: None,
-                selected_choice: quick_choices.first().cloned(),
+                selected_choice: None,
                 request_state: Some(format!("thread={tid};after={baseline}")),
             });
         }
-        let notified = tokio::time::timeout(
-            Duration::from_secs(capped_secs),
-            self.reply_notify.notified(),
-        )
-        .await;
-        let latest = self.latest_seq_in_thread(tid);
-        if notified.is_ok() {
-            let msgs = self.read_thread(Some(tid), baseline, 20).await?;
-            let user_msg = msgs.into_iter().rev().find(|m| m.role == ChatRole::User);
-            return Ok(McpChatAwaitReplyResponse {
-                status: AwaitReplyStatus::Replied,
-                latest_seq: latest,
-                reply_markdown: user_msg.as_ref().map(|m| m.markdown.clone()),
-                selected_choice: user_msg.map(|m| m.markdown),
-                request_state: None,
-            });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(capped_secs);
+        let mut after = baseline;
+        loop {
+            // Subscribe before reading so a reply cannot slip between query and wait.
+            let notified = self.reply_notify.notified();
+            let msgs = self.read_thread(Some(tid), after, 100).await?;
+            let count = msgs.len();
+            for msg in msgs {
+                after = msg.seq;
+                if msg.role == ChatRole::User {
+                    return Ok(McpChatAwaitReplyResponse {
+                        status: AwaitReplyStatus::Replied,
+                        latest_seq: msg.seq,
+                        selected_choice: quick_choices
+                            .iter()
+                            .find(|c| **c == msg.markdown)
+                            .cloned(),
+                        reply_markdown: Some(msg.markdown),
+                        request_state: None,
+                    });
+                }
+            }
+            if count < 100 && tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
         }
+        let latest = self.latest_seq_in_thread(tid);
         Ok(McpChatAwaitReplyResponse {
             status: AwaitReplyStatus::Timeout,
             latest_seq: latest,
@@ -368,7 +417,11 @@ mod tests {
                 .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
+        store.submit_user_reply("other", "No")?;
+        tokio::task::yield_now().await;
         store.submit_user_reply("t1", "Yes")?;
+        store.submit_user_reply("t1", "Second reply")?;
+        assert_eq!(store.read_thread(Some("t1"), 0, 10).await?.len(), 4);
         let res = waiter.await.map_err(|e| NitpickProtoError::StorageOrIo {
             detail: e.to_string(),
         })??;

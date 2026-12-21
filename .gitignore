@@ -11,3 +11,4 @@ dist/
 release/
 *.vsix
 *.tar.gz
+.nitpick/mcp-endpoint.json

@@ -39,7 +39,13 @@ fn try_scan_numeric(bytes: &[u8], start: usize) -> Option<(usize, SyntaxKind, bo
                         break;
                     }
                 }
-                if end > start + 2 {
+                let raw = &bytes[start..end];
+                // A valid suffixed literal can start with 0b or 0o, e.g.
+                // 0BADhexu16, 0binu8, or 0octu32.
+                let suffixed = raw
+                    .windows(3)
+                    .any(|w| matches!(w, b"hex" | b"oct" | b"bin"));
+                if end > start + 2 && !suffixed {
                     return Some((end, SyntaxKind::InvalidPrefixNum, true));
                 }
             }
@@ -148,7 +154,7 @@ fn advance_line_col(text: &str, line: &mut u32, col: &mut u32) {
             *line += 1;
             *col = 1;
         } else {
-            *col += 1;
+            *col += ch.len_utf16() as u32;
         }
     }
 }
@@ -191,7 +197,11 @@ pub fn lex(source: &str) -> (Vec<LexToken<'_>>, Vec<CompilerDiagnostic>) {
             }
             (e, SyntaxKind::BlockComment, false)
         } else if b == b'`' {
-            (scan_template_string(bytes, i), SyntaxKind::TemplateString, false)
+            (
+                scan_template_string(bytes, i),
+                SyntaxKind::TemplateString,
+                false,
+            )
         } else if b == b'"' {
             (scan_quoted(bytes, i, b'"'), SyntaxKind::StringLit, false)
         } else if b == b'\'' {

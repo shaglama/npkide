@@ -1,24 +1,29 @@
 {
   "name": "nitpick-vscode",
   "displayName": "Nitpick (Anvil Language Support)",
-  "description": "Nitpick (.npk) syntax highlighting, LSP 3.17 + nitpick/* safety extensions, npkfmt, and Inverted MCP bridge",
-  "version": "0.0.1",
+  "description": "Nitpick syntax highlighting, completions, document symbols, quick fixes and formatting with nitpickd",
+  "version": "0.0.2",
   "publisher": "alternative-intelligence-cp",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-only",
   "engines": {
     "vscode": "^1.90.0"
   },
   "main": "./dist/extension.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run typecheck && esbuild src/extension.ts --bundle --platform=node --target=node18 --external:vscode --outfile=dist/extension.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "contributes": {
     "languages": [
       {
         "id": "nitpick",
-        "aliases": ["Nitpick", "nitpick"],
-        "extensions": [".npk"],
+        "aliases": [
+          "Nitpick",
+          "nitpick"
+        ],
+        "extensions": [
+          ".npk"
+        ],
         "configuration": "../../grammars/textmate/language-configuration.json"
       }
     ],
@@ -30,10 +35,34 @@
       }
     ],
     "commands": [
-      { "command": "nitpick.showFailsafe", "title": "Nitpick: Show Failsafe Reachability" },
-      { "command": "nitpick.verifyZ3", "title": "Nitpick: Run Z3 Obligations" },
-      { "command": "nitpick.runDualOpt", "title": "Nitpick: Run -O0 vs -O2 Diff" },
-      { "command": "nitpick.format", "title": "Nitpick: Format with npkfmt" }
-    ]
-  }
+      {
+        "command": "nitpick.format",
+        "title": "Nitpick: Format with npkfmt"
+      },
+      {
+        "command": "nitpick.showFailsafe",
+        "title": "Nitpick: Inspect Failsafe Source"
+      }
+    ],
+    "configuration": {
+      "title": "Nitpick",
+      "properties": {
+        "nitpick.serverPath": {
+          "type": "string",
+          "default": "nitpickd",
+          "scope": "machine",
+          "description": "Path to the nitpickd executable."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/vscode": "1.90.0",
+    "@types/node": "20.17.30",
+    "esbuild": "0.25.12",
+    "vscode-languageclient": "9.0.1"
+  },
+  "activationEvents": [
+    "onLanguage:nitpick"
+  ]
 }

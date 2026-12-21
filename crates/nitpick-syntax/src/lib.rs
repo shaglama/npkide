@@ -7,14 +7,13 @@ pub mod parser;
 pub mod syntax_kind;
 
 use nitpick_proto::domain::{
-    ByteSpan, CodeFix, LineColRange, LosslessCstHandle, SemanticTokenRow, SyntaxToken,
-    TextEditHunk,
+    ByteSpan, CodeFix, LineColRange, LosslessCstHandle, SemanticTokenRow, SyntaxToken, TextEditHunk,
 };
 use nitpick_proto::ports::SyntaxEnginePort;
 use sha2::{Digest, Sha256};
 
-pub use crate::keywords::{KeywordCategory, KEYWORDS, is_keyword, keyword_category};
-pub use crate::lexer::{LexToken, lex};
+pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
+pub use crate::lexer::{lex, LexToken};
 pub use crate::parser::parse_to_green_node;
 pub use crate::syntax_kind::{NitpickLanguage, SyntaxKind, SyntaxNode, SyntaxTokenNode};
 
@@ -39,38 +38,32 @@ fn byte_to_line_col(source: &str, byte_offset: usize) -> (u32, u32) {
             line += 1;
             col = 1;
         } else {
-            col += 1;
+            col += ch.len_utf16() as u32;
         }
     }
     (line, col)
 }
 
 fn convert_prefixed_literal(text: &str) -> Option<String> {
-    if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        let cleaned = rest.replace('_', "");
-        let needs_leading_zero = cleaned
-            .chars()
-            .next()
-            .is_some_and(|c| !c.is_ascii_digit());
-        let suffix = if cleaned.len() <= 2 {
-            "hexu8"
-        } else if cleaned.len() <= 4 {
-            "hexu16"
-        } else if cleaned.len() <= 8 {
-            "hexu32"
-        } else {
-            "hexu64"
-        };
-        let prefix = if needs_leading_zero { "0" } else { "" };
-        return Some(format!("{prefix}{rest}{suffix}"));
-    }
-    if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
-        return Some(format!("{rest}binu8"));
-    }
-    if let Some(rest) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
-        return Some(format!("{rest}octu16"));
-    }
-    None
+    let (base, suffix, min_width) = match text.as_bytes().get(1)? {
+        b'x' | b'X' => (16, "hex", 8),
+        b'b' | b'B' => (2, "bin", 8),
+        b'o' | b'O' => (8, "oct", 16),
+        _ => return None,
+    };
+    let digits = text.get(2..)?.replace('_', "");
+    let value = u128::from_str_radix(&digits, base).ok()?;
+    let bits = (128 - value.leading_zeros()).max(min_width);
+    let prefix = if digits.starts_with(|c: char| c.is_ascii_digit()) {
+        ""
+    } else {
+        "0"
+    };
+    Some(format!(
+        "{prefix}{}{suffix}u{}",
+        digits.to_ascii_uppercase(),
+        bits.next_power_of_two()
+    ))
 }
 
 fn detect_taint_quickfixes(source: &str) -> Vec<CodeFix> {
@@ -122,10 +115,8 @@ fn detect_precedence_quickfixes(source: &str) -> Vec<CodeFix> {
         let after_trap = &line_text[trap_pos + 2..];
         let rhs_end = after_trap.find(';').unwrap_or(after_trap.len());
         let rhs = &after_trap[..rhs_end];
-        let has_arith_after_err = rhs.contains('+')
-            || rhs.contains('-')
-            || rhs.contains('*')
-            || rhs.contains('/');
+        let has_arith_after_err =
+            rhs.contains('+') || rhs.contains('-') || rhs.contains('*') || rhs.contains('/');
         if !has_arith_after_err {
             continue;
         }
@@ -159,7 +150,11 @@ fn detect_precedence_quickfixes(source: &str) -> Vec<CodeFix> {
                         end_line: line_no,
                         end_col,
                     },
-                    new_text: format!(" ({expr_lhs} ?! {}) {op_char} {}", err_name.trim(), rest.trim()),
+                    new_text: format!(
+                        " ({expr_lhs} ?! {}) {op_char} {}",
+                        err_name.trim(),
+                        rest.trim()
+                    ),
                 }],
             });
         }
@@ -415,12 +410,21 @@ mod tests {
     }
 
     #[test]
+    fn valid_suffixes_are_not_c_prefixes() {
+        let (_, diagnostics) = lex("0BADhexu16 0binu8 0octu32 0xFF");
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("0xFF"));
+    }
+
+    #[test]
     fn all_four_quickfixes_fire_on_fixtures() {
         let engine = SyntaxEngine::new();
 
         let lex_src = "int32:bad = 0xFF;\nint32:b = 0b1010;\nint32:o = 0o755;";
         let lex_fixes = engine.syntax_quickfixes(&engine.parse_cst(lex_src));
-        assert!(lex_fixes.iter().any(|f| f.code == "NITPICK-LEX-003" && f.edits[0].new_text == "0FFhexu8"));
+        assert!(lex_fixes
+            .iter()
+            .any(|f| f.code == "NITPICK-LEX-003" && f.edits[0].new_text == "0FFhexu8"));
         assert!(lex_fixes.iter().any(|f| f.edits[0].new_text == "1010binu8"));
         assert!(lex_fixes.iter().any(|f| f.edits[0].new_text == "755octu16"));
 
@@ -443,7 +447,11 @@ mod tests {
         let (tokens, diags) = lex(src);
         assert!(diags.is_empty());
         assert!(tokens.iter().any(|t| t.kind == SyntaxKind::TemplateString));
-        assert!(tokens.iter().any(|t| t.text == "0FFhexu8" && t.kind == SyntaxKind::IntLit));
-        assert!(tokens.iter().any(|t| t.text == "1T01tri" && t.kind == SyntaxKind::IntLit));
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "0FFhexu8" && t.kind == SyntaxKind::IntLit));
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "1T01tri" && t.kind == SyntaxKind::IntLit));
     }
 }

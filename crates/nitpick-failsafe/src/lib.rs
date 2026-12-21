@@ -9,7 +9,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::FailsafeGraphPort;
-use nitpick_syntax::{SyntaxKind, parse_syntax_tree};
+use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
 
 fn classify_error_id(error_id: &str) -> FailsafeArmCategory {
     let quoted = format!("\"{error_id}\"");
@@ -82,7 +82,8 @@ impl FailsafeGraphAnalyzer {
                 continue;
             }
             let text = node.text().to_string();
-            let start_line = byte_to_line(&self.source_text, usize::from(node.text_range().start()));
+            let start_line =
+                byte_to_line(&self.source_text, usize::from(node.text_range().start()));
             let end_line = byte_to_line(&self.source_text, usize::from(node.text_range().end()));
 
             if text.contains("func:failsafe") {
@@ -94,27 +95,21 @@ impl FailsafeGraphAnalyzer {
                 for sub in node.descendants() {
                     if sub.kind() == SyntaxKind::PickArm {
                         let arm_text = sub.text().to_string();
-                        let arm_line = byte_to_line(
-                            &self.source_text,
-                            usize::from(sub.text_range().start()),
-                        );
+                        let arm_line =
+                            byte_to_line(&self.source_text, usize::from(sub.text_range().start()));
                         if let Some(open) = arm_text.find('(') {
                             if let Some(close) = arm_text[open..].find(')') {
                                 let pat = arm_text[open + 1..open + close].trim();
                                 if pat == "*" {
                                     wildcard_line = arm_line;
                                 } else {
-                                    let exit_code = arm_text
-                                        .find("exit")
-                                        .and_then(|pos| {
-                                            let tail = arm_text[pos + 4..]
-                                                .trim_start_matches([' ', '(']);
-                                            let digits: String = tail
-                                                .chars()
-                                                .take_while(char::is_ascii_digit)
-                                                .collect();
-                                            digits.parse::<u8>().ok()
-                                        });
+                                    let exit_code = arm_text.find("exit").and_then(|pos| {
+                                        let tail =
+                                            arm_text[pos + 4..].trim_start_matches([' ', '(']);
+                                        let digits: String =
+                                            tail.chars().take_while(char::is_ascii_digit).collect();
+                                        digits.parse::<u8>().ok()
+                                    });
                                     for name in pat.split(',') {
                                         let id = name.trim();
                                         if !id.is_empty() {
@@ -259,9 +254,9 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
         let mut dead_arms = Vec::new();
         if !required_set.is_empty() {
             for arm_name in covered.keys() {
-                let matches_any = required_set.iter().any(|r| {
-                    r == arm_name || r.rsplit('.').next() == Some(arm_name.as_str())
-                });
+                let matches_any = required_set
+                    .iter()
+                    .any(|r| r == arm_name || r.rsplit('.').next() == Some(arm_name.as_str()));
                 if !matches_any {
                     dead_arms.push(arm_name.clone());
                 }
@@ -317,7 +312,7 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nitpick_oracle::{NpkcOracle, discover_npkc};
+    use nitpick_oracle::{discover_npkc, NpkcOracle};
     use nitpick_proto::domain::ShadowWorkspaceSnapshot;
     use nitpick_proto::ports::CompilerOraclePort;
     use std::fs;

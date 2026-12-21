@@ -1,5 +1,7 @@
 # Q1 — Desktop IDE Shell Feasibility Spike (`WP-04`)
 
+> Historical feasibility study. The candidate versions and estimates below predate the release. See section 4 for the shipped stack.
+
 - **Date**: 2026-12-20
 - **Host**: Linux x86_64, `DISPLAY=:0`, `NVIDIA GeForce RTX 3090` (driver `620.73.04`, 24576 MiB VRAM), `157Gi` RAM (`128Gi` available), `2.0T` free disk.
 - **Runtime Toolchain**: Node `v26.15.1`, npm `11.21.3`, `code` (VS Code) installed at `/usr/bin/code`, `xvfb-run` installed.
@@ -36,8 +38,8 @@
 
 Because `nitpickd` and `packages/nitpick-ui-views/` are decoupled behind frozen `@nitpick/protocol` contracts, **Option D2 (Electron + Vite + React 19 + Monaco + `dockview-react`)** gives a turnkey, zero-iframe, zero-`node-gyp`, fast-building desktop IDE (*Anvil*) directly in this repo without fighting `keytar`/`libsecret-1-dev` or Theia's heavy webpack/DI scaffolding on Node 26 — **while** `packages/nitpick-vscode/` (Option A `.vsix`) can also ship cleanly for `/usr/bin/code` / VSCodium / `agy` users. Alternatively, **Option B (Theia `1.78.0`)** remains viable if we verify `keytar@7.9.0` prebuild installs cleanly under Node 26 without `libsecret-1-dev` and accept Theia's heavier build/bundle footprint.
 
-## 4. Final Architectural Decision (Locked)
+## 4. Architecture shipped in 0.0.2
 
-- **Selected Desktop Shell (Track G)**: **Option D2 — Electron `45.x` + Vite `8` + React `19` + Monaco Editor `0.58` + `dockview-react` `8.11`**, serving the IDE workbench both as a native Electron desktop application and over localhost HTTP/WS for browser preview and automated UI testing.
-- **Rationale**: Eliminates `@theia/core`'s `keytar`/`libsecret-1-dev` native-addon build risk on Node `v26.15.1`, keeps frontend installs pure JS/TS with fast Vite builds, guarantees zero-iframe docking and RTX 3090 Chromium X11 stability (avoiding WebKitGTK `DMABuf` bugs), and preserves 100% component reuse in `packages/nitpick-ui-views/`.
-- **Companion Portable Extension (Stage 4)**: `packages/nitpick-vscode/` (Option A `.vsix`) remains planned for `/usr/bin/code`, VSCodium, and `agy` users.
+Anvil uses React 19, Monaco and Dockview, built with Vite 6. The browser and optional Electron shell load the same UI over loopback HTTP from `nitpickd`. This keeps the build independent of Theia's desktop dependencies and allows testing the production UI in Chromium. The Linux archive includes a browser launcher. Electron is a separate installation.
+
+The VS Code extension ships as a VSIX with a bundled language client. Both it and the Neovim integration launch `nitpickd --lsp`. See the [release decisions](../../meta/0.0.2.md) for the limits of each interface.

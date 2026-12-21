@@ -1,15 +1,16 @@
 // Lesson 3: Lexical Second-Class Borrows ($$i shared, $$m exclusive)
 mod:lesson_03;
 
-func:bump = NIL($$m int32:x) never fails {
-    x += 1i32;
-    pass NIL;
+func:bump = int32(int32->:x) never fails {
+    <-x = (<-x) + 1i32;
+    pass <-x;
 };
 
 func:main = int32(cstring[]:_~argv) {
     int32:counter = 0i32;
-    _?bump($$m counter);
-    discard(counter);
+    int32:after = raw bump($$m counter);
+    int32->:shared = $$i counter;
+    if ((<-shared) != after) { exit 2i32; }
     exit 0i32;
 };
 

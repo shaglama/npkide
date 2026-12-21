@@ -1,9 +1,9 @@
 {
   "name": "nitpick-ide-monorepo",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
-  "description": "Turnkey Nitpick IDE (Anvil) & Shared Safety/Verification UI Views — Phase-0 Seed (Model: Neon)",
-  "license": "Apache-2.0",
+  "description": "Anvil, a Nitpick IDE with compiler diagnostics, Z3 verification and editor integrations",
+  "license": "AGPL-3.0-only",
   "engines": {
     "node": ">=24.0.0",
     "npm": ">=10.0.0"
@@ -16,10 +16,12 @@
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "verify:contracts": "python3 -Werror -B check_phase0_seeds.py"
+    "verify:contracts": "python3 -Werror -B check_phase0_seeds.py",
+    "test:browser": "node tests/e2e/browser.mjs"
   },
   "devDependencies": {
     "typescript": "5.7.2",
-    "vitest": "2.1.8"
+    "vitest": "2.1.8",
+    "playwright-core": "1.66.1"
   }
 }

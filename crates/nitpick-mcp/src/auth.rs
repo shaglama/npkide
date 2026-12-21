@@ -44,6 +44,21 @@ pub fn runtime_dir() -> PathBuf {
         .join("nitpick")
 }
 
+fn write_private(path: &Path, data: &str) -> ProtoResult<()> {
+    use std::io::Write;
+    let write = || -> std::io::Result<()> {
+        let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        f.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(data.as_bytes())?;
+        f.persist(path)?;
+        Ok(())
+    };
+    write().map_err(|e| NitpickProtoError::StorageOrIo {
+        detail: format!("cannot write {}: {e}", path.display()),
+    })
+}
+
 pub fn write_session_and_token_files(
     workspace_root: &Path,
     http_endpoint: &str,
@@ -58,14 +73,12 @@ pub fn write_session_and_token_files(
     let short_hash = &hex::encode(ws_hash.finalize())[..8];
 
     let token_path = rt.join(format!("token-{short_hash}.secret"));
-    fs::write(&token_path, bearer_token).map_err(|e| NitpickProtoError::StorageOrIo {
-        detail: format!("failed to write token file: {e}"),
-    })?;
-    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        NitpickProtoError::StorageOrIo {
-            detail: format!("failed to chmod token file: {e}"),
-        }
-    })?;
+    if rt.is_symlink() || workspace_root.join(".nitpick").is_symlink() {
+        return Err(NitpickProtoError::UnsafePath {
+            path: "linked session directory".to_owned(),
+        });
+    }
+    write_private(&token_path, bearer_token)?;
 
     let session_json = serde_json::json!({
         "schemaVersion": 1,
@@ -77,19 +90,12 @@ pub fn write_session_and_token_files(
     });
     let session_path = rt.join("ide-session.json");
     let body = serde_json::to_string_pretty(&session_json).unwrap_or_default();
-    fs::write(&session_path, &body).map_err(|e| NitpickProtoError::StorageOrIo {
-        detail: format!("failed to write session file: {e}"),
-    })?;
-    let _ = fs::set_permissions(&session_path, fs::Permissions::from_mode(0o600));
-
-    // Mirror endpoint pointer (NO bearer secret!) into workspace `.nitpick/mcp-endpoint.json`
     let ws_npk = workspace_root.join(".nitpick");
-    if fs::create_dir_all(&ws_npk).is_ok() {
-        let ep_path = ws_npk.join("mcp-endpoint.json");
-        let _ = fs::write(&ep_path, &body);
-        let _ = fs::set_permissions(&ep_path, fs::Permissions::from_mode(0o600));
-    }
-
+    fs::create_dir_all(&ws_npk).map_err(|e| NitpickProtoError::StorageOrIo {
+        detail: e.to_string(),
+    })?;
+    write_private(&ws_npk.join("mcp-endpoint.json"), &body)?;
+    write_private(&session_path, &body)?;
     Ok((session_path, token_path))
 }
 
@@ -110,11 +116,17 @@ pub fn verify_origin_allowed(origin_header: Option<&str>) -> bool {
     let Some(origin) = origin_header else {
         return true;
     };
-    let trimmed = origin.trim();
-    trimmed == "null"
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
+    origin
+        .strip_prefix("http://")
+        .is_some_and(is_loopback_authority)
+}
+
+pub fn is_loopback_authority(value: &str) -> bool {
+    let Ok(authority) = value.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")
+        && (value == authority.host() || (authority.port_u16().is_some() && !value.contains('@')))
 }
 
 pub fn validate_mcp_header_parity(

@@ -1,11 +1,11 @@
-// Lesson 2: Base-Suffix & Balanced Ternary / Nonary Literals (NITPICK-LEX-003 forbids 0x/0b/0o)
+// Lesson 2: Base suffixes and balanced ternary (NITPICK-LEX-003 forbids 0x/0b/0o)
 mod:lesson_02;
 
 func:main = int32(cstring[]:_~argv) {
     uint8:mask = 0FFhexu8;
     uint8:bits = 1010_0101binu8;
     uint16:mode = 755octu16;
-    trit:t = 1T01tri;
+    tryte:t = 1T01tri;
     discard(mask);
     discard(bits);
     discard(mode);
@@ -15,7 +15,7 @@ func:main = int32(cstring[]:_~argv) {
 
 func:failsafe = int32(Error:e) {
     pick (e) {
-        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault, TbbErr) { exit 70i32; },
         (*) { exit 1i32; }
     }
     exit 1i32;

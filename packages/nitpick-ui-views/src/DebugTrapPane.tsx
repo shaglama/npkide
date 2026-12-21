@@ -23,7 +23,7 @@ function toBalancedTernary(num: number): string {
 export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
   const [decInput, setDecInput] = useState("5");
   const parsed = Number.parseInt(decInput, 10);
-  const valid = Number.isFinite(parsed);
+  const valid = /^[+-]?\d+$/.test(decInput.trim()) && parsed >= -2147483648 && parsed <= 2147483647;
 
   return (
     <div className="npk-pane">
@@ -35,13 +35,13 @@ export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
       </div>
 
       <div className="npk-section">
-        <div className="npk-section-label">Stage-2A Trap Breakpoint</div>
+        <div className="npk-section-label">Failsafe breakpoint</div>
         <div className="npk-card">
           <div>
-            Armed first-chance trap symbol: <code>@npk_failsafe</code>
+            Suggested LLDB breakpoint: <code>@npk_failsafe</code>
           </div>
           <div className="npk-sub">
-            Stage-3A DWARF v5 spec ready at <code>docs/compiler-handoffs/DWARF-V5-SPEC.md</code>{" "}
+            DWARF v5 proposal in <code>docs/compiler-handoffs/DWARF-V5-SPEC.md</code>{" "}
             with LLDB formatters in <code>tools/lldb/npk_lldb_formatters.py</code>.
           </div>
         </div>
@@ -87,7 +87,7 @@ export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
               </tr>
             </tbody>
           </table>
-        ) : null}
+        ) : <span role="alert">Enter a signed 32-bit decimal integer.</span>}
       </div>
     </div>
   );

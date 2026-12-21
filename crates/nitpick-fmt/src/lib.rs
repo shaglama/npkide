@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
-use nitpick_proto::domain::{FormatConfig, FormattedOutput, LineColRange, LosslessCstHandle, TextEditHunk};
+use nitpick_proto::domain::{
+    FormatConfig, FormattedOutput, LineColRange, LosslessCstHandle, TextEditHunk,
+};
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::FormatterPort;
-use nitpick_syntax::{LexToken, SyntaxKind, lex};
+use nitpick_syntax::{lex, LexToken, SyntaxKind};
 
 /// Wadler-Lindig document IR primitives (`O(n)` strictly-pretty layout).
 #[derive(Debug, Clone)]
@@ -17,12 +19,12 @@ pub enum Doc {
     Verbatim(String),
 }
 
-fn non_trivia_signature(source: &str) -> Vec<(SyntaxKind, String)> {
+fn non_trivia_signature(source: &str) -> Vec<(SyntaxKind, &str)> {
     let (tokens, _) = lex(source);
     tokens
         .into_iter()
         .filter(|t| !t.kind.is_trivia())
-        .map(|t| (t.kind, t.text.to_owned()))
+        .map(|t| (t.kind, t.text))
         .collect()
 }
 
@@ -199,7 +201,11 @@ fn is_unary_context(prev: Option<&LexToken<'_>>) -> bool {
     }
 }
 
-fn needs_space_between(prev: &LexToken<'_>, curr: &LexToken<'_>, prev_prev: Option<&LexToken<'_>>) -> bool {
+fn needs_space_between(
+    prev: &LexToken<'_>,
+    curr: &LexToken<'_>,
+    prev_prev: Option<&LexToken<'_>>,
+) -> bool {
     // Keep colon-bound declarations tight: `keyword:name` and `Type:param`
     if prev.kind == SyntaxKind::Colon || curr.kind == SyntaxKind::Colon {
         return false;
@@ -249,20 +255,28 @@ fn needs_space_between(prev: &LexToken<'_>, curr: &LexToken<'_>, prev_prev: Opti
     }
     // Keep generic angle brackets tight around `Rules<int32>`, `Result<T>`, `limit<r>`
     if curr.kind == SyntaxKind::LAngle
-        && matches!(
-            prev.kind,
-            SyntaxKind::Keyword | SyntaxKind::Ident
-        )
+        && matches!(prev.kind, SyntaxKind::Keyword | SyntaxKind::Ident)
         && matches!(
             prev.text,
-            "Rules" | "Result" | "Optional" | "Handle" | "Mutex" | "RwLock" | "Guard"
-                | "RGuard" | "Channel" | "Future" | "limit"
+            "Rules"
+                | "Result"
+                | "Optional"
+                | "Handle"
+                | "Mutex"
+                | "RwLock"
+                | "Guard"
+                | "RGuard"
+                | "Channel"
+                | "Future"
+                | "limit"
         )
     {
         return false;
     }
     if prev.kind == SyntaxKind::RAngle
-        && (curr.kind == SyntaxKind::Colon || curr.kind == SyntaxKind::LBracket || curr.kind == SyntaxKind::LParen)
+        && (curr.kind == SyntaxKind::Colon
+            || curr.kind == SyntaxKind::LBracket
+            || curr.kind == SyntaxKind::LParen)
     {
         return false;
     }
@@ -275,7 +289,9 @@ fn needs_space_between(prev: &LexToken<'_>, curr: &LexToken<'_>, prev_prev: Opti
         return true;
     }
     // Keep `limit<r> Type:x` and `$$m Type:x` separated cleanly
-    if prev.kind == SyntaxKind::RAngle && matches!(curr.kind, SyntaxKind::Keyword | SyntaxKind::Ident) {
+    if prev.kind == SyntaxKind::RAngle
+        && matches!(curr.kind, SyntaxKind::Keyword | SyntaxKind::Ident)
+    {
         return true;
     }
     // Keep unary `-` tight in unary contexts
@@ -308,8 +324,10 @@ fn needs_space_between(prev: &LexToken<'_>, curr: &LexToken<'_>, prev_prev: Opti
     if matches!(prev.kind, SyntaxKind::LAngle | SyntaxKind::RAngle)
         || matches!(curr.kind, SyntaxKind::LAngle | SyntaxKind::RAngle)
     {
-        if matches!(prev.text, "Rules" | "Result" | "Optional" | "Handle" | "Mutex" | "RwLock" | "limit")
-            || curr.kind == SyntaxKind::RAngle
+        if matches!(
+            prev.text,
+            "Rules" | "Result" | "Optional" | "Handle" | "Mutex" | "RwLock" | "limit"
+        ) || curr.kind == SyntaxKind::RAngle
             || prev.kind == SyntaxKind::LAngle
         {
             return false;
@@ -324,8 +342,22 @@ fn needs_space_between(prev: &LexToken<'_>, curr: &LexToken<'_>, prev_prev: Opti
     matches!(
         (prev.kind, curr.kind),
         (
-            SyntaxKind::Ident | SyntaxKind::Keyword | SyntaxKind::IntLit | SyntaxKind::FloatLit | SyntaxKind::StringLit | SyntaxKind::TemplateString | SyntaxKind::CharLit | SyntaxKind::RBracket | SyntaxKind::RParen,
-            SyntaxKind::Ident | SyntaxKind::Keyword | SyntaxKind::IntLit | SyntaxKind::FloatLit | SyntaxKind::StringLit | SyntaxKind::TemplateString | SyntaxKind::CharLit
+            SyntaxKind::Ident
+                | SyntaxKind::Keyword
+                | SyntaxKind::IntLit
+                | SyntaxKind::FloatLit
+                | SyntaxKind::StringLit
+                | SyntaxKind::TemplateString
+                | SyntaxKind::CharLit
+                | SyntaxKind::RBracket
+                | SyntaxKind::RParen,
+            SyntaxKind::Ident
+                | SyntaxKind::Keyword
+                | SyntaxKind::IntLit
+                | SyntaxKind::FloatLit
+                | SyntaxKind::StringLit
+                | SyntaxKind::TemplateString
+                | SyntaxKind::CharLit
         )
     )
 }
@@ -478,7 +510,10 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                     out.push('\n');
                 }
             }
-            let extra_indent = usize::from(force_contract_break || (is_contract_kw(tok) && pending_newlines > 0 && indent_level == 0));
+            let extra_indent = usize::from(
+                force_contract_break
+                    || (is_contract_kw(tok) && pending_newlines > 0 && indent_level == 0),
+            );
             push_indent(&mut out, indent_level + extra_indent);
             current_col = (indent_level + extra_indent) * indent_unit.len();
             line_start = false;
@@ -574,7 +609,9 @@ impl FormatterPort for NitpickFormatter {
         let orig_lines: Vec<&str> = cst.lossless_text.lines().collect();
         let new_lines: Vec<&str> = full.formatted_text.lines().collect();
         let start = range.start_line.saturating_sub(1) as usize;
-        let end = (range.end_line as usize).min(orig_lines.len()).min(new_lines.len());
+        let end = (range.end_line as usize)
+            .min(orig_lines.len())
+            .min(new_lines.len());
         if start >= end {
             return Ok(Vec::new());
         }
@@ -634,7 +671,10 @@ mod tests {
         let fmt = NitpickFormatter::with_injected_drift();
         let src = "func:main = int32() {\n    pass (read_byte(buf, pos) ?! EBadHdr) + 1i64;\n};\n";
         let res = fmt.format_source(src, &default_cfg());
-        assert!(matches!(res, Err(NitpickProtoError::FormatTokenDrift { .. })));
+        assert!(matches!(
+            res,
+            Err(NitpickProtoError::FormatTokenDrift { .. })
+        ));
     }
 
     #[test]
@@ -653,7 +693,10 @@ mod tests {
         let fmt = NitpickFormatter::new();
         let src = "pass (read_byte(buf,pos)?!EBadHdr)+1i64;\n";
         let out = fmt.format_source(src, &default_cfg())?;
-        assert_eq!(out.formatted_text, "pass (read_byte(buf, pos) ?! EBadHdr) + 1i64;\n");
+        assert_eq!(
+            out.formatted_text,
+            "pass (read_byte(buf, pos) ?! EBadHdr) + 1i64;\n"
+        );
         Ok(())
     }
 }

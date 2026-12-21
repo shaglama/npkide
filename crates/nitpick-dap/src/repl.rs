@@ -34,7 +34,11 @@ pub fn format_value(raw_bytes_hex: &str, nitpick_type: &str) -> StructuredDebugV
         "trit" | "tryte" | "npk::Trit" | "npk::Tryte" => {
             format!("{} ({val})", to_balanced_ternary(val))
         }
-        t if t.contains("Handle") => format!("Handle(slot={}, gen={})", val & 0xFFFF, (val >> 32) & 0xFFFF),
+        t if t.contains("Handle") => format!(
+            "Handle(slot={}, gen={})",
+            val & 0xFFFF,
+            (val >> 32) & 0xFFFF
+        ),
         t if t.contains("Result") => format!("pass({val})"),
         _ => format!("{cleaned}hex ({val})"),
     };

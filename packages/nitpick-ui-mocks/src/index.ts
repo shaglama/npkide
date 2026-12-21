@@ -20,10 +20,10 @@ export const MOCK_SHA256 =
 export const MOCK_IDE_CONFIG: NitpickIdeConfigV1 = {
   profile: "standard",
   toolchain: {
-    npkc_path: "/home/randy/Workspace/REPOS/nitpick/build/npkc",
-    npkg_path: "/home/randy/Workspace/REPOS/nitpick/build/builder",
-    llvm_bin_dir: "/home/randy/.local/bin",
-    z3_path: "/home/randy/.local/bin/z3",
+    npkc_path: "/opt/nitpick/bin/npkc",
+    npkg_path: "/opt/nitpick/bin/builder",
+    llvm_bin_dir: "/usr/bin",
+    z3_path: "/usr/bin/z3",
     nikos_bin_dir: "/usr/local/bin",
     extra_picky_no_wildx: false,
     shadow_debounce_ms: 350,

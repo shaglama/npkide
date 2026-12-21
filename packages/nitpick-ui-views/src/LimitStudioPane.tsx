@@ -6,35 +6,44 @@ export interface LimitStudioPaneProps {
   readonly onJumpToLine?: (line: number) => void;
 }
 
-function parseSimpleLiteral(raw: string): number | null {
+export function parseSimpleLiteral(raw: string): bigint | null {
   const s = raw.trim().replace(/_/g, "");
-  const m = /^(-?[0-9]+)(?:[iu](?:8|16|32|64|128))?$/.exec(s);
-  if (m?.[1] !== undefined) {
-    return Number(m[1]);
-  }
-  const h = /^([0-9][0-9A-Fa-f]*)hex(?:[iu](?:8|16|32|64))?$/.exec(s);
-  if (h?.[1] !== undefined) {
-    return Number.parseInt(h[1], 16);
-  }
-  const b = /^([01]+)bin(?:[iu](?:8|16|32|64))?$/.exec(s);
-  if (b?.[1] !== undefined) {
-    return Number.parseInt(b[1], 2);
-  }
+  const literal = s.replace(/[iu](8|16|32|64|128|256|512|1024|2048|4096)$/, "");
+  if (/^-?\d+$/.test(literal)) return BigInt(literal);
+  if (/^\d[\da-fA-F]*hex$/.test(literal)) return BigInt("0x" + literal.slice(0, -3));
+  if (/^[01]+bin$/.test(literal)) return BigInt("0b" + literal.slice(0, -3));
+  if (/^[0-7]+oct$/.test(literal)) return BigInt("0o" + literal.slice(0, -3));
   return null;
 }
 
-function evalClause(clause: string, val: number): boolean {
-  const c = clause.trim();
-  const numMatch = /(-?[0-9]+)/.exec(c.replace(/\$/g, ""));
-  if (numMatch?.[1] === undefined) return true;
-  const bound = Number(numMatch[1]);
-  if (c.includes(">=")) return val >= bound;
-  if (c.includes("<=")) return val <= bound;
-  if (c.includes(">")) return val > bound;
-  if (c.includes("<")) return val < bound;
-  if (c.includes("==")) return val === bound;
-  if (c.includes("!=")) return val !== bound;
-  return true;
+export function evalClause(clause: string, val: bigint): boolean | null {
+  const match = /^\s*\$\s*(>=|<=|==|!=|>|<)\s*(\S+)\s*$/.exec(clause);
+  if (!match?.[2]) return null;
+  const bound = parseSimpleLiteral(match[2]);
+  if (bound === null) return null;
+  switch (match[1]) {
+    case ">=":
+      return val >= bound;
+    case "<=":
+      return val <= bound;
+    case ">":
+      return val > bound;
+    case "<":
+      return val < bound;
+    case "==":
+      return val === bound;
+    case "!=":
+      return val !== bound;
+    default:
+      return null;
+  }
+}
+
+function evaluate(clauses: readonly string[], value: bigint | null) {
+  if (!clauses.length || value === null) return null;
+  const checks = clauses.map((cl) => evalClause(cl, value));
+  if (checks.includes(false)) return false;
+  return checks.includes(null) ? null : true;
 }
 
 export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
@@ -49,7 +58,9 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
       </div>
 
       <div className="npk-section">
-        <div className="npk-section-label">Live Boundary Scratchpad (accepts 50i32, 0FFhexu8, 1010binu8)</div>
+        <div className="npk-section-label">
+          Live Boundary Scratchpad (accepts 50i32, 0FFhexu8, 1010binu8)
+        </div>
         <div className="npk-inline-row">
           <input
             type="text"
@@ -70,8 +81,8 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
           <div className="npk-empty">No `Rules&lt;T&gt;` declarations in active file.</div>
         ) : (
           data.rules.map((r) => {
-            const passed =
-              sampleVal !== null && r.clauses.every((cl) => evalClause(cl, sampleVal));
+            const passed = evaluate(r.clauses, sampleVal);
+            const zero = evaluate(r.clauses, 0n);
             return (
               <div key={r.ruleName} className="npk-card">
                 <div className="npk-card-title-row">
@@ -79,11 +90,13 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
                     Rules&lt;{r.targetType}&gt;:{r.ruleName}
                   </span>
                   <span
-                    className={`npk-badge ${r.includesVacantZero ? "npk-badge-ok" : "npk-badge-warn"}`}
+                    className={`npk-badge ${zero === null ? "npk-badge-muted" : zero ? "npk-badge-ok" : "npk-badge-warn"}`}
                   >
-                    {r.includesVacantZero
-                      ? "VACANT-ZERO SAFE"
-                      : "EXCLUDES 0 (NO STRUCT FIELD)"}
+                    {zero === null
+                      ? "VACANT-ZERO UNKNOWN"
+                      : zero
+                        ? "VACANT-ZERO SAFE"
+                        : "EXCLUDES 0 (NO STRUCT FIELD)"}
                   </span>
                 </div>
                 <div className="npk-mono npk-sub">
@@ -92,8 +105,12 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
                 {sampleVal !== null ? (
                   <div className="npk-sub">
                     Sample <code>{sampleInput}</code>:{" "}
-                    <strong className={passed ? "npk-text-ok" : "npk-text-err"}>
-                      {passed ? "PASS" : "LIMIT VIOLATED"}
+                    <strong
+                      className={
+                        passed === null ? "npk-sub" : passed ? "npk-text-ok" : "npk-text-err"
+                      }
+                    >
+                      {passed === null ? "UNSUPPORTED CLAUSE" : passed ? "PASS" : "LIMIT VIOLATED"}
                     </strong>
                   </div>
                 ) : null}

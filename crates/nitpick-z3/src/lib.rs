@@ -9,10 +9,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nitpick_proto::domain::{ElisionSummary, ProofObligationRow, ProofState, ProofStatusResponse, SmtRowRecord};
+use nitpick_proto::domain::{
+    ElisionSummary, ProofObligationRow, ProofState, ProofStatusResponse, SmtRowRecord,
+};
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::Z3VerifierPort;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -28,10 +30,6 @@ pub fn discover_z3(configured: Option<&Path>) -> Option<PathBuf> {
         if p.is_file() {
             return Some(p);
         }
-    }
-    let fb = Path::new("/home/randy/.local/bin/z3");
-    if fb.is_file() {
-        return Some(fb.to_path_buf());
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
@@ -66,7 +64,11 @@ fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("(define-fun ") {
-            let name = rest.split_whitespace().next().unwrap_or("").trim_matches('|');
+            let name = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('|');
             if let Some(val_line) = lines.get(i + 1) {
                 let val = val_line.trim().trim_end_matches(')').trim();
                 if !name.is_empty() && !val.is_empty() {
@@ -129,6 +131,111 @@ impl Z3VerifierService {
         })
     }
 
+    /// Each compiler file has one shared preamble and a series of push/check/pop
+    /// blocks. Run the whole file once and keep checker-only rows out of the zip.
+    pub async fn verify_batches(
+        &self,
+        rows: &[SmtRowRecord],
+        scripts: &BTreeMap<String, String>,
+        rlimit: u64,
+        timeout_ms: u64,
+    ) -> ProtoResult<ProofStatusResponse> {
+        let mut obligations: Vec<_> = rows.iter().map(|r| proof_row(r, r.tier)).collect();
+        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, row) in rows.iter().enumerate().filter(|(_, row)| row.encoded) {
+            groups.entry(&row.file_index).or_default().push(i);
+        }
+        for (file, indices) in groups {
+            let script = scripts
+                .get(file)
+                .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+                    detail: format!("missing SMT input for {file}"),
+                })?;
+            let states = self
+                .check_batch(script, indices.len(), rlimit, timeout_ms)
+                .await?;
+            for (idx, state) in indices.into_iter().zip(states) {
+                obligations[idx].state = state;
+            }
+        }
+        Ok(summarize(obligations))
+    }
+
+    async fn check_batch(
+        &self,
+        script: &str,
+        count: usize,
+        rlimit: u64,
+        timeout_ms: u64,
+    ) -> ProtoResult<Vec<ProofState>> {
+        let error = |detail: String| NitpickProtoError::OracleExecFailed { detail };
+        let key = format!("batch:{}", cache_key(script, 1, rlimit));
+        if let Ok(db) = self.cache.lock() {
+            if let Ok(text) = db.query_row(
+                "SELECT state FROM smt_cache WHERE cache_key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            ) {
+                return parse_batch(&text, count);
+            }
+        }
+        let z3 = self
+            .z3_path
+            .as_ref()
+            .ok_or_else(|| error("Z3 not found. Set Z3 or add z3 to PATH.".into()))?;
+        let mut child = Command::new(z3)
+            .kill_on_drop(true)
+            .args([
+                "-in",
+                "smt.random_seed=0",
+                "sat.random_seed=0",
+                "lp.dio=false",
+            ])
+            .arg(format!("rlimit={rlimit}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| error(format!("failed to start Z3: {e}")))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| error("no Z3 stdin".into()))?;
+        // Drain the pipes while writing so large inputs cannot deadlock.
+        let solve = async {
+            let send = async {
+                stdin.write_all(script.as_bytes()).await?;
+                drop(stdin);
+                Ok::<_, std::io::Error>(())
+            };
+            let (_, output) = tokio::try_join!(send, child.wait_with_output())?;
+            Ok::<_, std::io::Error>(output)
+        };
+        let Ok(result) = tokio::time::timeout(Duration::from_millis(timeout_ms), solve).await
+        else {
+            return Ok(vec![ProofState::Budget; count]);
+        };
+        let output = result.map_err(|e| error(format!("Z3 I/O error: {e}")))?;
+        if !output.status.success() {
+            return Err(error(format!(
+                "Z3 failed: {}{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let states = parse_batch(&text, count)?;
+        if !states.contains(&ProofState::Budget) {
+            if let Ok(db) = self.cache.lock() {
+                let _ = db.execute(
+                    "INSERT OR REPLACE INTO smt_cache VALUES (?1, ?2, '')",
+                    params![key, text],
+                );
+            }
+        }
+        Ok(states)
+    }
+
     pub async fn verify_smt2_script(
         &self,
         smt2: &str,
@@ -173,6 +280,7 @@ impl Z3VerifierService {
 
         let started = Instant::now();
         let mut child = Command::new(z3)
+            .kill_on_drop(true)
             .arg("-in")
             .arg("smt.random_seed=0")
             .arg("sat.random_seed=0")
@@ -196,14 +304,15 @@ impl Z3VerifierService {
             let _ = stdin.shutdown().await;
         }
 
-        let output = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
-            .await
-            .map_err(|_| NitpickProtoError::OracleExecFailed {
-                detail: format!("z3 timed out after {timeout_ms}ms"),
-            })?
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("z3 wait failed: {e}"),
-            })?;
+        let output =
+            tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
+                .await
+                .map_err(|_| NitpickProtoError::OracleExecFailed {
+                    detail: format!("z3 timed out after {timeout_ms}ms"),
+                })?
+                .map_err(|e| NitpickProtoError::OracleExecFailed {
+                    detail: format!("z3 wait failed: {e}"),
+                })?;
 
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -235,74 +344,99 @@ impl Z3VerifierService {
     }
 }
 
+fn parse_batch(output: &str, count: usize) -> ProtoResult<Vec<ProofState>> {
+    let states: Vec<_> = output
+        .lines()
+        .filter_map(|line| match line.trim() {
+            "unsat" => Some(ProofState::Discharged),
+            "sat" => Some(ProofState::Open),
+            "unknown" => Some(ProofState::Budget),
+            _ => None,
+        })
+        .collect();
+    if states.len() != count || output.lines().count() != count {
+        return Err(NitpickProtoError::OracleExecFailed {
+            detail: format!("Z3 verdicts do not match {count} compiler checks"),
+        });
+    }
+    Ok(states)
+}
+
+fn proof_row(r: &SmtRowRecord, tier: u8) -> ProofObligationRow {
+    ProofObligationRow {
+        id: format!("{}_{}", r.file_index, r.row_k),
+        symbol: r.symbol.clone(),
+        kind: r.kind,
+        state: if r.encoded {
+            ProofState::Queued
+        } else {
+            ProofState::Checker
+        },
+        tier,
+        smt_sha256: r.hash64.clone(),
+        line: r.site_line,
+        rlimit_used: None,
+        wall_ms: None,
+        candidate_counterexample: None,
+    }
+}
+
+fn summarize(obligations: Vec<ProofObligationRow>) -> ProofStatusResponse {
+    let total = u32::try_from(obligations.len()).unwrap_or(0);
+    let discharged = u32::try_from(
+        obligations
+            .iter()
+            .filter(|o| o.state == ProofState::Discharged)
+            .count(),
+    )
+    .unwrap_or(0);
+    let open = u32::try_from(
+        obligations
+            .iter()
+            .filter(|o| o.state == ProofState::Open)
+            .count(),
+    )
+    .unwrap_or(0);
+    let budget = u32::try_from(
+        obligations
+            .iter()
+            .filter(|o| o.state == ProofState::Budget)
+            .count(),
+    )
+    .unwrap_or(0);
+    ProofStatusResponse {
+        obligations,
+        elision_summary: ElisionSummary {
+            total,
+            discharged,
+            open,
+            budget,
+        },
+    }
+}
+
 #[async_trait]
 impl Z3VerifierPort for Z3VerifierService {
-    async fn enqueue_obligations(
-        &self,
-        rows: Vec<SmtRowRecord>,
-        tier: u8,
-    ) -> ProtoResult<String> {
-        let mut guard = self.rows.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "z3 rows mutex poisoned".to_owned(),
-        })?;
-        guard.clear();
-        for r in rows {
-            guard.push(ProofObligationRow {
-                id: format!("{}_{}", r.file_index, r.row_k),
-                symbol: r.symbol,
-                kind: r.kind,
-                state: if r.encoded {
-                    ProofState::Queued
-                } else {
-                    ProofState::Checker
-                },
-                tier,
-                smt_sha256: r.hash64,
-                line: r.site_line,
-                rlimit_used: None,
-                wall_ms: None,
-                candidate_counterexample: None,
-            });
-        }
+    async fn enqueue_obligations(&self, rows: Vec<SmtRowRecord>, tier: u8) -> ProtoResult<String> {
+        let mut guard = self
+            .rows
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "z3 rows mutex poisoned".to_owned(),
+            })?;
+        *guard = rows.iter().map(|row| proof_row(row, tier)).collect();
         Ok(format!("z3-job-tier{tier}-{}", guard.len()))
     }
 
     async fn query_status(&self, _uri: &str) -> ProtoResult<ProofStatusResponse> {
-        let guard = self.rows.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "z3 rows mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .rows
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "z3 rows mutex poisoned".to_owned(),
+            })?;
         let obligations = guard.clone();
-        let total = u32::try_from(obligations.len()).unwrap_or(0);
-        let discharged = u32::try_from(
-            obligations
-                .iter()
-                .filter(|o| o.state == ProofState::Discharged)
-                .count(),
-        )
-        .unwrap_or(0);
-        let open = u32::try_from(
-            obligations
-                .iter()
-                .filter(|o| o.state == ProofState::Open)
-                .count(),
-        )
-        .unwrap_or(0);
-        let budget = u32::try_from(
-            obligations
-                .iter()
-                .filter(|o| o.state == ProofState::Budget)
-                .count(),
-        )
-        .unwrap_or(0);
-        Ok(ProofStatusResponse {
-            obligations,
-            elision_summary: ElisionSummary {
-                total,
-                discharged,
-                open,
-                budget,
-            },
-        })
+        Ok(summarize(obligations))
     }
 
     async fn synthesize_repro_test(&self, obligation_id: &str) -> ProtoResult<String> {
@@ -319,6 +453,17 @@ impl Z3VerifierPort for Z3VerifierService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_ambiguous_verdicts() -> ProtoResult<()> {
+        assert_eq!(
+            parse_batch("sat\nunsat\nunknown\n", 3)?,
+            [ProofState::Open, ProofState::Discharged, ProofState::Budget]
+        );
+        assert!(parse_batch("sat\n", 2).is_err());
+        assert!(parse_batch("error\nunsat\n", 1).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn real_z3_discharges_unsat_extracts_sat_model_and_hits_cache() -> ProtoResult<()> {

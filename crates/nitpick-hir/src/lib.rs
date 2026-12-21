@@ -12,7 +12,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkspaceManifestPort;
-use nitpick_syntax::{SyntaxKind, parse_syntax_tree};
+use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
 use toml_edit::DocumentMut;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,10 +196,16 @@ fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
         if let Some(v) = tc.get("nikos_bin_dir").and_then(toml::Value::as_str) {
             cfg.toolchain.nikos_bin_dir = Some(v.to_owned());
         }
-        if let Some(v) = tc.get("extra_picky_no_wildx").and_then(toml::Value::as_bool) {
+        if let Some(v) = tc
+            .get("extra_picky_no_wildx")
+            .and_then(toml::Value::as_bool)
+        {
             cfg.toolchain.extra_picky_no_wildx = v;
         }
-        if let Some(v) = tc.get("shadow_debounce_ms").and_then(toml::Value::as_integer) {
+        if let Some(v) = tc
+            .get("shadow_debounce_ms")
+            .and_then(toml::Value::as_integer)
+        {
             if let Ok(u) = u32::try_from(v) {
                 cfg.toolchain.shadow_debounce_ms = u;
             }
@@ -241,7 +247,9 @@ fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
         }
         if let Some(v) = fm.get("indent_spaces").and_then(toml::Value::as_integer) {
             if let Ok(u) = u32::try_from(v) {
-                cfg.formatter.indent_spaces = u;
+                if u <= 16 {
+                    cfg.formatter.indent_spaces = u;
+                }
             }
         }
     }
@@ -252,7 +260,10 @@ fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
         if let Some(v) = mc.get("transport").and_then(toml::Value::as_str) {
             cfg.mcp_server.transport = parse_transport_str(v);
         }
-        if let Some(v) = mc.get("await_reply_max_sec").and_then(toml::Value::as_integer) {
+        if let Some(v) = mc
+            .get("await_reply_max_sec")
+            .and_then(toml::Value::as_integer)
+        {
             if let Ok(u) = u32::try_from(v) {
                 cfg.mcp_server.await_reply_max_sec = u;
             }
@@ -306,12 +317,14 @@ impl WorkspaceManifestService {
 #[async_trait]
 impl WorkspaceManifestPort for WorkspaceManifestService {
     async fn load_manifest(&self, manifest_path: &str) -> ProtoResult<NitpickManifest> {
-        let text = fs::read_to_string(manifest_path).map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: format!("failed to read manifest {manifest_path}: {e}"),
-        })?;
-        let doc: toml::Value = toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: format!("invalid TOML in {manifest_path}: {e}"),
-        })?;
+        let text =
+            fs::read_to_string(manifest_path).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("failed to read manifest {manifest_path}: {e}"),
+            })?;
+        let doc: toml::Value =
+            toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("invalid TOML in {manifest_path}: {e}"),
+            })?;
         let project = doc.get("project").and_then(toml::Value::as_table);
         let build = doc.get("build").and_then(toml::Value::as_table);
         let caps = project
@@ -491,20 +504,37 @@ mod tests {
         })?;
         let tree = build_item_tree(&src);
         assert_eq!(tree.module_name.as_deref(), Some("pump_ctrl"));
-        assert!(tree.items.iter().any(|i| i.kind == ItemKind::Struct && i.name == "PumpState"));
-        assert!(tree.items.iter().any(|i| i.kind == ItemKind::Func && i.name == "compute_step_flow"));
-        assert!(tree.items.iter().any(|i| i.kind == ItemKind::Func && i.name == "failsafe"));
+        assert!(tree
+            .items
+            .iter()
+            .any(|i| i.kind == ItemKind::Struct && i.name == "PumpState"));
+        assert!(tree
+            .items
+            .iter()
+            .any(|i| i.kind == ItemKind::Func && i.name == "compute_step_flow"));
+        assert!(tree
+            .items
+            .iter()
+            .any(|i| i.kind == ItemKind::Func && i.name == "failsafe"));
         // Editing whitespace inside a function body does NOT change interface hash
         let edited = src.replace("st.ticks += 1i64;", "st.ticks +=   1i64;");
-        assert_eq!(tree.interface_blake3, build_item_tree(&edited).interface_blake3);
+        assert_eq!(
+            tree.interface_blake3,
+            build_item_tree(&edited).interface_blake3
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn loads_real_nitpick_toml() -> ProtoResult<()> {
-        let svc = WorkspaceManifestService::new();
-        let manifest = svc
-            .load_manifest("/home/randy/Workspace/REPOS/nitpick/nitpick.toml")
+    async fn loads_nitpick_toml() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nitpick.toml");
+        fs::write(
+            &path,
+            "[project]\nname = 'npkc'\n[build]\nentry = 'src/npkc.npk'\n",
+        )?;
+        let manifest = WorkspaceManifestService::new()
+            .load_manifest(&path.display().to_string())
             .await?;
         assert_eq!(manifest.project_name, "npkc");
         assert_eq!(manifest.entry_rel_path, "src/npkc.npk");
@@ -521,8 +551,10 @@ mod tests {
             detail: e.to_string(),
         })?;
         let original = "# Team header comment\nprofile = \"standard\"\n\n[toolchain]\n# Keep this note\nshadow_debounce_ms = 350\n";
-        fs::write(cfg_dir.join("ide.toml"), original).map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: e.to_string(),
+        fs::write(cfg_dir.join("ide.toml"), original).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
         })?;
 
         let svc = WorkspaceManifestService::new();

@@ -1,8 +1,8 @@
 {
   "name": "@nitpick/protocol",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Frozen Phase-0 TypeScript wire contracts for nitpick/* LSP extensions, Inverted AI Harness MCP tools, nitpick.lock v1, and .nitpick/ide.toml (WP-01 Seed)",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

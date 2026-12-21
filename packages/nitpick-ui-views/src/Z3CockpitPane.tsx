@@ -34,8 +34,8 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
     <div className="npk-pane">
       <div className="npk-pane-header">
         <div>
-          <span className="npk-pane-title">Z3 22-Kind Proof Cockpit</span>
-          <span className="npk-badge npk-badge-ok">{pct}% elidable</span>
+          <span className="npk-pane-title">Z3 proof obligations</span>
+          <span className="npk-badge npk-badge-ok">{pct}% discharged</span>
         </div>
         {onRunObligations ? (
           <button type="button" className="npk-btn npk-btn-primary" onClick={onRunObligations}>
@@ -65,13 +65,9 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
           onChange={(e) => setKindFilter(e.target.value)}
         >
           <option value="all">all kinds ({total})</option>
-          <option value="div-zero">div-zero</option>
-          <option value="div-min">div-min</option>
-          <option value="overflow">overflow</option>
-          <option value="bounds">bounds</option>
-          <option value="limit-subsume">limit-subsume</option>
-          <option value="failsafe-post">failsafe-post</option>
-          <option value="exhaustive">exhaustive</option>
+          {Array.from(new Set(data.obligations.map(o => o.kind))).sort().map(kind => (
+            <option key={kind} value={kind}>{kind}</option>
+          ))}
         </select>
       </div>
 
@@ -81,7 +77,7 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
             <th>Site</th>
             <th>Kind</th>
             <th>State</th>
-            <th>rlimit</th>
+            <th>Tier</th>
             <th>Witness</th>
           </tr>
         </thead>
@@ -89,7 +85,7 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
           {filtered.length === 0 ? (
             <tr>
               <td colSpan={5} className="npk-empty">
-                No obligations loaded yet. Click &quot;Run --obligations + Z3&quot;.
+                No matching obligations.
               </td>
             </tr>
           ) : (
@@ -108,7 +104,7 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
                 <td>
                   <span className={`npk-badge ${badgeClass(ob.state)}`}>{ob.state}</span>
                 </td>
-                <td className="npk-mono">{ob.rlimitUsed ?? "-"}</td>
+                <td className="npk-mono">{ob.tier || "–"}</td>
                 <td className="npk-mono">
                   {ob.candidateCounterexample
                     ? Object.entries(ob.candidateCounterexample)

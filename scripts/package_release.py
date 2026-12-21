@@ -11,17 +11,22 @@ Produces:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import gzip
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
-import shutil
+import re
+import subprocess
+import tempfile
 import stat
 import sys
 import tarfile
 import tomllib
 import zipfile
+from xml.sax.saxutils import escape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BINARIES = ("nitpickd", "npkfmt", "nitpick-mcp-stdio", "npkdb")
@@ -39,6 +44,7 @@ CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".js" ContentType="application/javascript" />
   <Default Extension=".map" ContentType="application/octet-stream" />
   <Default Extension=".ts" ContentType="text/plain" />
+  <Default Extension=".txt" ContentType="text/plain" />
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
   <Default Extension=".xml" ContentType="text/xml" />
@@ -91,6 +97,29 @@ def add_dir_to_tar(
             add_file_to_tar(tf, fpath, f"{arc_prefix}/{rel_path}")
 
 
+@contextmanager
+def reproducible_tar(path: Path):
+    # Tar member times alone do not control the timestamp in the gzip header.
+    with gzip.GzipFile(filename=str(path), mode="wb", mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tf:
+            yield tf
+
+
+def npm_notices(packages: tuple[str, ...]) -> bytes:
+    """Collect notices for the JS packages shipped in the compiled assets."""
+    notices = []
+    for name in packages:
+        root = REPO_ROOT / "node_modules" / name
+        package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        files = sorted(p for p in root.iterdir() if p.is_file() and
+                       p.name.lower().startswith(("license", "licence", "thirdpartynotices")))
+        if not files:
+            raise FileNotFoundError(f"Missing notice for {name}")
+        notices.append(f"{package['name']} {package['version']}")
+        notices.extend(p.read_text(encoding="utf-8").strip() for p in files)
+    return ("\n\n".join(notices) + "\n").encode("utf-8")
+
+
 def build_linux_bundle(version: str, out_dir: Path) -> Path:
     bundle_name = f"npkide-{version}-linux-x86_64"
     archive_path = out_dir / f"{bundle_name}.tar.gz"
@@ -101,10 +130,13 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
         p = release_dir / bin_name
         if not p.is_file():
             raise FileNotFoundError(f"Missing release binary: {p}")
+        reported = subprocess.check_output([p, "--version"], text=True, timeout=10).strip()
+        if reported != f"{bin_name} {version}":
+            raise ValueError(f"Version mismatch for {p}: {reported}")
     if not (ui_dist_dir / "index.html").is_file():
         raise FileNotFoundError(f"Missing built UI bundle: {ui_dist_dir / 'index.html'}")
 
-    with tarfile.open(archive_path, mode="w:gz") as tf:
+    with reproducible_tar(archive_path) as tf:
         for bin_name in BINARIES:
             add_file_to_tar(
                 tf,
@@ -136,7 +168,16 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             f"{bundle_name}/share/nitpick-ide/grammars",
             skip_dirs={"node_modules", "build", ".git"},
         )
-        add_file_to_tar(tf, REPO_ROOT / "README.md", f"{bundle_name}/README.md", mode=0o644)
+        for rel in (
+            "README.md", "docs/anvil.png", "meta/0.0.2.md",
+            "packages/nitpick-vscode/README.md", "packaging/onboarding/06_inverted_mcp_harness.md",
+        ):
+            add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/{rel}", mode=0o644)
+        notices = npm_notices((
+            "react", "react-dom", "scheduler", "dockview", "dockview-react", "dockview-core",
+            "monaco-editor", "@vscode/diff", "dompurify", "marked",
+        ))
+        add_bytes_to_tar(tf, f"{bundle_name}/UI-NOTICES.txt", notices, 0o644)
         add_file_to_tar(tf, REPO_ROOT / "LICENSE", f"{bundle_name}/LICENSE", mode=0o644)
 
     return archive_path
@@ -152,7 +193,8 @@ def build_vsix(version: str, out_dir: Path) -> Path:
         raise FileNotFoundError(f"Missing VS Code extension build: {vscode_dist / 'extension.js'}")
 
     pkg = json.loads((vscode_dir / "package.json").read_text(encoding="utf-8"))
-    pkg["version"] = version
+    if pkg["version"] != version:
+        raise ValueError("VS Code manifest and workspace versions differ")
     for lang in pkg.get("contributes", {}).get("languages", []):
         if "configuration" in lang:
             lang["configuration"] = "./grammars/language-configuration.json"
@@ -169,10 +211,10 @@ def build_vsix(version: str, out_dir: Path) -> Path:
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
     <Identity Language="en-US" Id="{ext_id}" Version="{version}" Publisher="{publisher}" />
-    <DisplayName>{display_name}</DisplayName>
-    <Description xml:space="preserve">{description}</Description>
+    <DisplayName>{escape(display_name)}</DisplayName>
+    <Description xml:space="preserve">{escape(description)}</Description>
     <License>extension/LICENSE</License>
-    <Categories>Programming Languages,Linters,Debuggers,Formatters</Categories>
+    <Categories>Programming Languages,Formatters</Categories>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.90.0" />
     </Properties>
@@ -203,14 +245,7 @@ def build_vsix(version: str, out_dir: Path) -> Path:
             "extension/package.json",
             (json.dumps(pkg, indent=2) + "\n").encode("utf-8"),
         )
-        for root, dirs, files in os.walk(vscode_dist):
-            dirs.sort()
-            root_path = Path(root)
-            rel_root = root_path.relative_to(vscode_dist)
-            for fname in sorted(files):
-                fpath = root_path / fname
-                rel = (rel_root / fname).as_posix() if str(rel_root) != "." else fname
-                write_zip_bytes(zf, f"extension/dist/{rel}", fpath.read_bytes())
+        write_zip_bytes(zf, "extension/dist/extension.js", (vscode_dist / "extension.js").read_bytes())
         write_zip_bytes(
             zf,
             "extension/grammars/language-configuration.json",
@@ -222,7 +257,13 @@ def build_vsix(version: str, out_dir: Path) -> Path:
             (tm_dir / "nitpick.tmLanguage.json").read_bytes(),
         )
         write_zip_bytes(zf, "extension/LICENSE", (REPO_ROOT / "LICENSE").read_bytes())
-        write_zip_bytes(zf, "extension/README.md", (REPO_ROOT / "README.md").read_bytes())
+        write_zip_bytes(zf, "extension/README.md", (vscode_dir / "README.md").read_bytes())
+        notices = npm_notices((
+            "vscode-languageclient", "vscode-jsonrpc", "vscode-languageserver-protocol",
+            "vscode-languageserver-types", "vscode-languageclient/node_modules/semver",
+            "minimatch", "brace-expansion", "balanced-match",
+        ))
+        write_zip_bytes(zf, "extension/THIRD-PARTY-NOTICES.txt", notices)
 
     return vsix_path
 
@@ -232,7 +273,7 @@ def build_neovim_bundle(version: str, out_dir: Path) -> Path:
     archive_path = out_dir / f"{bundle_name}.tar.gz"
     nvim_dir = REPO_ROOT / "editors" / "neovim-nitpick"
 
-    with tarfile.open(archive_path, mode="w:gz") as tf:
+    with reproducible_tar(archive_path) as tf:
         add_dir_to_tar(tf, nvim_dir, bundle_name)
         add_file_to_tar(tf, REPO_ROOT / "LICENSE", f"{bundle_name}/LICENSE", mode=0o644)
 
@@ -257,17 +298,22 @@ def main() -> int:
 
     version: str = args.version
     out_dir = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "release" / f"v{version}")
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?", version):
+        parser.error("expected a release version such as 0.0.2")
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    linux_bundle = build_linux_bundle(version, out_dir)
-    vsix = build_vsix(version, out_dir)
-    nvim_bundle = build_neovim_bundle(version, out_dir)
-    sums = write_checksums(out_dir, [linux_bundle, vsix, nvim_bundle])
-
-    for p in (linux_bundle, vsix, nvim_bundle, sums):
-        print(f"{p.name} ({p.stat().st_size} bytes)")
+    # Never remove user files from --out-dir. Publish only the four artifacts
+    # after all builds and checksums have succeeded.
+    with tempfile.TemporaryDirectory(dir=out_dir) as staging:
+        stage = Path(staging)
+        artifacts = [
+            build_linux_bundle(version, stage),
+            build_vsix(version, stage),
+            build_neovim_bundle(version, stage),
+        ]
+        artifacts.append(write_checksums(stage, artifacts))
+        for p in artifacts:
+            print(f"{p.name} ({p.stat().st_size} bytes)")
+            p.replace(out_dir / p.name)
     return 0
 
 

@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub use crate::budget::{SpendCircuitBreaker, redact_secrets};
+pub use crate::budget::{redact_secrets, SpendCircuitBreaker};
 
 #[derive(Debug)]
 pub struct OutboundHarnessService {
@@ -52,12 +52,11 @@ impl OutboundHarnessService {
             "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.ollama_addr
         );
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
+        stream.write_all(req.as_bytes()).await.map_err(|e| {
+            NitpickProtoError::OracleExecFailed {
                 detail: e.to_string(),
-            })?;
+            }
+        })?;
         let mut buf = Vec::new();
         stream
             .read_to_end(&mut buf)
@@ -80,9 +79,12 @@ impl OutboundHarnessPort for OutboundHarnessService {
             f64::from(req.max_tokens) * 0.00001
         };
         {
-            let mut guard = self.breaker.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "breaker mutex poisoned".to_owned(),
-            })?;
+            let mut guard = self
+                .breaker
+                .lock()
+                .map_err(|_| NitpickProtoError::StorageOrIo {
+                    detail: "breaker mutex poisoned".to_owned(),
+                })?;
             guard.record_spend(estimated_usd)?;
         }
         let redacted_last = req

@@ -68,12 +68,13 @@ body,
 }
 
 .anvil-topbar {
-  height: 44px;
+  min-height: 46px;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 12px;
+  padding: 6px 12px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -113,11 +114,11 @@ body,
 }
 
 .anvil-statusbar {
-  height: 24px;
+  min-height: 28px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 12px;
+  gap: 16px;
+  padding: 6px 12px;
   font-size: 11px;
   font-family: var(--mono);
   background: var(--bg-panel);
@@ -474,26 +475,81 @@ body,
   line-height: 1.4;
 }
 
-.anvil-editor-wrap {
+.anvil-monaco-host {
   height: 100%;
   width: 100%;
-  display: flex;
-  flex-direction: column;
+  overflow: hidden;
 }
 
-.anvil-quickfix-bar {
-  display: flex;
-  align-items: center;
+.anvil-topbar .npk-select {
+  max-width: min(230px, 40vw);
+}
+
+.anvil-toolbar-group {
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 4px 8px;
-  background: var(--bg-card);
-  border-bottom: 1px solid var(--border);
-  font-size: 11px;
 }
 
-.anvil-monaco-host {
+.anvil-statusbar [role="status"] {
   flex: 1;
-  min-height: 0;
-  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.anvil-empty {
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.diagnostic, .quickfix {
+  text-align: left;
+  align-self: flex-start;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.anvil-main .dv-dockview {
+  --dv-tabs-and-actions-container-background-color: var(--bg-input);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-panel);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-input);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-panel);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-input);
+  --dv-activegroup-visiblepanel-tab-color: var(--accent);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--fg);
+  --dv-activegroup-hiddenpanel-tab-color: var(--fg-muted);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--fg-muted);
+  --dv-group-view-background-color: var(--bg-panel);
+  --dv-separator-border: var(--border);
+  --dv-tabs-and-actions-container-height: 34px;
+  --dv-tabs-and-actions-container-font-size: 12px;
+}
+
+.anvil-shell dialog {
+  padding: 22px;
+  width: min(400px, 90vw);
+  background: var(--bg-panel);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 12px 48px #0006;
+}
+
+.anvil-shell dialog::backdrop {
+  background: #0007;
+}
+
+.anvil-shell dialog form {
+  display: grid;
+  gap: 14px;
+}
+
+.anvil-shell dialog .anvil-toolbar-group {
+  justify-content: flex-end;
+}
+
+.anvil-shell dialog strong {
+  font-size: 16px;
 }

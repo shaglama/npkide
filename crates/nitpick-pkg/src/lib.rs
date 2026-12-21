@@ -12,7 +12,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::PackageResolverPort;
-use nitpick_syntax::{SyntaxKind, lex};
+use nitpick_syntax::{lex, SyntaxKind};
 use sha2::{Digest, Sha256};
 
 fn is_valid_sha1_hex(s: &str) -> bool {
@@ -31,6 +31,9 @@ fn scan_directory_npk_files(dir: &Path, out: &mut Vec<PathBuf>) -> ProtoResult<(
             detail: e.to_string(),
         })?;
         let path = entry.path();
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !matches!(name, ".git" | "target" | "build" | "node_modules") {
@@ -40,13 +43,13 @@ fn scan_directory_npk_files(dir: &Path, out: &mut Vec<PathBuf>) -> ProtoResult<(
             out.push(path);
         }
     }
-    out.sort();
     Ok(())
 }
 
 pub fn analyze_package_dir(pkg_dir: &Path) -> ProtoResult<(String, CapabilityBlastRadius)> {
     let mut files = Vec::new();
     scan_directory_npk_files(pkg_dir, &mut files)?;
+    files.sort();
 
     let mut hasher = Sha256::new();
     let mut uses_wild = false;
@@ -60,7 +63,12 @@ pub fn analyze_package_dir(pkg_dir: &Path) -> ProtoResult<(String, CapabilityBla
         let text = fs::read_to_string(file).map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to read {}: {e}", file.display()),
         })?;
-        hasher.update(file.file_name().and_then(|s| s.to_str()).unwrap_or("").as_bytes());
+        hasher.update(
+            file.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .as_bytes(),
+        );
         hasher.update(text.as_bytes());
 
         let (tokens, _) = lex(&text);

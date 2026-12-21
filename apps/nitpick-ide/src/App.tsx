@@ -1,24 +1,9 @@
 import type {
-  BorrowRangesResponse,
   DocCard,
   DualOptDiffResponse,
-  FailsafePathsResponse,
-  LimitInferenceResponse,
   NitpickIdeConfigV1,
-  PackageGraphResponse,
-  ProofStatusResponse,
+  TextEditHunk,
 } from "@nitpick/protocol";
-import {
-  MOCK_BORROW_RANGES,
-  MOCK_DOC_CARD,
-  MOCK_DUAL_OPT_DIFF,
-  MOCK_FAILSAFE_PATHS,
-  MOCK_IDE_CONFIG,
-  MOCK_LIMIT_INFERENCE,
-  MOCK_NIKOS_REPORT,
-  MOCK_PACKAGE_GRAPH,
-  MOCK_PROOF_STATUS,
-} from "@nitpick/ui-mocks";
 import {
   BorrowSwimlanePane,
   DebugTrapPane,
@@ -31,640 +16,657 @@ import {
   Z3CockpitPane,
   type DoctorEntry,
   type OfflineDocsExample,
-  type UiChatMessage,
-  type UiDiffProposal,
 } from "@nitpick/ui-views";
+import { DockviewReact, type DockviewReadyEvent, type IDockviewPanelProps } from "dockview-react";
 import {
-  DockviewReact,
-  type DockviewReadyEvent,
-  type IDockviewPanelProps,
-} from "dockview-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   analyzeCode,
   decideProposal,
   fetchChat,
   fetchConfig,
   fetchDoctor,
-  fetchFile,
-  fetchFiles,
   fetchOllamaModels,
   formatCode,
   patchConfig,
   postChat,
   runDualOpt,
-  saveFile,
   searchDocs,
   type AnalyzePayload,
 } from "./apiClient.js";
-import { ensureNitpickMonacoRegistered, monaco } from "./nitpickMonaco.js";
+import { monaco } from "./nitpickMonaco.js";
+import { changed, useWorkspace, type Document } from "./workspace.js";
 
-const DEFAULT_SAMPLE_CODE = `mod:pump_ctrl;
-
-error:ESensorOffline;
-error:ECavitation;
-
-Rules<int32>:r_duty_pct = { $ >= 0i32, $ <= 100i32 };
-Rules<int32>:r_nonzero_div = { $ >= 1i32, $ <= 1000i32 };
-Rules<int32>:r_cruise_pct = { $ >= 20i32, $ <= 80i32 };
-
-pub struct:PumpState = {
-    limit<r_duty_pct> int32:duty;
-    int64:ticks;
-    sealed bool:armed;
+type Editor = monaco.editor.IStandaloneCodeEditor;
+type Api = DockviewReadyEvent["api"];
+type Theme = "anvil-dark" | "anvil-light" | "anvil-high-contrast";
+const panels = createContext<Record<string, ReactNode>>({});
+const components = {
+  panel: ({ api }: IDockviewPanelProps) => useContext(panels)[api.id] ?? null,
+};
+const titles = {
+  problems: "Problems",
+  failsafe: "Failsafe",
+  borrows: "Borrows",
+  limits: "Limits",
+  z3: "Z3",
+  docs: "Docs",
+  chat: "Chat & Diffs",
+  diffopt: "-O0 / -O2",
+  debug: "Base Lens",
+  settings: "Settings",
 };
 
-pub func:compute_step_flow = int32(
-    $$i PumpState:st,
-    limit<r_nonzero_div> int32:divisor
-) never fails {
-    pass (st.duty / divisor);
-};
-
-pub func:main = int32(cstring[]:_~argv) {
-    PumpState:pump = PumpState { duty: 0i32, ticks: 0i64, armed: true };
-    fixed int32:flow = _!compute_step_flow($$i pump, 5i32);
-    discard(flow);
-    exit 0i32;
-};
-
-func:failsafe = int32(Error:e) {
-    pick (e) {
-        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) {
-            exit 70i32;
-        },
-        (IntOverflow, LimitViolated, DivByZero) {
-            exit 65i32;
-        },
-        (*) {
-            exit 1i32;
-        }
-    }
-    exit 1i32;
-};
-`;
-
-interface IdeStore {
-  activeFile: string;
-  code: string;
-  theme: "anvil-dark" | "anvil-light" | "anvil-high-contrast";
-  analysis: AnalyzePayload | null;
-  failsafe: FailsafePathsResponse;
-  borrows: BorrowRangesResponse;
-  limits: LimitInferenceResponse;
-  proofStatus: ProofStatusResponse;
-  diffOpt: DualOptDiffResponse;
-  packageGraph: PackageGraphResponse;
-  docsHits: DocCard[];
-  docsExamples: OfflineDocsExample[];
-  config: NitpickIdeConfigV1;
-  doctor: Record<string, DoctorEntry> | undefined;
-  chatMessages: UiChatMessage[];
-  proposals: UiDiffProposal[];
-  ollamaModels: string[];
-  onCodeChange: (next: string) => void;
-  onJumpToLine: (line: number) => void;
-  onSyncArms: () => void;
-  onRunObligations: () => void;
-  onRunDualOpt: () => void;
-  onSearchDocs: (q: string) => void;
-  onLoadExample: (ex: OfflineDocsExample) => void;
-  onPatchConfig: (patch: string) => void;
-  onSendChat: (md: string) => void;
-  onApproveProposal: (id: string) => void;
-  onRejectProposal: (id: string) => void;
-  onCursorMove: (line: number, col: number) => void;
-  editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>;
+function layout(api: Api, preset: string, title: string) {
+  api.clear();
+  const editor = api.addPanel({ id: "editor", component: "panel", title });
+  const add = (
+    id: keyof typeof titles,
+    ref: typeof editor,
+    direction: "right" | "below" | "within",
+  ) =>
+    api.addPanel({
+      id,
+      component: "panel",
+      title: titles[id],
+      ...(direction === "right" ? { initialWidth: Math.round(window.innerWidth * 0.38) } : {}),
+      ...(direction === "below" ? { initialHeight: Math.round(window.innerHeight * 0.25) } : {}),
+      position: { referencePanel: ref, direction },
+    });
+  const first = preset === "formal-audit" ? "z3" : preset === "learner" ? "docs" : "failsafe";
+  const side = add(first, editor, "right");
+  for (const id of ["failsafe", "borrows", "limits", "z3", "docs", "chat"] as const) {
+    if (id !== first) add(id, side, "within");
+  }
+  const bottom = add("problems", editor, "below");
+  for (const id of ["diffopt", "debug", "settings"] as const) add(id, bottom, "within");
+  side.api.setActive();
+  bottom.api.setActive();
+  editor.api.setActive();
 }
 
-function MonacoEditorPanel({ params }: IDockviewPanelProps<{ store: IdeStore }>) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const storeRef = useRef(params.store);
-  storeRef.current = params.store;
-
+function EditorPanel({
+  doc,
+  editorRef,
+  cursorRef,
+  theme,
+}: {
+  doc: Document;
+  editorRef: React.RefObject<Editor | null>;
+  cursorRef: React.RefObject<HTMLSpanElement | null>;
+  theme: Theme;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const initialTheme = useRef(theme);
   useEffect(() => {
-    ensureNitpickMonacoRegistered();
-    if (!hostRef.current) return;
-    const editor = monaco.editor.create(hostRef.current, {
-      value: storeRef.current.code,
-      language: "nitpick",
-      theme: storeRef.current.theme,
+    if (!host.current) return;
+    const editor = monaco.editor.create(host.current, {
+      model: doc.model,
+      theme: initialTheme.current,
       automaticLayout: true,
       minimap: { enabled: false },
-      fontSize: 13,
+      fontSize: 14,
+      lineHeight: 21,
+      scrollBeyondLastLine: false,
+      padding: { top: 10 },
       fontFamily: "JetBrains Mono, Fira Code, ui-monospace, monospace",
     });
-    storeRef.current.editorRef.current = editor;
-    editor.onDidChangeModelContent(() => {
-      storeRef.current.onCodeChange(editor.getValue());
-    });
-    editor.onDidChangeCursorPosition((ev) => {
-      storeRef.current.onCursorMove(ev.position.lineNumber, ev.position.column);
-    });
+    editorRef.current = editor;
+    editor.restoreViewState(doc.view);
+    const cursor = () => {
+      const pos = editor.getPosition();
+      if (pos && cursorRef.current)
+        cursorRef.current.textContent = `Ln ${pos.lineNumber}, Col ${pos.column}`;
+    };
+    editor.onDidChangeCursorPosition(cursor);
+    cursor();
     return () => {
-      storeRef.current.editorRef.current = null;
+      doc.view = editor.saveViewState();
+      editorRef.current = null;
       editor.dispose();
     };
-  }, []);
+  }, [doc, editorRef, cursorRef]);
+  return <div ref={host} className="anvil-monaco-host" />;
+}
 
-  const quickfixes = params.store.analysis?.quickfixes ?? [];
-  return (
-    <div className="anvil-editor-wrap">
-      {quickfixes.length > 0 ? (
-        <div className="anvil-quickfix-bar">
-          <strong>Quick-Fixes:</strong>
-          {quickfixes.slice(0, 4).map((qf, idx) => (
-            <span key={`${qf.code}-${idx}`} className="npk-badge npk-badge-warn">
-              {qf.code}: {qf.title}
-            </span>
-          ))}
-        </div>
-      ) : null}
-      <div ref={hostRef} className="anvil-monaco-host" />
-    </div>
-  );
+function Empty({ children }: { children: ReactNode }) {
+  return <div className="npk-pane anvil-empty">{children}</div>;
 }
 
 export function App() {
-  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-  const dockApiRef = useRef<DockviewReadyEvent["api"] | null>(null);
-  const [backendLive, setBackendLive] = useState(false);
-  const [files, setFiles] = useState<string[]>(["src/pump_ctrl.npk"]);
-  const [activeFile, setActiveFile] = useState("src/pump_ctrl.npk");
-  const [code, setCode] = useState(DEFAULT_SAMPLE_CODE);
-  const [theme, setTheme] = useState<"anvil-dark" | "anvil-light" | "anvil-high-contrast">(
-    "anvil-dark",
-  );
-  const [layoutPreset, setLayoutPreset] = useState("systems-builder");
-  const [cursor, setCursor] = useState({ line: 1, col: 1 });
-  const [statusMsg, setStatusMsg] = useState("Ready");
-
+  const editor = useRef<Editor | null>(null);
+  const cursor = useRef<HTMLSpanElement>(null);
+  const dock = useRef<Api | null>(null);
+  const [theme, setTheme] = useState<Theme>("anvil-dark");
+  const [preset, setPreset] = useState("systems-builder");
+  const [status, setStatus] = useState("Connecting…");
   const [analysis, setAnalysis] = useState<AnalyzePayload | null>(null);
-  const [failsafe, setFailsafe] = useState<FailsafePathsResponse>(MOCK_FAILSAFE_PATHS);
-  const [borrows, setBorrows] = useState<BorrowRangesResponse>(MOCK_BORROW_RANGES);
-  const [limits, setLimits] = useState<LimitInferenceResponse>(MOCK_LIMIT_INFERENCE);
-  const [proofStatus, setProofStatus] = useState<ProofStatusResponse>(MOCK_PROOF_STATUS);
-  const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse>(MOCK_DUAL_OPT_DIFF);
-  const [packageGraph, setPackageGraph] = useState<PackageGraphResponse>(MOCK_PACKAGE_GRAPH);
-  const [docsHits, setDocsHits] = useState<DocCard[]>([MOCK_DOC_CARD]);
-  const [docsExamples, setDocsExamples] = useState<OfflineDocsExample[]>([]);
-  const [config, setConfig] = useState<NitpickIdeConfigV1>(MOCK_IDE_CONFIG);
-  const [doctor, setDoctor] = useState<Record<string, DoctorEntry> | undefined>(undefined);
-  const [chatMessages, setChatMessages] = useState<UiChatMessage[]>([]);
-  const [proposals, setProposals] = useState<UiDiffProposal[]>([]);
-  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+  const revision = useRef(0);
+  const invalidate = useCallback(() => {
+    ++revision.current;
+    setAnalysis(null);
+    setDiffOpt(null);
+    setBusy(false);
+    setStatus("Ready");
+  }, []);
+  const { active, files, drafts, online, saving, open, save, dialog, setDialog } = useWorkspace(
+    setStatus,
+    invalidate,
+  );
+  const [docs, setDocs] = useState<{ hits: DocCard[]; examples: OfflineDocsExample[] }>({
+    hits: [],
+    examples: [],
+  });
+  const searchId = useRef(0);
+  const [config, setConfig] = useState<NitpickIdeConfigV1 | null>(null);
+  const [doctor, setDoctor] = useState<Record<string, DoctorEntry>>();
+  const [chat, setChat] = useState<Awaited<ReturnType<typeof fetchChat>>>(null);
+  const [models, setModels] = useState<string[]>([]);
+  const path = active?.path ?? "";
+  const dirty = !!active && changed(active);
+  const isNpk = path.endsWith(".npk");
+  const title = path ? `${dirty ? "● " : ""}${path}` : "Editor";
+  const proof = analysis?.proofStatus;
+  const show = (id: string) => dock.current?.getPanel(id)?.api.setActive();
+  const reset = (name = preset) => {
+    if (dock.current) layout(dock.current, name, title);
+  };
+  useEffect(() => {
+    document.body.dataset.theme = theme;
+    if (active) monaco.editor.setTheme(theme);
+  }, [theme, active]);
+  useEffect(() => {
+    dock.current?.getPanel("editor")?.api.setTitle(title);
+    document.title = `${title} — Anvil`;
+  }, [title]);
 
-  const applyDiagnosticsToMonaco = useCallback((diags: AnalyzePayload["diagnostics"]) => {
-    const editor = editorRef.current;
-    const model = editor?.getModel();
-    if (!model) return;
+  const search = useCallback(async (q: string) => {
+    const id = ++searchId.current;
+    const data = await searchDocs(q);
+    if (id === searchId.current && data) setDocs(data);
+  }, []);
+  const refreshChat = useCallback(async () => {
+    const data = await fetchChat();
+    if (data) setChat((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
+  }, []);
+  useEffect(() => {
+    if (!online) return;
+    void fetchDoctor().then((data) => setDoctor(data ?? undefined));
+    void fetchConfig().then(setConfig);
+    void search("failsafe");
+    void refreshChat();
+    void fetchOllamaModels().then(setModels);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshChat();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [online, refreshChat, search]);
+
+  function jump(line: number, column = 1) {
+    show("editor");
+    editor.current?.revealLineInCenter(line);
+    editor.current?.setPosition({ lineNumber: line, column });
+    editor.current?.focus();
+  }
+
+  function apply(edits: readonly TextEditHunk[]) {
+    if (!active || !edits.length) return;
+    const model = active.model;
+    model.pushStackElement();
+    model.pushEditOperations(
+      [],
+      edits.map(({ range: r, newText }) => ({
+        range: new monaco.Range(r.startLine, r.startCol, r.endLine, r.endCol),
+        text: newText,
+      })),
+      () => null,
+    );
+    model.pushStackElement();
+    jump(edits[0]!.range.startLine);
+    setStatus("Edit applied · review and save when ready");
+  }
+
+  async function analyze(verify: boolean) {
+    if (!active || !isNpk || busy) return;
+    const id = ++revision.current;
+    setBusy(true);
+    setAnalysis(null);
+    setStatus(verify ? "Checking proof obligations…" : "Analyzing…");
+    const { model } = active;
+    monaco.editor.setModelMarkers(model, "nitpickd", []);
+    const result = await analyzeCode(path, model.getValue(), verify);
+    if (revision.current !== id) return;
+    setBusy(false);
+    if (!result) {
+      setStatus("Analysis failed · check nitpickd and workspace configuration");
+      return;
+    }
+    setAnalysis(result);
     monaco.editor.setModelMarkers(
       model,
       "nitpickd",
-      diags.map((d) => ({
-        startLineNumber: Math.max(1, d.range.startLine),
-        startColumn: Math.max(1, d.range.startCol),
-        endLineNumber: Math.max(1, d.range.endLine),
-        endColumn: Math.max(2, d.range.endCol),
-        message: `[${d.code}] ${d.message}`,
-        severity:
-          d.severity === "error"
-            ? monaco.MarkerSeverity.Error
-            : monaco.MarkerSeverity.Warning,
-      })),
+      result.diagnostics
+        .filter((d) => !d.relPath || d.relPath === path)
+        .map((d) => ({
+          startLineNumber: d.range.startLine,
+          startColumn: d.range.startCol,
+          endLineNumber: d.range.endLine,
+          endColumn: d.range.endCol,
+          message: `[${d.code}] ${d.message}`,
+          severity:
+            d.severity === "error" ? monaco.MarkerSeverity.Error : monaco.MarkerSeverity.Warning,
+        })),
     );
-  }, []);
+    setStatus(
+      result.analysisError ??
+        `npkc ${result.cleanExit ? "OK" : "failed"} · ${result.diagnostics.length} diagnostics`,
+    );
+    show("problems");
+    show(verify ? "z3" : "failsafe");
+  }
 
-  const handleAnalyze = useCallback(
-    async (runObligations = false) => {
-      setStatusMsg(runObligations ? "Running npkc --obligations + Z3..." : "Analyzing in shadow dir...");
-      const res = await analyzeCode(activeFile, code, runObligations);
-      if (!res) {
-        setStatusMsg("Backend offline (showing mock safety state)");
-        return;
-      }
-      setAnalysis(res);
-      applyDiagnosticsToMonaco(res.diagnostics);
-      if (res.failsafe) setFailsafe(res.failsafe);
-      if (res.borrows) setBorrows(res.borrows);
-      if (res.limits) setLimits(res.limits);
-      if (res.proofStatus) setProofStatus(res.proofStatus);
-      if (res.packageGraph) setPackageGraph(res.packageGraph);
-      setStatusMsg(
-        res.cleanExit
-          ? `npkc OK · ${res.diagnostics.length} diagnostics`
-          : `${res.diagnostics.length} diagnostic(s)`,
+  async function format() {
+    if (!active || !isNpk || busy) return;
+    const id = ++revision.current;
+    setBusy(true);
+    const result = await formatCode(active.model.getValue());
+    if (revision.current !== id) return;
+    setBusy(false);
+    if ("error" in result) return setStatus(`Format refused · ${result.error}`);
+    if (result.changed) {
+      active.model.pushStackElement();
+      active.model.pushEditOperations(
+        [],
+        [{ range: active.model.getFullModelRange(), text: result.formattedText }],
+        () => null,
       );
-    },
-    [activeFile, code, applyDiagnosticsToMonaco],
-  );
+      active.model.pushStackElement();
+    }
+    setStatus(result.changed ? "Formatted · undo with Ctrl/Cmd+Z" : "Already formatted");
+  }
 
-  const handleFormat = useCallback(async () => {
-    const res = await formatCode(code);
-    if ("error" in res) {
-      setStatusMsg(`Format refused: ${res.error}`);
+  async function compare() {
+    if (!active || !isNpk || busy) return;
+    if (dirty) return setStatus("Save your draft before comparing builds.");
+    if (
+      !window.confirm(`Compile and execute ${path} twice on this computer? Run only trusted code.`)
+    )
+      return;
+    const id = ++revision.current;
+    setBusy(true);
+    setDiffOpt(null);
+    setStatus("Comparing saved builds…");
+    const result = await runDualOpt(path);
+    if (revision.current !== id) return;
+    setBusy(false);
+    if ("error" in result) return setStatus(result.error);
+    setDiffOpt(result);
+    setStatus(result.identicalBehavior ? "Outputs match" : "Outputs differ");
+    show("diffopt");
+  }
+
+  async function decide(id: string, approve: boolean) {
+    const proposal = chat?.proposals.find((p) => p.proposalId === id);
+    const touches = (file: string) => proposal?.request.hunks.some((h) => h.relPath === file);
+    if (approve && drafts.some(touches))
+      return setStatus("Save or reload the affected drafts before approving.");
+    const start = revision.current;
+    const ok = await decideProposal(id, approve);
+    setStatus(
+      ok
+        ? approve
+          ? "Proposal applied"
+          : "Proposal rejected"
+        : "Proposal failed · check the file and base revision",
+    );
+    if (ok && approve && touches(path) && revision.current === start)
+      await open(path, undefined, true);
+    await refreshChat();
+  }
+
+  function newFile() {
+    setDialog("new");
+  }
+
+  function chooseName(input: HTMLInputElement) {
+    const name = input.value.trim();
+    if (
+      !name ||
+      files.includes(name) ||
+      name.split("/").some((p) => ["", ".", "..", ".git", ".nitpick"].includes(p)) ||
+      (dialog === "new" ? !/(^|\/)[a-zA-Z_]\w*\.npk$/.test(name) : !/\.(npk|md|toml)$/.test(name))
+    ) {
+      input.setCustomValidity("Enter an unused workspace path such as src/main.npk");
+      input.reportValidity();
       return;
     }
-    setCode(res.formattedText);
-    editorRef.current?.setValue(res.formattedText);
-    setStatusMsg(res.changed ? "Formatted (token-equivalent verified)" : "Already formatted");
-  }, [code]);
-
-  const handleDualOpt = useCallback(async () => {
-    setStatusMsg("Running -O0 vs opt -O2...");
-    const res = await runDualOpt(activeFile);
-    if (res) {
-      setDiffOpt(res);
-      setStatusMsg(res.identicalBehavior ? "-O0/-O2 MATCH" : "-O0/-O2 DIVERGENCE!");
-    } else {
-      setStatusMsg("Dual-opt requires saved workspace .npk file");
+    setDialog(null);
+    if (dialog === "copy") void save(name);
+    else {
+      const mod = name.split("/").pop()!.slice(0, -4);
+      void open(name, `mod:${mod};\n\n`);
     }
-  }, [activeFile]);
+  }
 
-  const handleSearchDocs = useCallback(async (q: string) => {
-    const res = await searchDocs(q);
-    if (res) {
-      setDocsHits(res.hits);
-      setDocsExamples(res.examples);
-    }
-  }, []);
-
-  const refreshChat = useCallback(async () => {
-    const res = await fetchChat();
-    if (res) {
-      setChatMessages(res.messages);
-      setProposals(res.proposals);
-    }
-  }, []);
-
-  useEffect(() => {
-    document.body.dataset.theme = theme;
-    monaco.editor.setTheme(theme);
-  }, [theme]);
-
-  useEffect(() => {
-    void (async () => {
-      const [doc, fileRes, cfg, docs, chat, models] = await Promise.all([
-        fetchDoctor(),
-        fetchFiles(),
-        fetchConfig(),
-        searchDocs("failsafe"),
-        fetchChat(),
-        fetchOllamaModels(),
-      ]);
-      if (doc) {
-        setBackendLive(true);
-        setDoctor(doc);
-      }
-      if (fileRes && fileRes.files.length > 0) {
-        setFiles(fileRes.files);
-        const firstNpk = fileRes.files.find((f) => f.endsWith(".npk")) ?? fileRes.files[0];
-        if (firstNpk) {
-          setActiveFile(firstNpk);
-          const content = await fetchFile(firstNpk);
-          if (content !== null) {
-            setCode(content);
-            editorRef.current?.setValue(content);
-          }
-        }
-      }
-      if (cfg) setConfig(cfg);
-      if (docs) {
-        setDocsHits(docs.hits);
-        setDocsExamples(docs.examples);
-      }
-      if (chat) {
-        setChatMessages(chat.messages);
-        setProposals(chat.proposals);
-      }
-      setOllamaModels(models);
-    })();
-  }, []);
-
-  const store: IdeStore = {
-    activeFile,
-    code,
-    theme,
-    analysis,
-    failsafe,
-    borrows,
-    limits,
-    proofStatus,
-    diffOpt,
-    packageGraph,
-    docsHits,
-    docsExamples,
-    config,
-    doctor,
-    chatMessages,
-    proposals,
-    ollamaModels,
-    editorRef,
-    onCodeChange: (next) => setCode(next),
-    onCursorMove: (line, col) => setCursor({ line, col }),
-    onJumpToLine: (line) => {
-      editorRef.current?.revealLineInCenter(line);
-      editorRef.current?.setPosition({ lineNumber: line, column: 1 });
-      editorRef.current?.focus();
-    },
-    onSyncArms: () => {
-      void handleAnalyze(false);
-    },
-    onRunObligations: () => {
-      void handleAnalyze(true);
-    },
-    onRunDualOpt: () => {
-      void handleDualOpt();
-    },
-    onSearchDocs: (q) => {
-      void handleSearchDocs(q);
-    },
-    onLoadExample: (ex) => {
-      setActiveFile(ex.filename);
-      setCode(ex.source);
-      editorRef.current?.setValue(ex.source);
-      setStatusMsg(`Loaded example ${ex.id}`);
-    },
-    onPatchConfig: (tomlPatch) => {
-      void (async () => {
-        const updated = await patchConfig(tomlPatch);
-        if (updated) {
-          setConfig(updated);
-          setStatusMsg("Updated .nitpick/ide.toml (comments preserved)");
-        }
-      })();
-    },
-    onSendChat: (md) => {
-      void (async () => {
-        await postChat(md);
-        await refreshChat();
-      })();
-    },
-    onApproveProposal: (id) => {
-      void (async () => {
-        const ok = await decideProposal(id, true);
-        if (ok) {
-          setStatusMsg(`Applied diff proposal ${id}`);
-          await refreshChat();
-        }
-      })();
-    },
-    onRejectProposal: (id) => {
-      void (async () => {
-        await decideProposal(id, false);
-        await refreshChat();
-      })();
-    },
-  };
-
-  const storeRef = useRef(store);
-  storeRef.current = store;
-
-  const components = useRef({
-    editor: (props: IDockviewPanelProps<{ store: IdeStore }>) => (
-      <MonacoEditorPanel {...props} params={{ store: storeRef.current }} />
-    ),
-    failsafe: () => (
-      <FailsafePane
-        data={storeRef.current.failsafe}
-        onJumpToLine={storeRef.current.onJumpToLine}
-        onSyncMissingArms={storeRef.current.onSyncArms}
-      />
-    ),
-    borrows: () => (
-      <BorrowSwimlanePane
-        data={storeRef.current.borrows}
-        onJumpToLine={storeRef.current.onJumpToLine}
-      />
-    ),
-    limits: () => (
-      <LimitStudioPane
-        data={storeRef.current.limits}
-        onJumpToLine={storeRef.current.onJumpToLine}
-      />
-    ),
-    z3: () => (
-      <Z3CockpitPane
-        data={storeRef.current.proofStatus}
-        nikos={MOCK_NIKOS_REPORT}
-        onRunObligations={storeRef.current.onRunObligations}
-        onJumpToLine={storeRef.current.onJumpToLine}
-      />
-    ),
-    diffopt: () => (
-      <DiffOptLocksPane
-        diffOpt={storeRef.current.diffOpt}
-        packageGraph={storeRef.current.packageGraph}
-        onRunDualOpt={storeRef.current.onRunDualOpt}
-      />
-    ),
-    debug: () => <DebugTrapPane lldbDapAvailable={storeRef.current.doctor?.lldb_dap?.ok ?? true} />,
-    docs: () => (
-      <OfflineDocsPane
-        hits={storeRef.current.docsHits}
-        examples={storeRef.current.docsExamples}
-        onSearch={storeRef.current.onSearchDocs}
-        onLoadExample={storeRef.current.onLoadExample}
-      />
-    ),
-    settings: () => (
-      <SettingsPane
-        config={storeRef.current.config}
-        {...(storeRef.current.doctor ? { doctor: storeRef.current.doctor } : {})}
-        onPatchConfig={storeRef.current.onPatchConfig}
-      />
-    ),
-    chat: () => (
-      <InvertedChatDock
-        messages={storeRef.current.chatMessages}
-        proposals={storeRef.current.proposals}
-        ollamaModels={storeRef.current.ollamaModels}
-        onSendMessage={storeRef.current.onSendChat}
-        onApproveProposal={storeRef.current.onApproveProposal}
-        onRejectProposal={storeRef.current.onRejectProposal}
-      />
-    ),
-  });
-
-  const applyLayout = useCallback((api: DockviewReadyEvent["api"], preset: string) => {
-    api.clear();
-    const editorPanel = api.addPanel({
-      id: "editor",
-      component: "editor",
-      title: activeFile,
-      params: { store: storeRef.current },
-    });
-    const rightRef = api.addPanel({
-      id: preset === "formal-audit" ? "z3" : preset === "learner" ? "docs" : "failsafe",
-      component: preset === "formal-audit" ? "z3" : preset === "learner" ? "docs" : "failsafe",
-      title: preset === "formal-audit" ? "Z3 & NIKOS" : preset === "learner" ? "Offline Docs" : "Failsafe",
-      position: { referencePanel: editorPanel, direction: "right" },
-    });
-    api.addPanel({
-      id: "borrows",
-      component: "borrows",
-      title: "Borrows",
-      position: { referencePanel: rightRef, direction: "within" },
-    });
-    api.addPanel({
-      id: "limits",
-      component: "limits",
-      title: "Limits",
-      position: { referencePanel: rightRef, direction: "within" },
-    });
-    if (preset !== "formal-audit") {
-      api.addPanel({
-        id: "z3",
-        component: "z3",
-        title: "Z3 & NIKOS",
-        position: { referencePanel: rightRef, direction: "within" },
-      });
-    }
-    if (preset !== "learner") {
-      api.addPanel({
-        id: "docs",
-        component: "docs",
-        title: "Offline Docs",
-        position: { referencePanel: rightRef, direction: "within" },
-      });
-    }
-    api.addPanel({
-      id: "chat",
-      component: "chat",
-      title: "AI Chat & Diffs",
-      position: { referencePanel: rightRef, direction: "within" },
-    });
-    const bottomPanel = api.addPanel({
-      id: "diffopt",
-      component: "diffopt",
-      title: "-O0/-O2 & Pkgs",
-      position: { referencePanel: editorPanel, direction: "below" },
-    });
-    api.addPanel({
-      id: "debug",
-      component: "debug",
-      title: "Debug & Base Lens",
-      position: { referencePanel: bottomPanel, direction: "within" },
-    });
-    api.addPanel({
-      id: "settings",
-      component: "settings",
-      title: "Settings",
-      position: { referencePanel: bottomPanel, direction: "within" },
-    });
-    editorPanel.api.setActive();
-  }, [activeFile]);
-
-  const onReady = useCallback(
-    (event: DockviewReadyEvent) => {
-      dockApiRef.current = event.api;
-      applyLayout(event.api, layoutPreset);
-    },
-    [applyLayout, layoutPreset],
+  const prompt = (
+    <Empty>
+      {isNpk ? (
+        <button className="npk-btn" disabled={busy} onClick={() => void analyze(false)}>
+          Analyze {path}
+        </button>
+      ) : (
+        "Open a Nitpick file to analyze it."
+      )}
+    </Empty>
   );
+  const fixes = analysis?.quickfixes.filter(
+    (f) =>
+      f.code === "NITPICK-LEX-003" ||
+      (f.code === "NITPICK-TYPE-039" &&
+        analysis.diagnostics.some(
+          (d) => d.code === f.code && d.range.startLine === f.edits[0]?.range.startLine,
+        )),
+  );
+  const views: Record<string, ReactNode> = {
+    editor: active ? (
+      <EditorPanel doc={active} editorRef={editor} cursorRef={cursor} theme={theme} />
+    ) : (
+      <Empty>
+        <h2>{online ? "Start a Nitpick project" : "Anvil"}</h2>
+        <p>{status}</p>
+        {online && (
+          <button className="npk-btn npk-btn-primary" onClick={newFile}>
+            New file
+          </button>
+        )}
+      </Empty>
+    ),
+    problems: analysis ? (
+      <div className="npk-pane">
+        <div className="npk-pane-header">
+          <strong>Diagnostics ({analysis.diagnostics.length})</strong>
+          <span>{path}</span>
+        </div>
+        {analysis.analysisError && (
+          <div className="npk-alert npk-alert-err">{analysis.analysisError}</div>
+        )}
+        {analysis.cleanExit && !analysis.diagnostics.length && (
+          <span className="npk-text-ok">No compiler diagnostics</span>
+        )}
+        {analysis.diagnostics.map((d, i) => (
+          <button
+            key={i}
+            className="npk-link-btn diagnostic"
+            disabled={!!d.relPath && d.relPath !== path}
+            onClick={() => jump(d.range.startLine, d.range.startCol)}
+          >
+            <strong>{d.code}</strong> · {d.relPath}:{d.range.startLine}:{d.range.startCol} ·{" "}
+            {d.message}
+          </button>
+        ))}
+        {fixes?.map((f, i) => (
+          <button key={i} className="npk-btn quickfix" onClick={() => apply(f.edits)}>
+            Fix line {f.edits[0]?.range.startLine} · {f.title}
+          </button>
+        ))}
+      </div>
+    ) : (
+      prompt
+    ),
+    failsafe: analysis?.failsafe ? (
+      <FailsafePane
+        data={analysis.failsafe}
+        onJumpToLine={jump}
+        {...(analysis.armEdits.length && analysis.failsafe.failsafeSpan.endLine > 1
+          ? { onSyncMissingArms: () => apply(analysis.armEdits) }
+          : {})}
+      />
+    ) : (
+      prompt
+    ),
+    borrows: analysis?.borrows ? (
+      <BorrowSwimlanePane data={analysis.borrows} onJumpToLine={jump} />
+    ) : (
+      prompt
+    ),
+    limits: analysis?.limits ? (
+      <LimitStudioPane data={analysis.limits} onJumpToLine={jump} />
+    ) : (
+      prompt
+    ),
+    z3: proof ? (
+      <Z3CockpitPane data={proof} onRunObligations={() => void analyze(true)} onJumpToLine={jump} />
+    ) : (
+      <Empty>
+        {analysis?.analysisError ?? "Verify the current file to see proof obligations."}
+        <button className="npk-btn" disabled={busy || !isNpk} onClick={() => void analyze(true)}>
+          Run Z3
+        </button>
+      </Empty>
+    ),
+    diffopt: diffOpt ? (
+      <DiffOptLocksPane
+        diffOpt={diffOpt}
+        {...(analysis?.packageGraph ? { packageGraph: analysis.packageGraph } : {})}
+        onRunDualOpt={() => void compare()}
+      />
+    ) : (
+      <Empty>
+        Compare stdout, stderr and exit codes for the saved file.
+        <button className="npk-btn" disabled={busy || !isNpk} onClick={() => void compare()}>
+          Run -O0 and -O2
+        </button>
+      </Empty>
+    ),
+    debug: <DebugTrapPane lldbDapAvailable={doctor?.lldb_dap?.ok ?? false} />,
+    docs: (
+      <OfflineDocsPane
+        {...docs}
+        onSearch={(q) => void search(q)}
+        onLoadExample={(ex) => {
+          if (files.includes(ex.filename))
+            return setStatus(
+              `${ex.filename} already exists. Choose another workspace to load this example.`,
+            );
+          void open(ex.filename, ex.source);
+        }}
+      />
+    ),
+    settings: config ? (
+      <SettingsPane
+        config={config}
+        {...(doctor ? { doctor } : {})}
+        onPatchConfig={async (patch) => {
+          const updated = await patchConfig(patch);
+          if (updated) setConfig(updated);
+          setStatus(updated ? "Updated .nitpick/ide.toml" : "Settings update failed");
+        }}
+      />
+    ) : (
+      <Empty>Configuration unavailable · check .nitpick/ide.toml</Empty>
+    ),
+    chat: (
+      <InvertedChatDock
+        messages={chat?.messages ?? []}
+        proposals={chat?.proposals ?? []}
+        ollamaModels={models}
+        onSendMessage={async (msg) => {
+          if (await postChat(msg)) await refreshChat();
+          else setStatus("Could not send message");
+        }}
+        onApproveProposal={(id) => void decide(id, true)}
+        onRejectProposal={(id) => void decide(id, false)}
+      />
+    ),
+  };
 
   return (
     <div className="anvil-shell">
-      <header className="anvil-topbar">
-        <div className="anvil-brand">
-          <span className="anvil-brand-mark">N</span>
-          <span>Anvil — Nitpick IDE</span>
-          <span className={`npk-badge ${backendLive ? "npk-badge-ok" : "npk-badge-warn"}`}>
-            {backendLive ? "nitpickd LIVE" : "preview mode"}
-          </span>
-        </div>
-
-        <div className="anvil-toolbar-group">
-          <select
-            className="npk-select npk-mono"
-            value={activeFile}
-            onChange={(e) => {
-              const next = e.target.value;
-              setActiveFile(next);
-              void (async () => {
-                const text = await fetchFile(next);
-                if (text !== null) {
-                  setCode(text);
-                  editorRef.current?.setValue(text);
-                }
-              })();
+      {dialog && (
+        <dialog
+          aria-label="Choose file name"
+          ref={(el) => {
+            if (el && !el.open) el.showModal();
+          }}
+          onCancel={() => setDialog(null)}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              chooseName(event.currentTarget.elements.namedItem("path") as HTMLInputElement);
             }}
           >
+            <strong>{dialog === "new" ? "New Nitpick file" : "Save as a new file"}</strong>
+            <label htmlFor="new-path">Path relative to this workspace</label>
+            <input
+              className="npk-input npk-mono"
+              id="new-path"
+              name="path"
+              autoFocus
+              required
+              defaultValue={dialog === "copy" ? path : "main.npk"}
+              onInput={(event) => event.currentTarget.setCustomValidity("")}
+            />
+            <div className="anvil-toolbar-group">
+              <button type="button" className="npk-btn" onClick={() => setDialog(null)}>
+                Cancel
+              </button>
+              <button className="npk-btn npk-btn-primary" type="submit">
+                {dialog === "new" ? "Create draft" : "Save copy"}
+              </button>
+            </div>
+          </form>
+        </dialog>
+      )}
+      <header className="anvil-topbar">
+        <div className="anvil-brand">
+          <span className="anvil-brand-mark">N</span>Anvil
+          <span className={`npk-badge ${online ? "npk-badge-ok" : "npk-badge-warn"}`}>
+            {online ? "nitpickd" : "Offline"}
+          </span>
+        </div>
+        <div className="anvil-toolbar-group">
+          <button className="npk-btn" disabled={!online || saving} onClick={newFile}>
+            New
+          </button>
+          <select
+            aria-label="Workspace file"
+            className="npk-select npk-mono"
+            value={path}
+            disabled={!files.length || saving}
+            onChange={(e) => void open(e.target.value)}
+          >
+            {!active && <option value="">Open file</option>}
             {files.map((f) => (
               <option key={f} value={f}>
+                {drafts.includes(f) ? "● " : ""}
                 {f}
               </option>
             ))}
           </select>
-          <button type="button" className="npk-btn npk-btn-primary" onClick={() => void handleAnalyze(false)}>
-            Analyze
-          </button>
-          <button type="button" className="npk-btn" onClick={() => void handleAnalyze(true)}>
-            Verify Z3
-          </button>
-          <button type="button" className="npk-btn" onClick={() => void handleFormat()}>
-            Format
-          </button>
           <button
-            type="button"
             className="npk-btn"
-            onClick={() => {
-              void saveFile(activeFile, code, true).then((ok) =>
-                setStatusMsg(ok ? `Saved ${activeFile}` : "Save failed"),
-              );
-            }}
+            disabled={!active || saving}
+            onClick={() => void save()}
+            title="Save (Ctrl/Cmd+S)"
           >
             Save
           </button>
-          <button type="button" className="npk-btn" onClick={() => void handleDualOpt()}>
+          <button
+            className="npk-btn"
+            disabled={!active || saving}
+            onClick={() => setDialog("copy")}
+            title="Save a new file (Ctrl/Cmd+Shift+S)"
+          >
+            Save as
+          </button>
+          <button
+            className="npk-btn"
+            disabled={!active?.sha256 || saving}
+            onClick={() => void open(path, undefined, true)}
+          >
+            Reload
+          </button>
+        </div>
+        <div className="anvil-toolbar-group">
+          <button
+            className="npk-btn npk-btn-primary"
+            disabled={!isNpk || busy}
+            onClick={() => void analyze(false)}
+          >
+            Analyze
+          </button>
+          <button className="npk-btn" disabled={!isNpk || busy} onClick={() => void analyze(true)}>
+            Verify Z3
+          </button>
+          <button className="npk-btn" disabled={!isNpk || busy} onClick={() => void format()}>
+            Format
+          </button>
+          <button className="npk-btn" disabled={!isNpk || busy} onClick={() => void compare()}>
             -O0/-O2
           </button>
         </div>
-
         <div className="anvil-toolbar-group">
           <select
+            aria-label="Layout"
             className="npk-select"
-            value={layoutPreset}
+            value={preset}
             onChange={(e) => {
-              const p = e.target.value;
-              setLayoutPreset(p);
-              if (dockApiRef.current) applyLayout(dockApiRef.current, p);
+              setPreset(e.target.value);
+              reset(e.target.value);
             }}
           >
             <option value="systems-builder">Systems Builder</option>
             <option value="formal-audit">Formal Audit</option>
             <option value="learner">Learner</option>
           </select>
+          <button className="npk-btn" onClick={() => reset()} title="Reopen closed panels">
+            Reset layout
+          </button>
           <select
+            aria-label="Theme"
             className="npk-select"
             value={theme}
-            onChange={(e) =>
-              setTheme(e.target.value as "anvil-dark" | "anvil-light" | "anvil-high-contrast")
-            }
+            onChange={(e) => setTheme(e.target.value as Theme)}
           >
-            <option value="anvil-dark">Anvil Dark</option>
-            <option value="anvil-light">Anvil Light</option>
+            <option value="anvil-dark">Dark</option>
+            <option value="anvil-light">Light</option>
             <option value="anvil-high-contrast">High Contrast</option>
           </select>
         </div>
       </header>
-
       <main className="anvil-main">
-        <DockviewReact
-          className={theme === "anvil-light" ? "dockview-theme-light" : "dockview-theme-dark"}
-          components={components.current}
-          onReady={onReady}
-        />
+        <panels.Provider value={views}>
+          <DockviewReact
+            className={theme === "anvil-light" ? "dockview-theme-light" : "dockview-theme-dark"}
+            components={components}
+            onReady={(e) => {
+              dock.current = e.api;
+              reset();
+            }}
+          />
+        </panels.Provider>
       </main>
-
       <footer className="anvil-statusbar">
-        <span>
-          {activeFile} · Ln {cursor.line}, Col {cursor.col} · {statusMsg}
+        <span ref={cursor} />
+        <span role="status" title={status}>
+          {status}
         </span>
-        <span>
-          Z3: {proofStatus.elisionSummary.discharged}/{proofStatus.elisionSummary.total} elided ·
-          MCP 2026-07-28 loopback
-        </span>
+        {drafts.length > 0 && <span className="npk-text-warn">{drafts.length} unsaved</span>}
+        {proof && (
+          <span>
+            Z3 · {proof.elisionSummary.discharged}/{proof.elisionSummary.total} discharged
+          </span>
+        )}
       </footer>
     </div>
   );

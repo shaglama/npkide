@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use nitpick_proto::domain::DocCard;
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::DocsIndexPort;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 const BUNDLED_DOCS_JSON: &str = include_str!("../../../assets/docs-bundle/docs_bundle.json");
@@ -73,9 +73,10 @@ impl OfflineDocsIndex {
             serde_json::from_str(json_str).map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("failed to parse docs bundle JSON: {e}"),
             })?;
-        let conn = Connection::open_in_memory().map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: format!("failed to open SQLite FTS5 memory db: {e}"),
-        })?;
+        let mut conn =
+            Connection::open_in_memory().map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("failed to open SQLite FTS5 memory db: {e}"),
+            })?;
         conn.execute_batch(
             "CREATE VIRTUAL TABLE docs_fts USING fts5(
                 title, source_kind, rel_path, markdown, decisions, error_codes,
@@ -86,10 +87,15 @@ impl OfflineDocsIndex {
             detail: format!("failed to create FTS5 table: {e}"),
         })?;
 
+        let transaction = conn
+            .transaction()
+            .map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?;
         for entry in &bundle.entries {
-            conn.execute(
+            transaction.prepare_cached(
                 "INSERT INTO docs_fts (title, source_kind, rel_path, markdown, decisions, error_codes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)").and_then(|mut stmt| stmt.execute(
                 params![
                     entry.title,
                     entry.source_kind,
@@ -98,12 +104,17 @@ impl OfflineDocsIndex {
                     entry.decisions.join(" "),
                     entry.error_codes.join(" "),
                 ],
-            )
+            ))
             .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("failed to insert doc row: {e}"),
             })?;
         }
 
+        transaction
+            .commit()
+            .map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?;
         Ok(Self {
             conn: Mutex::new(conn),
             examples: bundle.examples,
@@ -118,13 +129,20 @@ impl OfflineDocsIndex {
         self.examples.iter().find(|ex| ex.id == id)
     }
 
+    pub fn lookup(&self, token: &str) -> ProtoResult<Option<DocCard>> {
+        Ok(self.query_fts(token, 1)?.pop())
+    }
+
     fn query_fts(&self, raw_query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let guard = self.conn.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "docs index mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "docs index mutex poisoned".to_owned(),
+            })?;
         let fts_query = sanitize_fts_query(raw_query);
         let mut stmt = guard
             .prepare(
@@ -160,7 +178,7 @@ impl OfflineDocsIndex {
                     spec_rel_path,
                     decision_ids,
                     markdown_excerpt: excerpt,
-                    runnable_example_id: Some("01_hello".to_owned()),
+                    runnable_example_id: None,
                 })
             })
             .map_err(|e| NitpickProtoError::StorageOrIo {

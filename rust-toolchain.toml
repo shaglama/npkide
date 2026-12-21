@@ -1,6 +1,6 @@
 # Model: Neon
 # Date: 2026-12-20
-# Pinned Rust toolchain for deterministic cross-worker builds (WP-00)
+# Use the stable channel with the workspace checks available.
 
 [toolchain]
 channel    = "stable"

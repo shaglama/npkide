@@ -8,7 +8,7 @@ pub mod transport;
 pub use crate::auth::{
     generate_ephemeral_token_hex, validate_loopback_bind, write_session_and_token_files,
 };
-pub use crate::transport::{AppState, build_router};
+pub use crate::transport::{build_router, AppState};
 
 #[cfg(test)]
 mod tests {
@@ -16,11 +16,12 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use nitpick_proto::constants::MCP_VERSION_2026_07_28;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn enforces_mcp_security_gates_and_human_gated_diffs() -> Result<(), Box<dyn std::error::Error>> {
+    async fn enforces_mcp_security_gates_and_human_gated_diffs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let target_file = dir.path().join("sample.npk");
         let original = "mod:sample;\nint32:x = 1i32;\n";
@@ -33,7 +34,12 @@ mod tests {
         // 1. GET /mcp -> 405
         let res_get = app
             .clone()
-            .oneshot(Request::builder().method("GET").uri("/mcp").body(Body::empty())?)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp")
+                    .body(Body::empty())?,
+            )
             .await?;
         assert_eq!(res_get.status(), StatusCode::METHOD_NOT_ALLOWED);
 
@@ -47,7 +53,9 @@ mod tests {
                     .header("content-type", "application/json")
                     .header("origin", "https://evil.example")
                     .header("authorization", format!("Bearer {token}"))
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))?,
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))?,
             )
             .await?;
         assert_eq!(res_origin.status(), StatusCode::FORBIDDEN);
@@ -60,7 +68,9 @@ mod tests {
                     .method("POST")
                     .uri("/mcp")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))?,
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))?,
             )
             .await?;
         assert_eq!(res_unauth.status(), StatusCode::UNAUTHORIZED);

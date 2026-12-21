@@ -13,14 +13,6 @@ export interface SettingsPaneProps {
   readonly onPatchConfig?: (tomlPatch: string) => void;
 }
 
-const HARNESS_SNIPPETS: readonly { readonly name: string; readonly cmd: string }[] = [
-  { name: "agy", cmd: "agy mcp add nitpick-ide --command nitpick-mcp-stdio --args '--workspace .'" },
-  { name: "codex", cmd: "codex mcp add nitpick-ide -- nitpick-mcp-stdio --workspace ." },
-  { name: "muse", cmd: "muse mcp register nitpick-ide --stdio 'nitpick-mcp-stdio --workspace .'" },
-  { name: "claude", cmd: "claude mcp add nitpick-ide -- nitpick-mcp-stdio --workspace ." },
-  { name: "grok", cmd: "grok mcp add nitpick-ide --command 'nitpick-mcp-stdio --workspace .'" },
-];
-
 export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProps) {
   return (
     <div className="npk-pane">
@@ -54,24 +46,20 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
               <td className="npk-mono">{config.formatter.max_width}</td>
             </tr>
             <tr>
-              <td>Shadow debounce (ms)</td>
-              <td className="npk-mono">{config.toolchain.shadow_debounce_ms}</td>
+              <td>Reject wildx (--extra-picky)</td>
+              <td className="npk-mono">{String(config.toolchain.extra_picky_no_wildx)}</td>
             </tr>
             <tr>
-              <td>Verify trigger</td>
-              <td className="npk-mono">{config.verify.trigger}</td>
+              <td>Analysis and verification</td>
+              <td>Manual</td>
             </tr>
             <tr>
               <td>Tier-1 Z3 rlimit</td>
               <td className="npk-mono">{config.verify.tier1_rlimit.toLocaleString()}</td>
             </tr>
             <tr>
-              <td>Inverted MCP transport</td>
-              <td className="npk-mono">{config.mcp_server.transport}</td>
-            </tr>
-            <tr>
-              <td>Require diff approval</td>
-              <td className="npk-mono">{String(config.mcp_server.require_diff_approval)}</td>
+              <td>MCP diff approval</td>
+              <td>Required</td>
             </tr>
           </tbody>
         </table>
@@ -92,7 +80,9 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
                       {info.ok ? "OK" : info.found ? "BROKEN" : "MISSING"}
                     </span>
                   </td>
-                  <td className="npk-mono npk-sub">{info.path ?? info.detail ?? ""}</td>
+                  <td className="npk-mono npk-sub">
+                    {info.ok ? info.path : (info.detail ?? info.path)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -101,13 +91,11 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
       ) : null}
 
       <div className="npk-section">
-        <div className="npk-section-label">Inverted AI Harness MCP Registrations</div>
-        {HARNESS_SNIPPETS.map((s) => (
-          <div key={s.name} className="npk-card">
-            <div className="npk-card-title">{s.name}</div>
-            <code className="npk-code-block">{s.cmd}</code>
-          </div>
-        ))}
+        <div className="npk-section-label">Connect an MCP client over stdio</div>
+        <p>Use the absolute path to the workspace open in Anvil.</p>
+        <code className="npk-code-block">
+          nitpick-mcp-stdio --workspace /absolute/path/to/project
+        </code>
       </div>
     </div>
   );

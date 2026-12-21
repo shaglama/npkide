@@ -25,11 +25,10 @@ impl NitpickDebugAdapter {
 #[async_trait]
 impl DebugAdapterPort for NitpickDebugAdapter {
     async fn launch_dap_session(&self, cfg: &DapLaunchConfig) -> ProtoResult<String> {
-        let lldb = launcher::discover_lldb_dap().ok_or_else(|| {
-            NitpickProtoError::OracleExecFailed {
+        let lldb =
+            launcher::discover_lldb_dap().ok_or_else(|| NitpickProtoError::OracleExecFailed {
                 detail: "lldb-dap binary not found".to_owned(),
-            }
-        })?;
+            })?;
         let trap_note = if cfg.break_on_failsafe_trap {
             ir_map::failsafe_trap_breakpoint_symbol()
         } else {

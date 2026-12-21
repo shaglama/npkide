@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nitpick-diffopt = { path = "../../crates/nitpick-diffopt" }
 nitpick-proto = { workspace = true }
 nitpick-lsp = { path = "../../crates/nitpick-lsp" }
 nitpick-mcp = { path = "../../crates/nitpick-mcp" }

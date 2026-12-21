@@ -226,7 +226,10 @@ pub type SyntaxTokenNode = rowan::SyntaxToken<NitpickLanguage>;
 
 impl SyntaxKind {
     pub const fn is_trivia(self) -> bool {
-        matches!(self, Self::Whitespace | Self::LineComment | Self::BlockComment)
+        matches!(
+            self,
+            Self::Whitespace | Self::LineComment | Self::BlockComment
+        )
     }
 
     pub const fn as_str(self) -> &'static str {

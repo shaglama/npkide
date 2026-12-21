@@ -220,6 +220,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "diffy"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b545b8c50194bdd008283985ab0b31dba153cfd5b3066a92770634fbc0d7d291"
+dependencies = [
+ "nu-ansi-term",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -570,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-borrow"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
@@ -579,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-chat-store"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -590,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-dap"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -601,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-diffopt"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-oracle",
@@ -613,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-docs-index"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -625,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-failsafe"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nitpick-oracle",
  "nitpick-proto",
@@ -637,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-fmt"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
@@ -647,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-harness-out"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -658,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-hir"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "blake3",
@@ -674,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-limits"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -685,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-lsp"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "lsp-server",
  "lsp-types",
@@ -704,13 +713,14 @@ dependencies = [
 
 [[package]]
 name = "nitpick-mcp"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum",
  "bytes",
  "hex",
  "nitpick-borrow",
  "nitpick-chat-store",
+ "nitpick-dap",
  "nitpick-diffopt",
  "nitpick-docs-index",
  "nitpick-failsafe",
@@ -718,7 +728,6 @@ dependencies = [
  "nitpick-harness-out",
  "nitpick-hir",
  "nitpick-limits",
- "nitpick-nikos",
  "nitpick-oracle",
  "nitpick-pkg",
  "nitpick-proto",
@@ -737,8 +746,9 @@ dependencies = [
 
 [[package]]
 name = "nitpick-mcp-stdio"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
+ "nitpick-mcp",
  "nitpick-proto",
  "serde",
  "serde_json",
@@ -747,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-nikos"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -757,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-oracle"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -769,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-pkg"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "hex",
@@ -783,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-proto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -793,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-syntax"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "nitpick-proto",
@@ -804,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-testkit"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -815,9 +825,10 @@ dependencies = [
 
 [[package]]
 name = "nitpick-wb-ipc"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
+ "diffy",
  "hex",
  "nitpick-proto",
  "serde",
@@ -829,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-z3"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "hex",
@@ -842,9 +853,10 @@ dependencies = [
 
 [[package]]
 name = "nitpickd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum",
+ "nitpick-diffopt",
  "nitpick-lsp",
  "nitpick-mcp",
  "nitpick-proto",
@@ -855,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "npkdb"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nitpick-dap",
  "nitpick-proto",
@@ -864,11 +876,20 @@ dependencies = [
 
 [[package]]
 name = "npkfmt"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "nitpick-fmt",
  "nitpick-proto",
  "similar",
+]
+
+[[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

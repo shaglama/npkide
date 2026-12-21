@@ -1033,7 +1033,11 @@ pub mod ports {
     /// 9. `[WP-22 implements]` 22-Kind Async Z3 `4.16.0` Verification Pool & Content-Addressed Cache
     #[async_trait]
     pub trait Z3VerifierPort: Send + Sync + 'static {
-        async fn enqueue_obligations(&self, rows: Vec<SmtRowRecord>, tier: u8) -> ProtoResult<String>;
+        async fn enqueue_obligations(
+            &self,
+            rows: Vec<SmtRowRecord>,
+            tier: u8,
+        ) -> ProtoResult<String>;
         async fn query_status(&self, uri: &str) -> ProtoResult<ProofStatusResponse>;
         async fn synthesize_repro_test(&self, obligation_id: &str) -> ProtoResult<String>;
     }
@@ -1100,7 +1104,10 @@ pub mod ports {
             limit: usize,
         ) -> ProtoResult<Vec<ChatMessageRecord>>;
 
-        async fn post_message(&self, req: &McpChatPostMessageRequest) -> ProtoResult<ChatMessageRecord>;
+        async fn post_message(
+            &self,
+            req: &McpChatPostMessageRequest,
+        ) -> ProtoResult<ChatMessageRecord>;
 
         async fn await_user_reply(
             &self,

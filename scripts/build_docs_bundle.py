@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DOCS_DIR = Path("/home/randy/Workspace/REPOS/nitpick-docs")
-SPECS_DIR = Path("/home/randy/Workspace/REPOS/nitpick/meta/specs")
+DOCS_DIR = REPO_ROOT.parent / "nitpick-docs"
+SPECS_DIR = REPO_ROOT.parent / "nitpick" / "meta" / "specs"
 FIXTURES_DIR = REPO_ROOT / "fixtures" / "npk"
 OUT_FILE = REPO_ROOT / "assets" / "docs-bundle" / "docs_bundle.json"
 
@@ -49,6 +49,8 @@ def split_sections(markdown: str, default_title: str) -> list[dict[str, object]]
 
 
 def main() -> None:
+    if not DOCS_DIR.is_dir() or not SPECS_DIR.is_dir():
+        raise SystemExit("Expected sibling nitpick-docs and nitpick/meta/specs directories")
     entries: list[dict[str, object]] = []
 
     if DOCS_DIR.is_dir():
@@ -84,7 +86,7 @@ def main() -> None:
     examples: list[dict[str, str]] = []
     example_sources = [
         ("01_hello", "Hello World (Result & failsafe)", DOCS_DIR / "examples" / "01_hello" / "hello.npk"),
-        ("02_driver", "Driver Bridge PoC (extern driver)", DOCS_DIR / "examples" / "02_driver" / "gui_bridge_poc.npk"),
+        ("02_literals", "Base suffixes and balanced ternary", REPO_ROOT / "packaging" / "onboarding" / "lesson_02.npk"),
         ("03_pump_ctrl", "Pump Controller (Rules, Borrows, Z3)", FIXTURES_DIR / "03_pump_ctrl.npk"),
     ]
     for ex_id, title, path in example_sources:
@@ -93,7 +95,7 @@ def main() -> None:
                 {
                     "id": ex_id,
                     "title": title,
-                    "filename": path.name,
+                    "filename": "pump_ctrl.npk" if ex_id == "03_pump_ctrl" else path.name,
                     "source": path.read_text(encoding="utf-8", errors="replace"),
                 }
             )

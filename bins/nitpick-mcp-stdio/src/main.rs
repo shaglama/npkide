@@ -4,25 +4,19 @@
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 fn session_file_path(workspace: Option<&str>) -> PathBuf {
     if let Some(ws) = workspace {
-        let local = PathBuf::from(ws).join(".nitpick").join("mcp-endpoint.json");
-        if local.is_file() {
-            return local;
-        }
+        return PathBuf::from(ws).join(".nitpick").join("mcp-endpoint.json");
     }
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("nitpick")
-        .join("ide-session.json")
+    nitpick_mcp::auth::runtime_dir().join("ide-session.json")
 }
 
 fn print_client_config(client: &str) {
@@ -38,13 +32,12 @@ fn print_client_config(client: &str) {
 }
 
 async fn forward_post(endpoint: &str, token: &str, body: &str) -> Result<String, String> {
-    let stripped = endpoint
+    let host_port = endpoint
         .strip_prefix("http://")
-        .ok_or_else(|| "only http://127.0.0.1 endpoints supported".to_owned())?;
-    let (host_port, path) = stripped
-        .split_once('/')
-        .map_or((stripped, "/mcp"), |(h, _p)| (h, "/mcp"));
-    let _ = path;
+        .and_then(|url| url.strip_suffix("/mcp"))
+        .and_then(|addr| addr.parse::<SocketAddr>().ok())
+        .filter(|addr| addr.ip().is_loopback())
+        .ok_or("expected a loopback HTTP MCP endpoint")?;
     let mut stream = TcpStream::connect(host_port)
         .await
         .map_err(|e| format!("failed to connect to {host_port}: {e}"))?;
@@ -58,16 +51,25 @@ async fn forward_post(endpoint: &str, token: &str, body: &str) -> Result<String,
         .await
         .map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await.map_err(|e| e.to_string())?;
+    stream
+        .read_to_end(&mut resp)
+        .await
+        .map_err(|e| e.to_string())?;
     let raw = String::from_utf8_lossy(&resp);
     Ok(raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned())
 }
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("nitpick-mcp-stdio {VERSION}");
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("nitpick-mcp-stdio 0.1.0");
+        println!("nitpick-mcp-stdio {VERSION}");
         println!("  nitpick-mcp-stdio [--workspace PATH]");
         println!("  nitpick-mcp-stdio print-config --client codex|agy|muse|claude|grok");
         return ExitCode::SUCCESS;
@@ -81,15 +83,24 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let ws = args
-        .windows(2)
-        .find(|w| w[0] == "--workspace")
-        .map(|w| w[1].as_str());
+    let ws = match args.as_slice() {
+        [] => None,
+        [flag, value] if flag == "--workspace" && !value.is_empty() && !value.starts_with("--") => {
+            Some(value.as_str())
+        }
+        _ => {
+            eprintln!("usage: nitpick-mcp-stdio [--workspace PATH]");
+            return ExitCode::from(2);
+        }
+    };
     let session_path = session_file_path(ws);
     let session_text = match fs::read_to_string(&session_path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("nitpick-mcp-stdio: could not read {}: {e}", session_path.display());
+            eprintln!(
+                "nitpick-mcp-stdio: could not read {}: {e}",
+                session_path.display()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -97,6 +108,17 @@ async fn main() -> ExitCode {
         eprintln!("nitpick-mcp-stdio: invalid session JSON");
         return ExitCode::FAILURE;
     };
+    if let Some(workspace) = ws {
+        let root = PathBuf::from(workspace).canonicalize();
+        let recorded = session
+            .get("workspaceRoot")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        if root.is_err() || root.ok() != recorded {
+            eprintln!("nitpick-mcp-stdio: session belongs to a different workspace");
+            return ExitCode::FAILURE;
+        }
+    }
     let Some(endpoint) = session.get("httpEndpoint").and_then(Value::as_str) else {
         eprintln!("nitpick-mcp-stdio: missing httpEndpoint");
         return ExitCode::FAILURE;
@@ -105,6 +127,17 @@ async fn main() -> ExitCode {
         eprintln!("nitpick-mcp-stdio: missing bearerTokenFile");
         return ExitCode::FAILURE;
     };
+    let path = std::path::Path::new(token_file);
+    if path.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
+        || path.is_symlink()
+        || !path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("token-") && s.ends_with(".secret"))
+    {
+        eprintln!("nitpick-mcp-stdio: invalid token location");
+        return ExitCode::FAILURE;
+    }
     let token = match fs::read_to_string(token_file) {
         Ok(t) => t.trim().to_owned(),
         Err(e) => {
@@ -113,6 +146,10 @@ async fn main() -> ExitCode {
         }
     };
 
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        eprintln!("nitpick-mcp-stdio: invalid bearer token");
+        return ExitCode::FAILURE;
+    }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -129,6 +166,11 @@ async fn main() -> ExitCode {
             })
             .to_string(),
         };
+        if reply.is_empty()
+            || serde_json::from_str::<Value>(&line).is_ok_and(|v| v.get("id").is_none())
+        {
+            continue;
+        }
         if writeln!(stdout, "{reply}").is_err() || stdout.flush().is_err() {
             break;
         }

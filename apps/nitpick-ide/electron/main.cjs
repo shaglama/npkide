@@ -1,54 +1,71 @@
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, dialog } = require("electron");
 const { spawn } = require("node:child_process");
+const { createInterface } = require("node:readline");
 const fs = require("node:fs");
 const path = require("node:path");
 
-let daemonProc = null;
+let daemon;
+let window;
+let closing = false;
 
 function startDaemonAndOpen() {
-  const repoRoot = path.resolve(__dirname, "..", "..", "..");
-  const releaseBin = path.join(repoRoot, "target", "release", "nitpickd");
-  const debugBin = path.join(repoRoot, "target", "debug", "nitpickd");
-  const nitpickdBin = process.env.NITPICKD_BIN
-    ? process.env.NITPICKD_BIN
-    : fs.existsSync(releaseBin)
-      ? releaseBin
-      : fs.existsSync(debugBin)
-        ? debugBin
-        : "nitpickd";
-  const uiDist = path.join(__dirname, "..", "dist");
-
-  daemonProc = spawn(
-    nitpickdBin,
-    ["--serve-ui", "--port", "0", "--workspace", process.cwd(), "--ui-dist", uiDist],
-    { stdio: ["ignore", "pipe", "inherit"] },
+  const repo = path.resolve(__dirname, "../../..");
+  const local = ["release", "debug"].map((profile) =>
+    path.join(repo, "target", profile, "nitpickd"),
   );
+  const binary = process.env.NITPICKD_BIN || local.find((p) => fs.existsSync(p)) || "nitpickd";
+  const index = process.argv.indexOf("--workspace");
+  const cwd = process.env.INIT_CWD || process.cwd();
+  const workspace = index === -1 ? cwd : path.resolve(cwd, process.argv[index + 1] || ".");
+  const dist = path.join(__dirname, "../dist");
 
-  let opened = false;
-  daemonProc.stdout.on("data", (chunk) => {
-    const text = chunk.toString("utf8");
-    const match = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(text);
-    if (match && !opened) {
-      opened = true;
-      const win = new BrowserWindow({
-        width: 1440,
-        height: 900,
-        title: "Anvil — Nitpick IDE",
-        webPreferences: {
-          preload: path.join(__dirname, "preload.cjs"),
-          contextIsolation: true,
-          nodeIntegration: false,
-        },
+  daemon = spawn(binary, ["--serve-ui", "--workspace", workspace, "--ui-dist", dist], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  daemon.on("error", (error) => {
+    console.error(`Could not start ${binary}: ${error.message}`);
+    app.exit(1);
+  });
+  daemon.on("exit", (code) => {
+    if (closing) return;
+    console.error(`nitpickd stopped (exit ${code}).`);
+    if (!window) app.exit(1);
+  });
+  createInterface({ input: daemon.stdout }).on("line", (line) => {
+    const url = line.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    if (!url || window) return;
+    window = new BrowserWindow({
+      width: 1440,
+      height: 900,
+      title: "Anvil — Nitpick IDE",
+      webPreferences: {
+        preload: path.join(__dirname, "preload.cjs"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    window.webContents.on("will-prevent-unload", (event) => {
+      const choice = dialog.showMessageBoxSync(window, {
+        type: "warning",
+        message: "Discard unsaved changes?",
+        buttons: ["Keep editing", "Discard"],
+        defaultId: 0,
+        cancelId: 0,
       });
-      void win.loadURL(match[1]);
-    }
+      if (choice === 1) event.preventDefault();
+    });
+    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    window.webContents.on("will-navigate", (event, target) => {
+      if (new URL(target).origin !== url) event.preventDefault();
+    });
+    void window.loadURL(url);
   });
 }
 
 app.whenReady().then(startDaemonAndOpen);
-app.on("window-all-closed", () => {
-  if (daemonProc) {
-    daemonProc.kill("SIGTERM");
-  }
-  app.quit();
+app.on("window-all-closed", () => app.quit());
+app.on("will-quit", () => {
+  closing = true;
+  daemon?.kill("SIGTERM");
 });

@@ -9,6 +9,7 @@ import {
   MOCK_PACKAGE_GRAPH,
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
+import { evalClause, parseSimpleLiteral } from "./LimitStudioPane.js";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
@@ -28,17 +29,13 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
     expect(renderToStaticMarkup(<FailsafePane data={MOCK_FAILSAFE_PATHS} />)).toContain(
       "REACH-002",
     );
-    expect(renderToStaticMarkup(<BorrowSwimlanePane data={MOCK_BORROW_RANGES} />)).toContain(
-      "$$m",
-    );
+    expect(renderToStaticMarkup(<BorrowSwimlanePane data={MOCK_BORROW_RANGES} />)).toContain("$$m");
     expect(renderToStaticMarkup(<LimitStudioPane data={MOCK_LIMIT_INFERENCE} />)).toContain(
       "VACANT-ZERO",
     );
     expect(
-      renderToStaticMarkup(
-        <Z3CockpitPane data={MOCK_PROOF_STATUS} nikos={MOCK_NIKOS_REPORT} />,
-      ),
-    ).toContain("elidable");
+      renderToStaticMarkup(<Z3CockpitPane data={MOCK_PROOF_STATUS} nikos={MOCK_NIKOS_REPORT} />),
+    ).toContain("% discharged");
     expect(
       renderToStaticMarkup(
         <DiffOptLocksPane diffOpt={MOCK_DUAL_OPT_DIFF} packageGraph={MOCK_PACKAGE_GRAPH} />,
@@ -68,5 +65,15 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
         />,
       ),
     ).toContain("Neon · agy");
+  });
+});
+
+describe("Limit scratchpad", () => {
+  it("keeps exact integers and never passes an unsupported comparison", () => {
+    expect(parseSimpleLiteral("9_007_199_254_740_993u64")).toBe(9007199254740993n);
+    expect(evalClause("$ <= 9007199254740992u64", 9007199254740993n)).toBe(false);
+    expect(evalClause("$ == 0FFhexu8", 255n)).toBe(true);
+    expect(evalClause("$ < maxValue", 3n)).toBeNull();
+    expect(evalClause("$ % 2 == 0", 3n)).toBeNull();
   });
 });

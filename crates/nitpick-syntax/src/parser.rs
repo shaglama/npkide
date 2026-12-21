@@ -113,15 +113,25 @@ impl<'a> Parser<'a> {
                 break;
             };
             if kind == SyntaxKind::FuncDecl && tok.kind == SyntaxKind::LParen && paren_depth == 0 {
-                self.parse_balanced(SyntaxKind::ParamList, SyntaxKind::LParen, SyntaxKind::RParen);
+                self.parse_balanced(
+                    SyntaxKind::ParamList,
+                    SyntaxKind::LParen,
+                    SyntaxKind::RParen,
+                );
                 continue;
             }
             if tok.kind == SyntaxKind::Keyword
                 && paren_depth == 0
                 && matches!(
                     tok.text,
-                    "requires" | "ensures" | "invariant" | "decreases" | "acquires" | "never"
-                        | "pure" | "unbounded"
+                    "requires"
+                        | "ensures"
+                        | "invariant"
+                        | "decreases"
+                        | "acquires"
+                        | "never"
+                        | "pure"
+                        | "unbounded"
                 )
             {
                 self.parse_contract_clause();
@@ -130,7 +140,10 @@ impl<'a> Parser<'a> {
             if tok.kind == SyntaxKind::LBrace && paren_depth == 0 {
                 self.parse_block();
                 // Consume trailing `;` if present after declaration block
-                if self.peek_non_trivia(0).is_some_and(|t| t.kind == SyntaxKind::Semi) {
+                if self
+                    .peek_non_trivia(0)
+                    .is_some_and(|t| t.kind == SyntaxKind::Semi)
+                {
                     self.bump_trivia();
                     self.bump();
                 }
@@ -166,8 +179,14 @@ impl<'a> Parser<'a> {
                 if tok.kind == SyntaxKind::Keyword
                     && matches!(
                         tok.text,
-                        "requires" | "ensures" | "invariant" | "decreases" | "acquires"
-                            | "never" | "pure" | "unbounded"
+                        "requires"
+                            | "ensures"
+                            | "invariant"
+                            | "decreases"
+                            | "acquires"
+                            | "never"
+                            | "pure"
+                            | "unbounded"
                     )
                 {
                     break;
@@ -278,7 +297,10 @@ impl<'a> Parser<'a> {
                 self.bump();
             } else if tok.kind == SyntaxKind::LBrace && paren_depth == 0 {
                 self.parse_block();
-                if self.peek_non_trivia(0).is_some_and(|t| t.kind == SyntaxKind::Comma) {
+                if self
+                    .peek_non_trivia(0)
+                    .is_some_and(|t| t.kind == SyntaxKind::Comma)
+                {
                     self.bump_trivia();
                     self.bump();
                 }

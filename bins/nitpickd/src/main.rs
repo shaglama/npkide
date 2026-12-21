@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use nitpick_mcp::{
-    AppState, build_router, generate_ephemeral_token_hex, validate_loopback_bind,
-    write_session_and_token_files,
+    build_router, generate_ephemeral_token_hex, validate_loopback_bind,
+    write_session_and_token_files, AppState,
 };
 use serde::Serialize;
 
@@ -56,7 +56,10 @@ fn probe_version(path: &Path, args: &[&str]) -> (bool, Option<String>) {
         output.stderr
     };
     let text = String::from_utf8_lossy(&combined);
-    let line = text.lines().find(|l| !l.trim().is_empty()).map(|s| s.trim().to_owned());
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|s| s.trim().to_owned());
     (ok, line)
 }
 
@@ -118,15 +121,45 @@ fn probe_tool(
 }
 
 fn build_doctor_report() -> DoctorReport {
+    let runtime = nitpick_diffopt::discover_runtime();
     let tools = vec![
-        probe_tool("npkc", true, Some("NPKC"), &["/home/randy/Workspace/REPOS/nitpick/build/npkc"], &["npkc"], &[]),
-        probe_tool("npkg/builder", false, Some("NPKG"), &["/home/randy/Workspace/REPOS/nitpick/build/builder"], &["npkg", "builder"], &[]),
+        ToolProbe {
+            name: "npkrt.o",
+            required: true,
+            found: runtime.is_some(),
+            working: runtime.is_some(),
+            path: runtime.map(|p| p.display().to_string()),
+            version: None,
+        },
+        probe_tool("npkc", true, Some("NPKC"), &[], &["npkc"], &[]),
+        probe_tool(
+            "npkg/builder",
+            false,
+            Some("NPKG"),
+            &[],
+            &["npkg", "builder"],
+            &[],
+        ),
         probe_tool("llc", true, None, &[], &["llc"], &["--version"]),
         probe_tool("opt", true, None, &[], &["opt"], &["--version"]),
         probe_tool("ld.lld", true, None, &[], &["ld.lld"], &["--version"]),
-        probe_tool("lldb-dap", false, None, &["/usr/bin/lldb-dap-20"], &["lldb-dap-20", "lldb-dap"], &[]),
+        probe_tool(
+            "lldb-dap",
+            false,
+            None,
+            &["/usr/bin/lldb-dap-20"],
+            &["lldb-dap-20", "lldb-dap"],
+            &[],
+        ),
         probe_tool("z3", false, Some("Z3"), &[], &["z3"], &["--version"]),
-        probe_tool("ikos-analyzer", false, None, &["/usr/local/bin/ikos-analyzer"], &["ikos-analyzer"], &["--version"]),
+        probe_tool(
+            "ikos-analyzer",
+            false,
+            None,
+            &["/usr/local/bin/ikos-analyzer"],
+            &["ikos-analyzer"],
+            &["--version"],
+        ),
         probe_tool("ollama", false, None, &[], &["ollama"], &["--version"]),
     ];
     let all_required_ok = tools.iter().filter(|t| t.required).all(|t| t.working);
@@ -150,11 +183,62 @@ fn print_help() {
     println!("  nitpickd --help");
 }
 
-fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+fn http_options(args: &[String]) -> Result<(PathBuf, u16, Option<PathBuf>), String> {
+    let mut workspace = None;
+    let mut port = None;
+    let mut dist = None;
+    let mut serve_ui = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        if matches!(flag, "--mcp" | "--headless" | "--serve-ui") {
+            if serve_ui.replace(flag == "--serve-ui").is_some() {
+                return Err("choose one server mode".to_owned());
+            }
+            continue;
+        }
+        let slot = match flag {
+            "--workspace" => &mut workspace,
+            "--port" => &mut port,
+            "--ui-dist" => &mut dist,
+            _ => return Err(format!("unknown server option: {flag}")),
+        };
+        if slot.is_some() {
+            return Err(format!("duplicate option: {flag}"));
+        }
+        let value = args
+            .next()
+            .filter(|s| !s.is_empty() && !s.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        *slot = Some(value);
+    }
+    if dist.is_some() && serve_ui != Some(true) {
+        return Err("--ui-dist requires --serve-ui".to_owned());
+    }
+    let port = port
+        .unwrap_or("0")
+        .parse::<u16>()
+        .map_err(|_| "invalid --port value")?;
+    let ui =
+        (serve_ui == Some(true)).then(|| PathBuf::from(dist.unwrap_or("apps/nitpick-ide/dist")));
+    Ok((PathBuf::from(workspace.unwrap_or(".")), port, ui))
 }
 
-async fn run_http_server(workspace: PathBuf, port: u16, ui_dist: Option<PathBuf>) -> Result<(), String> {
+async fn run_http_server(
+    workspace: PathBuf,
+    port: u16,
+    ui_dist: Option<PathBuf>,
+) -> Result<(), String> {
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|e| format!("cannot open workspace {}: {e}", workspace.display()))?;
+    if !workspace.is_dir() {
+        return Err("workspace must be a directory".to_owned());
+    }
+    if let Some(dist) = &ui_dist {
+        if !dist.join("index.html").is_file() {
+            return Err(format!("missing UI bundle at {}", dist.display()));
+        }
+    }
     let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     validate_loopback_bind(bind_ip).map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, port))
@@ -171,8 +255,9 @@ async fn run_http_server(workspace: PathBuf, port: u16, ui_dist: Option<PathBuf>
     println!("nitpickd {VERSION} listening on http://{local_addr}");
     println!("  MCP endpoint : {endpoint}");
     println!("  Session file : {}", session_path.display());
-    let _ = axum::serve(listener, router).await;
-    Ok(())
+    axum::serve(listener, router)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
@@ -196,7 +281,10 @@ fn main() -> ExitCode {
                 }
             }
         } else {
-            println!("nitpickd {} (MCP {}) — toolchain doctor", report.nitpickd_version, report.protocol_version);
+            println!(
+                "nitpickd {} (MCP {}) — toolchain doctor",
+                report.nitpickd_version, report.protocol_version
+            );
             for t in &report.tools {
                 let status = if t.working {
                     "OK"
@@ -215,9 +303,20 @@ fn main() -> ExitCode {
                     println!("  {:<14} {:<24} {} ({})", t.name, status, loc, ver);
                 }
             }
-            println!("summary: {}", if report.all_required_ok { "ready" } else { "missing required tools" });
+            println!(
+                "summary: {}",
+                if report.all_required_ok {
+                    "ready"
+                } else {
+                    "missing required tools"
+                }
+            );
         }
-        return if report.all_required_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if report.all_required_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
     if args.iter().any(|a| a == "--lsp") {
         return match nitpick_lsp::run_stdio_lsp() {
@@ -228,15 +327,21 @@ fn main() -> ExitCode {
             }
         };
     }
-    if args.iter().any(|a| a == "--mcp" || a == "--headless" || a == "--serve-ui") {
-        let ws = arg_value(&args, "--workspace")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let port = arg_value(&args, "--port")
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        let ui_dist = arg_value(&args, "--ui-dist").map(PathBuf::from);
-        let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+    if args
+        .iter()
+        .any(|a| a == "--mcp" || a == "--headless" || a == "--serve-ui")
+    {
+        let (ws, port, ui_dist) = match http_options(&args) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("nitpickd: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        else {
             eprintln!("failed to create tokio runtime");
             return ExitCode::FAILURE;
         };
@@ -264,7 +369,11 @@ mod tests {
         assert_eq!(report.nitpickd_version, VERSION);
         assert!(report.tools.iter().any(|t| t.name == "npkc" && t.required));
         if let Some(ikos) = report.tools.iter().find(|t| t.name == "ikos-analyzer") {
-            if ikos.version.as_deref().is_some_and(|v| v.contains("cannot open shared object")) {
+            if ikos
+                .version
+                .as_deref()
+                .is_some_and(|v| v.contains("cannot open shared object"))
+            {
                 assert!(!ikos.working);
             }
         }

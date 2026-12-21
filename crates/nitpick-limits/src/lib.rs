@@ -10,7 +10,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::ProtoResult;
 use nitpick_proto::ports::LimitRulePort;
-use nitpick_syntax::{SyntaxKind, parse_syntax_tree};
+use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntInterval {
@@ -24,8 +24,12 @@ impl IntInterval {
     }
 
     pub fn format_summary(self) -> String {
-        let lo = self.min.map_or_else(|| "-inf".to_owned(), |v| v.to_string());
-        let hi = self.max.map_or_else(|| "+inf".to_owned(), |v| v.to_string());
+        let lo = self
+            .min
+            .map_or_else(|| "-inf".to_owned(), |v| v.to_string());
+        let hi = self
+            .max
+            .map_or_else(|| "+inf".to_owned(), |v| v.to_string());
         format!("[{lo}, {hi}]")
     }
 
@@ -100,8 +104,9 @@ fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
     u32::try_from(source[..capped].bytes().filter(|&b| b == b'\n').count() + 1).unwrap_or(1)
 }
 
-fn extract_rules(source: &str) -> (Vec<RuleAnalysis>, BTreeMap<String, IntInterval>) {
-    let root = parse_syntax_tree(source);
+fn extract_rules(
+    root: &nitpick_syntax::SyntaxNode,
+) -> (Vec<RuleAnalysis>, BTreeMap<String, IntInterval>) {
     let mut rules = Vec::new();
     let mut intervals = BTreeMap::new();
 
@@ -112,7 +117,11 @@ fn extract_rules(source: &str) -> (Vec<RuleAnalysis>, BTreeMap<String, IntInterv
         let text = node.text().to_string();
         let target_type = text
             .find('<')
-            .and_then(|s| text[s + 1..].find('>').map(|e| text[s + 1..s + 1 + e].trim().to_owned()))
+            .and_then(|s| {
+                text[s + 1..]
+                    .find('>')
+                    .map(|e| text[s + 1..s + 1 + e].trim().to_owned())
+            })
             .unwrap_or_else(|| "int32".to_owned());
         let rule_name = text
             .find(">:")
@@ -192,11 +201,8 @@ fn tarjan_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
                         break;
                     }
                 }
-                let is_self_rec = scc.len() == 1
-                    && self
-                        .graph
-                        .get(&scc[0])
-                        .is_some_and(|n| n.contains(&scc[0]));
+                let is_self_rec =
+                    scc.len() == 1 && self.graph.get(&scc[0]).is_some_and(|n| n.contains(&scc[0]));
                 if scc.len() > 1 || is_self_rec {
                     scc.sort();
                     self.sccs.push(scc);
@@ -234,7 +240,7 @@ impl LimitRuleAnalyzer {
     }
 
     pub fn from_source(source: &str) -> Self {
-        let (_, known_intervals) = extract_rules(source);
+        let (_, known_intervals) = extract_rules(&parse_syntax_tree(source));
         Self { known_intervals }
     }
 
@@ -243,7 +249,10 @@ impl LimitRuleAnalyzer {
             .known_intervals
             .get(rule_name)
             .copied()
-            .unwrap_or(IntInterval { min: None, max: None });
+            .unwrap_or(IntInterval {
+                min: None,
+                max: None,
+            });
         literals
             .iter()
             .map(|lit| {
@@ -262,8 +271,8 @@ impl LimitRulePort for LimitRuleAnalyzer {
         _bundle: &NpkcAnalysisBundle,
     ) -> ProtoResult<LimitWorkspaceReport> {
         let source = &cst.lossless_text;
-        let (rules, intervals) = extract_rules(source);
         let root = parse_syntax_tree(source);
+        let (rules, intervals) = extract_rules(&root);
 
         let mut vacant_zero_struct_violations = Vec::new();
         let mut limit_fields: BTreeSet<String> = BTreeSet::new();
@@ -281,14 +290,10 @@ impl LimitRulePort for LimitRuleAnalyzer {
                         if let Some((rule_name, rest)) = after.split_once('>') {
                             let rule_name = rule_name.trim();
                             if let Some(field) = rest.split(':').nth(1) {
-                                let field_name =
-                                    field.trim_end_matches(';').trim().to_owned();
+                                let field_name = field.trim_end_matches(';').trim().to_owned();
                                 limit_fields.insert(field_name);
                             }
-                            if intervals
-                                .get(rule_name)
-                                .is_some_and(|iv| !iv.contains(0))
-                            {
+                            if intervals.get(rule_name).is_some_and(|iv| !iv.contains(0)) {
                                 let line_no = base_line + u32::try_from(i).unwrap_or(0);
                                 vacant_zero_struct_violations.push(CompilerDiagnostic {
                                     code: "NITPICK-TYPE-077".to_owned(),
@@ -327,7 +332,10 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 if text.contains(&format!("{callee}(")) && !text.contains(&format!("func:{callee}"))
                     || (callee == caller
                         && text.matches(&format!("{callee}(")).count() >= 1
-                        && text.split('{').skip(1).any(|b| b.contains(&format!("{callee}("))))
+                        && text
+                            .split('{')
+                            .skip(1)
+                            .any(|b| b.contains(&format!("{callee}("))))
                 {
                     entry.insert(callee.clone());
                 }
@@ -341,7 +349,9 @@ impl LimitRulePort for LimitRuleAnalyzer {
             let trimmed = line.trim();
             for field in &limit_fields {
                 if trimmed.contains(&format!(".{field}"))
-                    && (trimmed.contains("$$m ") || trimmed.contains("$$i ") || trimmed.contains('@'))
+                    && (trimmed.contains("$$m ")
+                        || trimmed.contains("$$i ")
+                        || trimmed.contains('@'))
                 {
                     address_taken_violations.push(CompilerDiagnostic {
                         code: "NITPICK-TYPE-063".to_owned(),
@@ -408,8 +418,8 @@ impl LimitRulePort for LimitRuleAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nitpick_syntax::SyntaxEngine;
     use nitpick_proto::ports::SyntaxEnginePort;
+    use nitpick_syntax::SyntaxEngine;
     use nitpick_testkit::load_golden_fixtures;
 
     fn empty_bundle() -> NpkcAnalysisBundle {
@@ -437,28 +447,45 @@ mod tests {
 
         let pump = find("03_pump_ctrl.npk");
         let analyzer = LimitRuleAnalyzer::from_source(pump);
-        let rep = analyzer.analyze_rules(&syntax.parse_cst(pump), &empty_bundle()).await?;
+        let rep = analyzer
+            .analyze_rules(&syntax.parse_cst(pump), &empty_bundle())
+            .await?;
         assert_eq!(rep.rules.len(), 3);
-        assert!(analyzer.check_rule_subsumption("r_cruise_pct", "r_duty_pct").await?.is_none());
-        assert!(analyzer.check_rule_subsumption("r_nonzero_div", "r_duty_pct").await?.is_some());
+        assert!(analyzer
+            .check_rule_subsumption("r_cruise_pct", "r_duty_pct")
+            .await?
+            .is_none());
+        assert!(analyzer
+            .check_rule_subsumption("r_nonzero_div", "r_duty_pct")
+            .await?
+            .is_some());
 
         let f77 = find("20_err_type_077_vacant_zero.npk");
         let r77 = LimitRuleAnalyzer::from_source(f77)
             .analyze_rules(&syntax.parse_cst(f77), &empty_bundle())
             .await?;
-        assert!(r77.vacant_zero_struct_violations.iter().any(|d| d.code == "NITPICK-TYPE-077"));
+        assert!(r77
+            .vacant_zero_struct_violations
+            .iter()
+            .any(|d| d.code == "NITPICK-TYPE-077"));
 
         let f63 = find("21_err_type_063_addr_limit_field.npk");
         let r63 = LimitRuleAnalyzer::from_source(f63)
             .analyze_rules(&syntax.parse_cst(f63), &empty_bundle())
             .await?;
-        assert!(r63.address_taken_violations.iter().any(|d| d.code == "NITPICK-TYPE-063"));
+        assert!(r63
+            .address_taken_violations
+            .iter()
+            .any(|d| d.code == "NITPICK-TYPE-063"));
 
         let f72 = find("23_err_type_072_missing_decreases.npk");
         let r72 = LimitRuleAnalyzer::from_source(f72)
             .analyze_rules(&syntax.parse_cst(f72), &empty_bundle())
             .await?;
-        assert!(r72.unbounded_or_missing_decreases.iter().any(|d| d.code == "NITPICK-TYPE-072"));
+        assert!(r72
+            .unbounded_or_missing_decreases
+            .iter()
+            .any(|d| d.code == "NITPICK-TYPE-072"));
         Ok(())
     }
 
@@ -469,7 +496,10 @@ mod tests {
         let rep = LimitRuleAnalyzer::from_source(src)
             .analyze_rules(&syntax.parse_cst(src), &empty_bundle())
             .await?;
-        assert_eq!(rep.recursive_sccs, vec![vec!["even".to_owned(), "odd".to_owned()]]);
+        assert_eq!(
+            rep.recursive_sccs,
+            vec![vec!["even".to_owned(), "odd".to_owned()]]
+        );
         Ok(())
     }
 }

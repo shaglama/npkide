@@ -19,21 +19,19 @@ use nitpick_limits::LimitRuleAnalyzer;
 use nitpick_oracle::NpkcOracle;
 use nitpick_pkg::PackageResolverService;
 use nitpick_proto::constants::{MCP_VERSION_2025_11_25, MCP_VERSION_2026_07_28};
-use nitpick_proto::domain::{FormatConfig, NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
+use nitpick_proto::domain::{NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
+use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
-    BorrowModelPort, ChatStorePort, CompilerOraclePort, DiffOptRunnerPort, DocsIndexPort,
-    FailsafeGraphPort, LimitRulePort, OutboundHarnessPort, PackageResolverPort,
-    SyntaxEnginePort, WorkspaceManifestPort, Z3VerifierPort,
+    BorrowModelPort, DiffOptRunnerPort, DocsIndexPort, FailsafeGraphPort, LimitRulePort,
+    OutboundHarnessPort, PackageResolverPort, SyntaxEnginePort, WorkspaceManifestPort,
 };
 use nitpick_syntax::SyntaxEngine;
 use nitpick_wb_ipc::WorkbenchStateStore;
 use nitpick_z3::Z3VerifierService;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::auth::{
-    validate_mcp_header_parity, verify_bearer_constant_time, verify_origin_allowed,
-};
+use crate::auth::{validate_mcp_header_parity, verify_bearer_constant_time, verify_origin_allowed};
 use crate::tools::{
     dispatch_tool_call, get_prompt, list_prompts_payload, list_resources_payload,
     list_tools_payload, read_resource,
@@ -64,11 +62,28 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
-    pub fn build(workspace_root: PathBuf, bearer_token: String, ui_dist: Option<PathBuf>) -> Result<Self, String> {
+    pub fn build(
+        workspace_root: PathBuf,
+        bearer_token: String,
+        ui_dist: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let docs = OfflineDocsIndex::from_bundled().map_err(|e| e.to_string())?;
         let z3 = Z3VerifierService::in_memory().map_err(|e| e.to_string())?;
-        let chat_db = workspace_root.join(".nitpick").join("state").join("workbench.sqlite3");
-        let chat = SqliteChatStore::open_file(&chat_db).or_else(|_| SqliteChatStore::in_memory()).map_err(|e| e.to_string())?;
+        let chat_db = workspace_root
+            .join(".nitpick")
+            .join("state")
+            .join("workbench.sqlite3");
+        for subpath in [
+            ".nitpick",
+            ".nitpick/ide.toml",
+            ".nitpick/state",
+            ".nitpick/state/workbench.sqlite3",
+        ] {
+            if workspace_root.join(subpath).is_symlink() {
+                return Err(format!("linked workbench state path: {subpath}"));
+            }
+        }
+        let chat = SqliteChatStore::open_file(&chat_db).map_err(|e| e.to_string())?;
         Ok(Self {
             bearer_token,
             ui_dist,
@@ -87,27 +102,60 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405))
-        .route("/api/workbench/doctor", get(api_doctor))
-        .route("/api/workbench/files", get(api_list_files))
-        .route("/api/workbench/file", get(api_read_file).post(api_write_file))
-        .route("/api/workbench/format", post(api_format))
-        .route("/api/workbench/analyze", post(api_analyze))
-        .route("/api/workbench/docs", get(api_docs_search))
-        .route("/api/workbench/docs/example", get(api_docs_example))
-        .route("/api/workbench/diffopt", post(api_diffopt))
-        .route("/api/workbench/chat", get(api_chat_get).post(api_chat_post))
-        .route("/api/workbench/proposals/:id/approve", post(api_approve_proposal))
-        .route("/api/workbench/proposals/:id/reject", post(api_reject_proposal))
-        .route("/api/workbench/config", get(api_config_get).post(api_config_post))
-        .route("/api/workbench/ollama", get(api_ollama_models))
-        .fallback(handle_static_ui)
+    let mut app = Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405));
+    if state.ui_dist.is_some() {
+        app = app
+            .route("/api/workbench/doctor", get(api_doctor))
+            .route("/api/workbench/files", get(api_list_files))
+            .route(
+                "/api/workbench/file",
+                get(api_read_file).post(api_write_file),
+            )
+            .route("/api/workbench/format", post(api_format))
+            .route("/api/workbench/analyze", post(api_analyze))
+            .route("/api/workbench/docs", get(api_docs_search))
+            .route("/api/workbench/docs/example", get(api_docs_example))
+            .route("/api/workbench/diffopt", post(api_diffopt))
+            .route("/api/workbench/chat", get(api_chat_get).post(api_chat_post))
+            .route(
+                "/api/workbench/proposals/:id/approve",
+                post(api_approve_proposal),
+            )
+            .route(
+                "/api/workbench/proposals/:id/reject",
+                post(api_reject_proposal),
+            )
+            .route(
+                "/api/workbench/config",
+                get(api_config_get).post(api_config_post),
+            )
+            .route("/api/workbench/ollama", get(api_ollama_models))
+            .fallback(handle_static_ui);
+    }
+    app.layer(axum::middleware::from_fn(loopback_only))
         .with_state(state)
 }
 
+async fn loopback_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let headers = req.headers();
+    if headers
+        .get("host")
+        .is_some_and(|h| !h.to_str().is_ok_and(crate::auth::is_loopback_authority))
+        || headers
+            .get("origin")
+            .is_some_and(|h| !h.to_str().is_ok_and(|o| verify_origin_allowed(Some(o))))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
 async fn handle_mcp_get_405() -> Response {
-    (StatusCode::METHOD_NOT_ALLOWED, "GET /mcp not supported on stateless Streamable HTTP").into_response()
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        "GET /mcp not supported on stateless Streamable HTTP",
+    )
+        .into_response()
 }
 
 async fn handle_mcp_post(
@@ -115,13 +163,13 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if !verify_origin_allowed(origin) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "origin_forbidden" }))).into_response();
-    }
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !verify_bearer_constant_time(auth, &state.bearer_token) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
     }
 
     let id = body.get("id").cloned().unwrap_or(Value::Null);
@@ -129,10 +177,14 @@ async fn handle_mcp_post(
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
     let tool_name = params.get("name").and_then(Value::as_str);
 
-    let proto_hdr = headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok());
+    let proto_hdr = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok());
     let method_hdr = headers.get("mcp-method").and_then(|v| v.to_str().ok());
     let name_hdr = headers.get("mcp-name").and_then(|v| v.to_str().ok());
-    if let Err((code, msg)) = validate_mcp_header_parity(proto_hdr, method_hdr, name_hdr, method, tool_name) {
+    if let Err((code, msg)) =
+        validate_mcp_header_parity(proto_hdr, method_hdr, name_hdr, method, tool_name)
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })),
@@ -140,9 +192,19 @@ async fn handle_mcp_post(
             .into_response();
     }
 
+    if method.starts_with("notifications/") && body.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let version =
+        if params.get("protocolVersion").and_then(Value::as_str) == Some(MCP_VERSION_2025_11_25) {
+            MCP_VERSION_2025_11_25
+        } else {
+            MCP_VERSION_2026_07_28
+        };
     let result: Result<Value, (i32, String)> = match method {
+        "ping" => Ok(json!({})),
         "server/discover" | "initialize" => Ok(json!({
-            "protocolVersion": MCP_VERSION_2026_07_28,
+            "protocolVersion": version,
             "supportedVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25],
             "serverInfo": { "name": "nitpickd", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": {
@@ -154,7 +216,10 @@ async fn handle_mcp_post(
         "tools/list" => Ok(list_tools_payload()),
         "tools/call" => {
             let tn = tool_name.unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             dispatch_tool_call(&state, tn, &args).await
         }
         "resources/list" => Ok(list_resources_payload()),
@@ -171,7 +236,11 @@ async fn handle_mcp_post(
     };
 
     match result {
-        Ok(res) => (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id, "result": res }))).into_response(),
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": res })),
+        )
+            .into_response(),
         Err((code, msg)) => (
             StatusCode::OK,
             Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })),
@@ -183,17 +252,26 @@ async fn handle_mcp_post(
 // --- Local Workbench UI HTTP API (consumed by apps/nitpick-ide & browser preview) ---
 
 async fn api_doctor() -> Json<Value> {
-    let check_cmd = |bin: &str, args: &[&str]| {
-        match std::process::Command::new(bin).args(args).output() {
-            Ok(o) => json!({
-                "found": true,
-                "ok": o.status.success(),
-                "detail": String::from_utf8_lossy(if !o.stdout.is_empty() { &o.stdout } else { &o.stderr }).lines().next().unwrap_or("").trim().to_owned()
-            }),
-            Err(_) => json!({ "found": false, "ok": false, "detail": "not found" }),
-        }
+    tokio::task::spawn_blocking(tool_report)
+        .await
+        .unwrap_or_else(|_| Json(json!({})))
+}
+
+fn tool_report() -> Json<Value> {
+    let check_cmd = |bin: &str, args: &[&str]| match std::process::Command::new(bin)
+        .args(args)
+        .output()
+    {
+        Ok(o) => json!({
+            "found": true,
+            "ok": o.status.success(),
+            "detail": String::from_utf8_lossy(if !o.stdout.is_empty() { &o.stdout } else { &o.stderr }).lines().next().unwrap_or("").trim().to_owned()
+        }),
+        Err(_) => json!({ "found": false, "ok": false, "detail": "not found" }),
     };
     let npkc_found = nitpick_oracle::discover_npkc(None);
+    let dap = nitpick_dap::launcher::discover_lldb_dap();
+    let runtime = nitpick_diffopt::discover_runtime();
     let z3_found = nitpick_z3::discover_z3(None);
     Json(json!({
         "npkc": { "found": npkc_found.is_some(), "ok": npkc_found.is_some(), "path": npkc_found.map(|p| p.display().to_string()) },
@@ -201,7 +279,8 @@ async fn api_doctor() -> Json<Value> {
         "llc": check_cmd("llc", &["--version"]),
         "opt": check_cmd("opt", &["--version"]),
         "ld_lld": check_cmd("ld.lld", &["--version"]),
-        "lldb_dap": { "found": Path::new("/usr/bin/lldb-dap-20").is_file(), "ok": Path::new("/usr/bin/lldb-dap-20").is_file(), "path": "/usr/bin/lldb-dap-20" },
+        "lldb_dap": { "found": dap.is_some(), "ok": dap.is_some(), "path": dap },
+        "npkrt.o": { "found": runtime.is_some(), "ok": runtime.is_some(), "path": runtime },
         "ikos_analyzer": check_cmd("ikos-analyzer", &["--version"]),
         "ollama": check_cmd("ollama", &["--version"]),
     }))
@@ -214,12 +293,23 @@ fn collect_ws_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
     for entry in entries.flatten() {
         let p = entry.path();
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(name, ".git" | "target" | "node_modules" | "dist" | "build" | ".nitpick") {
+        if matches!(
+            name,
+            ".git" | "target" | "node_modules" | "dist" | "build" | ".nitpick"
+        ) {
             continue;
         }
-        if p.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
             collect_ws_files(root, &p, out);
-        } else if matches!(p.extension().and_then(|s| s.to_str()), Some("npk" | "toml" | "md")) {
+        } else if kind.is_file()
+            && matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("npk" | "toml" | "md")
+            )
+        {
             if let Ok(rel) = p.strip_prefix(root) {
                 out.push(rel.display().to_string());
             }
@@ -259,22 +349,25 @@ struct WriteFileReq {
     content: String,
     #[serde(default)]
     save_to_disk: bool,
+    expected_base_sha256: Option<String>,
 }
 
 async fn api_write_file(State(state): State<AppState>, Json(req): Json<WriteFileReq>) -> Response {
-    if let Err(err) = state.wb.set_unsaved_buffer(&req.rel_path, req.content.clone()) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response();
+    let sha = nitpick_wb_ipc::sha256_hex(&req.content);
+    let result = if req.save_to_disk {
+        state.wb.save_file(
+            &req.rel_path,
+            &req.content,
+            req.expected_base_sha256.as_deref(),
+        )
+    } else {
+        state.wb.set_unsaved_buffer(&req.rel_path, req.content)
+    };
+    match result {
+        Ok(()) => Json(json!({ "ok": true, "relPath": req.rel_path, "saved": req.save_to_disk, "sha256": sha })).into_response(),
+        Err(NitpickProtoError::DiffBaseShaMismatch { .. }) => (StatusCode::CONFLICT, Json(json!({"error": "File changed on disk. Copy your edits or save under a new name before reloading."}))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
     }
-    if req.save_to_disk {
-        let full = state.wb.workspace_root().join(&req.rel_path);
-        if let Some(parent) = full.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(err) = fs::write(&full, &req.content) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response();
-        }
-    }
-    (StatusCode::OK, Json(json!({ "ok": true, "relPath": req.rel_path, "saved": req.save_to_disk }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,14 +378,31 @@ struct FormatReq {
 }
 
 async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -> Response {
-    let cfg = FormatConfig {
-        format_on_save: true,
-        max_width: req.max_width.unwrap_or(100),
-        indent_spaces: 4,
+    let root = state.wb.workspace_root().display().to_string();
+    let mut cfg = match state.manifest.load_ide_config(&root).await {
+        Ok(cfg) => cfg.formatter,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
     };
+    if let Some(width) = req.max_width {
+        cfg.max_width = width;
+    }
     match state.formatter.format_source(&req.content, &cfg) {
-        Ok(out) => (StatusCode::OK, Json(serde_json::to_value(out).unwrap_or_default())).into_response(),
-        Err(err) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": err.to_string() }))).into_response(),
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(out).unwrap_or_default()),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -305,66 +415,148 @@ struct AnalyzeReq {
     run_obligations: bool,
     #[serde(default)]
     fn_name: Option<String>,
+    #[serde(default = "yes")]
+    include_semantic_tokens: bool,
 }
 
-async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>) -> Json<Value> {
-    let cst = state.syntax.parse_cst(&req.content);
-    let semantic_tokens = state.syntax.semantic_tokens(&cst);
-    let quickfixes = state.syntax.syntax_quickfixes(&cst);
-    let _ = state.wb.set_unsaved_buffer(&req.rel_path, req.content.clone());
+fn yes() -> bool {
+    true
+}
 
+async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>) -> Response {
+    if state.wb.resolve(&req.rel_path).is_err() || !req.rel_path.ends_with(".npk") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Expected a workspace .npk file"})),
+        )
+            .into_response();
+    }
+    let cst = state.syntax.parse_cst(&req.content);
+    let semantic_tokens = req
+        .include_semantic_tokens
+        .then(|| state.syntax.semantic_tokens(&cst));
+    let quickfixes = state.syntax.syntax_quickfixes(&cst);
+
+    let root = state.wb.workspace_root().display().to_string();
+    let config = match state.manifest.load_ide_config(&root).await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    // An analysis is a snapshot, not a write to the shared editor buffer.
     let mut unsaved = state.wb.unsaved_buffers();
     unsaved.insert(req.rel_path.clone(), req.content.clone());
-    let oracle = NpkcOracle::new(&req.rel_path).with_obligations(req.run_obligations);
-    let bundle = oracle
-        .run_npkc_analysis(&ShadowWorkspaceSnapshot {
-            workspace_root: state.wb.workspace_root().display().to_string(),
-            unsaved_buffers: unsaved,
-            extra_picky_no_wildx: false,
-        })
+    let oracle = NpkcOracle::new(&req.rel_path);
+    let snapshot = ShadowWorkspaceSnapshot {
+        workspace_root: root,
+        unsaved_buffers: unsaved,
+        extra_picky_no_wildx: config.toolchain.extra_picky_no_wildx,
+    };
+    let verify = req.run_obligations;
+    let analysis = tokio::task::spawn_blocking(move || oracle.run_with_scripts(&snapshot, verify))
         .await
-        .unwrap_or(NpkcAnalysisBundle {
-            clean_exit: false,
-            diagnostics: cst.parse_errors.clone(),
-            reach_arms: Vec::new(),
-            raw_escape_refs: String::new(),
-            smt_rows: Vec::new(),
-            emitted_ll_path: None,
-        });
-
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let mut error = None;
+    let (bundle, scripts) = analysis.unwrap_or_else(|e| {
+        error = Some(e);
+        (
+            NpkcAnalysisBundle {
+                clean_exit: false,
+                diagnostics: Vec::new(),
+                reach_arms: Vec::new(),
+                raw_escape_refs: String::new(),
+                smt_rows: Vec::new(),
+                emitted_ll_path: None,
+            },
+            Default::default(),
+        )
+    });
     let uri = format!("file:///{}", req.rel_path);
-    let failsafe = FailsafeGraphAnalyzer::with_source(&uri, &req.content)
-        .compute_failsafe_dag(&bundle, None)
-        .ok();
+    let analyzer = FailsafeGraphAnalyzer::with_source(&uri, &req.content);
+    let failsafe = error
+        .is_none()
+        .then(|| analyzer.compute_failsafe_dag(&bundle, None).ok())
+        .flatten();
+    let arm_edits = failsafe
+        .as_ref()
+        .and_then(|dag| analyzer.synthesize_failsafe_arms(dag, 65).ok())
+        .unwrap_or_default();
     let target_fn = req.fn_name.as_deref().unwrap_or("main");
     let borrows = BorrowAnalyzer::with_source(&req.content)
         .compute_borrow_swimlanes(&bundle, &req.rel_path, target_fn)
         .ok();
-    let limits = LimitRuleAnalyzer::from_source(&req.content)
+    let limits = LimitRuleAnalyzer::new()
         .analyze_rules(&cst, &bundle)
         .await
         .ok();
 
-    if !bundle.smt_rows.is_empty() {
-        let _ = state.z3.enqueue_obligations(bundle.smt_rows.clone(), 1).await;
-    }
-    let proof_status = state.z3.query_status(&uri).await.ok();
+    let proof_status = if verify && bundle.clean_exit {
+        match state
+            .z3
+            .verify_batches(
+                &bundle.smt_rows,
+                &scripts,
+                config.verify.tier1_rlimit,
+                config.verify.tier1_timeout_ms,
+            )
+            .await
+        {
+            Ok(status) => Some(status),
+            Err(e) => {
+                error = Some(e.to_string());
+                None
+            }
+        }
+    } else {
+        None
+    };
 
-    let mut all_diagnostics = cst.parse_errors.clone();
-    all_diagnostics.extend(bundle.diagnostics.clone());
+    let mut all_diagnostics = cst.parse_errors;
+    for diag in &mut all_diagnostics {
+        diag.rel_path.clone_from(&req.rel_path);
+    }
+    for diag in bundle.diagnostics {
+        if !all_diagnostics.iter().any(|d| {
+            d.rel_path == diag.rel_path
+                && d.code == diag.code
+                && d.range.start_line == diag.range.start_line
+                && d.range.start_col == diag.range.start_col
+        }) {
+            all_diagnostics.push(diag);
+        }
+    }
 
     let pkg_graph = if let Ok(manifest) = state
         .manifest
-        .load_manifest(&state.wb.workspace_root().join("nitpick.toml").display().to_string())
+        .load_manifest(
+            &state
+                .wb
+                .workspace_root()
+                .join("nitpick.toml")
+                .display()
+                .to_string(),
+        )
         .await
     {
-        state.pkg.resolve_workspace(&manifest, None, true).await.ok()
+        state
+            .pkg
+            .resolve_workspace(&manifest, None, true)
+            .await
+            .ok()
     } else {
         None
     };
 
     let result = json!({
         "cleanExit": bundle.clean_exit,
+        "analysisError": error,
+        "armEdits": arm_edits,
         "diagnostics": all_diagnostics,
         "semanticTokens": semantic_tokens,
         "quickfixes": quickfixes,
@@ -386,7 +578,10 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
     if let Some(z3_val) = result.get("proofStatus") {
         state.wb.set_pane_snapshot("z3", z3_val.clone());
     }
-    Json(result)
+    state
+        .wb
+        .set_pane_snapshot("diagnostics", result["diagnostics"].clone());
+    Json(result).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,7 +592,11 @@ struct DocsQuery {
 async fn api_docs_search(State(state): State<AppState>, Query(q): Query<DocsQuery>) -> Json<Value> {
     let query = q.q.unwrap_or_default();
     let hits = if query.trim().is_empty() {
-        state.docs.search_docs("failsafe", 10).await.unwrap_or_default()
+        state
+            .docs
+            .search_docs("failsafe", 10)
+            .await
+            .unwrap_or_default()
     } else {
         state.docs.search_docs(&query, 15).await.unwrap_or_default()
     };
@@ -409,10 +608,21 @@ struct ExampleQuery {
     id: String,
 }
 
-async fn api_docs_example(State(state): State<AppState>, Query(q): Query<ExampleQuery>) -> Response {
+async fn api_docs_example(
+    State(state): State<AppState>,
+    Query(q): Query<ExampleQuery>,
+) -> Response {
     match state.docs.load_runnable_example(&q.id) {
-        Some(ex) => (StatusCode::OK, Json(serde_json::to_value(ex).unwrap_or_default())).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "example not found" }))).into_response(),
+        Some(ex) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(ex).unwrap_or_default()),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "example not found" })),
+        )
+            .into_response(),
     }
 }
 
@@ -423,10 +633,27 @@ struct DiffOptReq {
 }
 
 async fn api_diffopt(State(state): State<AppState>, Json(req): Json<DiffOptReq>) -> Response {
-    let full = state.wb.workspace_root().join(&req.rel_path);
-    match state.diffopt.run_dual_leg(&full.display().to_string(), &[], 5_000).await {
-        Ok(rep) => (StatusCode::OK, Json(serde_json::to_value(rep).unwrap_or_default())).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
+    let Ok(full) = state.wb.resolve(&req.rel_path) else {
+        return (StatusCode::BAD_REQUEST, "invalid workspace path").into_response();
+    };
+    if !req.rel_path.ends_with(".npk") || !full.is_file() {
+        return (StatusCode::BAD_REQUEST, "expected a saved .npk file").into_response();
+    }
+    match state
+        .diffopt
+        .run_dual_leg(&full.display().to_string(), &[], 5_000)
+        .await
+    {
+        Ok(rep) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(rep).unwrap_or_default()),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -438,10 +665,17 @@ struct ChatQuery {
 
 async fn api_chat_get(State(state): State<AppState>, Query(q): Query<ChatQuery>) -> Json<Value> {
     let tid = q.thread_id.as_deref().unwrap_or("default");
-    let messages = state.chat.read_thread(Some(tid), 0, 100).await.unwrap_or_default();
-    let proposals = state.wb.list_proposals();
+    let messages = state.chat.read_latest(tid, 100).await.unwrap_or_default();
+    let proposals: Vec<_> = state
+        .wb
+        .list_proposals()
+        .into_iter()
+        .filter(|p| p.request.thread_id.as_deref().unwrap_or("default") == tid)
+        .collect();
     let threads = state.chat.list_threads().unwrap_or_default();
-    Json(json!({ "threadId": tid, "threads": threads, "messages": messages, "proposals": proposals }))
+    Json(
+        json!({ "threadId": tid, "threads": threads, "messages": messages, "proposals": proposals }),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,18 +688,35 @@ struct ChatPostReq {
 async fn api_chat_post(State(state): State<AppState>, Json(req): Json<ChatPostReq>) -> Response {
     let tid = req.thread_id.as_deref().unwrap_or("default");
     match state.chat.submit_user_reply(tid, &req.markdown) {
-        Ok(msg) => (StatusCode::OK, Json(serde_json::to_value(msg).unwrap_or_default())).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response(),
+        Ok(msg) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(msg).unwrap_or_default()),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
 async fn api_approve_proposal(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Json(_): Json<Value>,
 ) -> Response {
     match state.wb.approve_and_apply_diff(&id) {
-        Ok(status) => (StatusCode::OK, Json(json!({ "proposalId": id, "status": status }))).into_response(),
-        Err(err) => (StatusCode::CONFLICT, Json(json!({ "error": err.to_string() }))).into_response(),
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "proposalId": id, "status": status })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -480,16 +731,32 @@ async fn api_reject_proposal(
     Json(req): Json<RejectReq>,
 ) -> Response {
     match state.wb.reject_diff(&id, req.feedback) {
-        Ok(status) => (StatusCode::OK, Json(json!({ "proposalId": id, "status": status }))).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({ "proposalId": id, "status": status })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
 async fn api_config_get(State(state): State<AppState>) -> Response {
     let root = state.wb.workspace_root().display().to_string();
     match state.manifest.load_ide_config(&root).await {
-        Ok(cfg) => (StatusCode::OK, Json(serde_json::to_value(cfg).unwrap_or_default())).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response(),
+        Ok(cfg) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(cfg).unwrap_or_default()),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -498,16 +765,35 @@ struct ConfigPatchReq {
     toml_patch: String,
 }
 
-async fn api_config_post(State(state): State<AppState>, Json(req): Json<ConfigPatchReq>) -> Response {
+async fn api_config_post(
+    State(state): State<AppState>,
+    Json(req): Json<ConfigPatchReq>,
+) -> Response {
     let root = state.wb.workspace_root().display().to_string();
-    match state.manifest.save_ide_config_patch(&root, &req.toml_patch).await {
-        Ok(cfg) => (StatusCode::OK, Json(serde_json::to_value(cfg).unwrap_or_default())).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
+    match state
+        .manifest
+        .save_ide_config_patch(&root, &req.toml_patch)
+        .await
+    {
+        Ok(cfg) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(cfg).unwrap_or_default()),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
 async fn api_ollama_models(State(state): State<AppState>) -> Json<Value> {
-    let models = state.outbound.list_local_ollama_models().await.unwrap_or_default();
+    let models = state
+        .outbound
+        .list_local_ollama_models()
+        .await
+        .unwrap_or_default();
     Json(json!({ "models": models }))
 }
 
@@ -531,7 +817,11 @@ async fn handle_static_ui(State(state): State<AppState>, uri: Uri) -> Response {
         return (StatusCode::NOT_FOUND, "UI bundle not mounted").into_response();
     };
     let req_path = uri.path().trim_start_matches('/');
-    let rel = if req_path.is_empty() { "index.html" } else { req_path };
+    let rel = if req_path.is_empty() {
+        "index.html"
+    } else {
+        req_path
+    };
     let safe_ok = Path::new(rel)
         .components()
         .all(|c| matches!(c, Component::Normal(_)));

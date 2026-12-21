@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -15,8 +14,8 @@ import urllib.error
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-NITPICKD = REPO_ROOT / "target" / "debug" / "nitpickd"
-UI_DIST = REPO_ROOT / "apps" / "nitpick-ide" / "dist"
+NITPICKD = Path(os.environ.get("NITPICK_BIN_DIR", REPO_ROOT / "target" / "debug")) / "nitpickd"
+UI_DIST = Path(os.environ.get("ANVIL_DIST", REPO_ROOT / "apps" / "nitpick-ide" / "dist"))
 HELLO_SRC = REPO_ROOT / "fixtures" / "npk" / "01_hello.npk"
 
 
@@ -42,7 +41,7 @@ def main() -> None:
     assert NITPICKD.is_file(), f"missing {NITPICKD}"
     assert (UI_DIST / "index.html").is_file(), f"missing {UI_DIST / 'index.html'}"
 
-    with tempfile.TemporaryDirectory(prefix="npkide-e2e-") as td:
+    with tempfile.TemporaryDirectory(prefix="npkide-e2e-", dir=REPO_ROOT / "target") as td:
         ws = Path(td)
         hello_file = ws / "hello.npk"
         hello_text = HELLO_SRC.read_text(encoding="utf-8")
@@ -59,6 +58,7 @@ def main() -> None:
                 "--ui-dist",
                 str(UI_DIST),
             ],
+            env={**os.environ, "XDG_RUNTIME_DIR": str(ws)},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -80,6 +80,10 @@ def main() -> None:
             session = json.loads((ws / ".nitpick" / "mcp-endpoint.json").read_text(encoding="utf-8"))
             token = Path(session["bearerTokenFile"]).read_text(encoding="utf-8").strip()
             assert len(token) == 64
+            assert Path(session["bearerTokenFile"]).stat().st_mode & 0o777 == 0o600
+            for origin in ("null", "http://localhost.example", "http://127.0.0.1.example"):
+                st, _ = http_req(f"{base_url}/api/workbench/files", headers={"Origin": origin})
+                assert st == 403, origin
 
             # 1. Static UI served
             st, html = http_req(f"{base_url}/")
@@ -94,6 +98,35 @@ def main() -> None:
 
             st, docs_txt = http_req(f"{base_url}/api/workbench/docs?q=failsafe")
             assert st == 200 and len(json.loads(docs_txt)["hits"]) >= 1
+
+            st, _ = http_req(f"{base_url}/api/workbench/file", "POST", {
+                "relPath": "draft.npk", "content": "draft", "saveToDisk": False,
+            })
+            assert st == 200 and not (ws / "draft.npk").exists()
+            st, saved = http_req(f"{base_url}/api/workbench/file", "POST", {
+                "relPath": "draft.npk", "content": "mod:draft;", "saveToDisk": True, "expectedBaseSha256": "",
+            })
+            assert st == 200
+            st, disk = http_req(f"{base_url}/api/workbench/file?relPath=draft.npk")
+            assert st == 200 and not json.loads(disk)["isDirty"]
+            (ws / "draft.npk").write_text("// changed elsewhere")
+            st, _ = http_req(f"{base_url}/api/workbench/file", "POST", {
+                "relPath": "draft.npk", "content": "stale", "saveToDisk": True,
+                "expectedBaseSha256": json.loads(saved)["sha256"],
+            })
+            assert st == 409 and (ws / "draft.npk").read_text() == "// changed elsewhere"
+
+            examples = json.loads(docs_txt)["examples"]
+            assert len(examples) == 3
+            sources = {e["filename"]: e["source"] for e in examples}
+            for lesson in (REPO_ROOT / "packaging" / "onboarding").glob("*.npk"):
+                sources[lesson.name] = lesson.read_text(encoding="utf-8")
+            for name, src in sources.items():
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": name, "content": src, "includeSemanticTokens": False,
+                })
+                report = json.loads(response)
+                assert st == 200 and report["cleanExit"], (name, report["diagnostics"], report["analysisError"])
 
             # 3. Formatter
             st, fmt_txt = http_req(
@@ -121,6 +154,29 @@ def main() -> None:
             bad_json = json.loads(bad_txt)
             assert st == 200 and any(d["code"] == "NITPICK-LEX-003" for d in bad_json["diagnostics"])
             assert hello_file.read_text(encoding="utf-8") == hello_text  # Disk untouched!
+
+            assert len([d for d in bad_json["diagnostics"] if d["code"] == "NITPICK-LEX-003"]) == 1
+            assert bad_json["diagnostics"][0]["relPath"] == "hello.npk"
+            assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhexu8"
+
+            # Check per-file proof results, checker rows, and stale-result invalidation.
+            divz = (HELLO_SRC.parent / "12_divz_literal.npk").read_text(encoding="utf-8")
+            st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                "relPath": "divz_literal.npk", "content": divz,
+                "runObligations": True, "includeSemanticTokens": False,
+            })
+            verified = json.loads(response)
+            assert st == 200 and not verified["analysisError"], verified.get("analysisError")
+            assert verified["proofStatus"]["elisionSummary"] == {
+                "total": 21, "discharged": 19, "open": 1, "budget": 0,
+            }
+            assert verified["semanticTokens"] is None
+            assert any(row["state"] == "checker" for row in verified["proofStatus"]["obligations"])
+            assert not (ws / "divz_literal.npk").exists()
+            st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                "relPath": "hello.npk", "content": hello_text,
+            })
+            assert st == 200 and json.loads(response)["proofStatus"] is None
 
             # 5. Real -O0 vs -O2 dual-opt runner
             st, diff_txt = http_req(
@@ -175,6 +231,21 @@ def main() -> None:
             )
             assert st == 200 and len(json.loads(tools_txt)["result"]["tools"]) == 16
 
+            for action in ("check", "fmt_check", "build"):
+                st, result = http_req(f"{base_url}/mcp", "POST", {
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "nitpick.build.run_gated",
+                               "arguments": {"entryRelPath": "hello.npk", "action": action}},
+                }, {"Authorization": f"Bearer {token}"})
+                assert st == 200
+                if action == "build":
+                    assert "error" in json.loads(result)
+                else:
+                    report = json.loads(result)["result"]["structuredContent"]
+                    assert report["action"] == action and report["exitCode"] in (0, 1)
+                    if action == "check":
+                        assert report["exitCode"] == 0
+
             # Post message -> visible in workbench chat API
             st, _ = http_req(
                 f"{base_url}/mcp",
@@ -217,7 +288,7 @@ def main() -> None:
                                 {
                                     "relPath": "hello.npk",
                                     "expectedBaseSha256": sha,
-                                    "unifiedDiff": "@@ -1,1 +1,2 @@\n+// approved by E2E\n",
+                                    "unifiedDiff": "@@ -0,0 +1 @@\n+// approved by E2E\n",
                                 }
                             ],
                         },
@@ -236,14 +307,17 @@ def main() -> None:
             assert st == 200 and json.loads(app_txt)["status"] == "applied"
             assert "// approved by E2E" in hello_file.read_text(encoding="utf-8")
 
-            print("OK: tests/e2e/run_e2e.py passed ALL live HTTP, npkc, -O0/-O2, MCP 2026-07-28, chat, and gated-diff gates!")
+            st, info = http_req(f"{base_url}/api/workbench/file?relPath=hello.npk")
+            assert st == 200 and not json.loads(info)["isDirty"]
+            assert json.loads(info)["content"] == "// approved by E2E\n" + hello_text
+            print("Workbench, compiler, Z3, LLVM, MCP, chat and proposal checks passed")
         finally:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-            _ = shutil
+                proc.wait()
 
 
 if __name__ == "__main__":

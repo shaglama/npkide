@@ -21,8 +21,8 @@ nitpick-oracle = { path = "../nitpick-oracle" }
 nitpick-failsafe = { path = "../nitpick-failsafe" }
 nitpick-borrow = { path = "../nitpick-borrow" }
 nitpick-limits = { path = "../nitpick-limits" }
+nitpick-dap = { path = "../nitpick-dap" }
 nitpick-z3 = { path = "../nitpick-z3" }
-nitpick-nikos = { path = "../nitpick-nikos" }
 nitpick-diffopt = { path = "../nitpick-diffopt" }
 nitpick-docs-index = { path = "../nitpick-docs-index" }
 nitpick-wb-ipc = { path = "../nitpick-wb-ipc" }
@@ -39,5 +39,4 @@ tokio = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
 
-[dev-dependencies]
 tempfile = { workspace = true }

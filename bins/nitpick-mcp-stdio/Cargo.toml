@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nitpick-mcp = { path = "../../crates/nitpick-mcp" }
 nitpick-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

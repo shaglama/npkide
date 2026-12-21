@@ -8,6 +8,7 @@ import type {
   NitpickIdeConfigV1,
   PackageGraphResponse,
   ProofStatusResponse,
+  TextEditHunk,
 } from "@nitpick/protocol";
 import type {
   DoctorEntry,
@@ -18,19 +19,13 @@ import type {
 
 export interface AnalyzePayload {
   readonly cleanExit: boolean;
+  readonly analysisError?: string | null;
+  readonly armEdits: readonly TextEditHunk[];
   readonly diagnostics: readonly CompilerDiagnostic[];
   readonly quickfixes: readonly {
     readonly code: string;
     readonly title: string;
-    readonly edits: readonly {
-      readonly range: {
-        readonly startLine: number;
-        readonly startCol: number;
-        readonly endLine: number;
-        readonly endCol: number;
-      };
-      readonly newText: string;
-    }[];
+    readonly edits: readonly TextEditHunk[];
   }[];
   readonly failsafe?: FailsafePathsResponse | null;
   readonly borrows?: BorrowRangesResponse | null;
@@ -62,14 +57,13 @@ export async function fetchFiles(): Promise<{
   }
 }
 
-export async function fetchFile(relPath: string): Promise<string | null> {
+export async function fetchFile(
+  relPath: string,
+): Promise<{ content: string; sha256: string } | null> {
   try {
-    const res = await fetch(
-      `/api/workbench/file?relPath=${encodeURIComponent(relPath)}`,
-    );
+    const res = await fetch(`/api/workbench/file?relPath=${encodeURIComponent(relPath)}`);
     if (!res.ok) return null;
-    const data = (await res.json()) as { content: string };
-    return data.content;
+    return await res.json();
   } catch {
     return null;
   }
@@ -78,17 +72,18 @@ export async function fetchFile(relPath: string): Promise<string | null> {
 export async function saveFile(
   relPath: string,
   content: string,
-  saveToDisk: boolean,
-): Promise<boolean> {
+  expectedBaseSha256: string,
+): Promise<{ sha256: string } | { error: string }> {
   try {
     const res = await fetch("/api/workbench/file", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, saveToDisk }),
+      body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
     });
-    return res.ok;
+    if (!res.ok) return { error: (await res.json()).error ?? "Save failed" };
+    return await res.json();
   } catch {
-    return false;
+    return { error: "Save failed. Check your connection to nitpickd." };
   }
 }
 
@@ -120,7 +115,7 @@ export async function analyzeCode(
     const res = await fetch("/api/workbench/analyze", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, runObligations }),
+      body: JSON.stringify({ relPath, content, runObligations, includeSemanticTokens: false }),
     });
     if (!res.ok) return null;
     return (await res.json()) as AnalyzePayload;
@@ -142,17 +137,19 @@ export async function searchDocs(query: string): Promise<{
   }
 }
 
-export async function runDualOpt(relPath: string): Promise<DualOptDiffResponse | null> {
+export async function runDualOpt(
+  relPath: string,
+): Promise<DualOptDiffResponse | { error: string }> {
   try {
     const res = await fetch("/api/workbench/diffopt", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ relPath }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { error: (await res.json()).error ?? "Could not run comparison" };
     return (await res.json()) as DualOptDiffResponse;
   } catch {
-    return null;
+    return { error: "Could not run comparison. Check nitpickd and the saved file." };
   }
 }
 
@@ -185,10 +182,7 @@ export async function postChat(markdown: string, threadId = "default"): Promise<
   }
 }
 
-export async function decideProposal(
-  proposalId: string,
-  approve: boolean,
-): Promise<boolean> {
+export async function decideProposal(proposalId: string, approve: boolean): Promise<boolean> {
   try {
     const action = approve ? "approve" : "reject";
     const res = await fetch(

@@ -15,8 +15,6 @@ use nitpick_proto::domain::{
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::CompilerOraclePort;
 
-const DEFAULT_NPKC_FALLBACK: &str = "/home/randy/Workspace/REPOS/nitpick/build/npkc";
-
 pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
     let p = Path::new(rel_path);
     if rel_path.is_empty() || p.is_absolute() {
@@ -48,10 +46,6 @@ pub fn discover_npkc(configured: Option<&Path>) -> Option<PathBuf> {
         if p.is_file() {
             return Some(p);
         }
-    }
-    let fb = Path::new(DEFAULT_NPKC_FALLBACK);
-    if fb.is_file() {
-        return Some(fb.to_path_buf());
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
@@ -191,7 +185,10 @@ pub fn parse_obligations_dir(smt_dir: &Path) -> Vec<SmtRowRecord> {
         let encoded = cols[4] != "c";
         let tier = cols[4].parse::<u8>().unwrap_or(0);
         let symbol = cols[5].to_owned();
-        let site_line = line_map.get(&(file_index.clone(), row_k)).copied().unwrap_or(1);
+        let site_line = line_map
+            .get(&(file_index.clone(), row_k))
+            .copied()
+            .unwrap_or(1);
         let smt2_path = format!("{file_index}.smt2");
         out.push(SmtRowRecord {
             file_index,
@@ -208,8 +205,13 @@ pub fn parse_obligations_dir(smt_dir: &Path) -> Vec<SmtRowRecord> {
     out
 }
 
-fn copy_npk_tree(src: &Path, dst: &Path) -> ProtoResult<()> {
-    if !src.is_dir() {
+fn copy_npk_tree(
+    src: &Path,
+    dst: &Path,
+    shadow: &Path,
+    overlays: &BTreeMap<String, String>,
+) -> ProtoResult<()> {
+    if !src.is_dir() || src == shadow {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| NitpickProtoError::StorageOrIo {
@@ -224,13 +226,27 @@ fn copy_npk_tree(src: &Path, dst: &Path) -> ProtoResult<()> {
         })?;
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(name, ".git" | "target" | "build" | "node_modules" | ".nitpick") {
+        if matches!(
+            name,
+            ".git" | "target" | "build" | "node_modules" | ".nitpick"
+        ) {
             continue;
         }
         let target = dst.join(name);
-        if path.is_dir() {
-            copy_npk_tree(&path, &target)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("npk") {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            copy_npk_tree(&path, &target, shadow, overlays)?;
+        } else if kind.is_file() && path.extension().and_then(|s| s.to_str()) == Some("npk") {
+            if target
+                .strip_prefix(shadow)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|rel| overlays.contains_key(rel))
+            {
+                continue;
+            }
             fs::copy(&path, &target).map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("failed to stage {}: {e}", path.display()),
             })?;
@@ -271,6 +287,17 @@ impl NpkcOracle {
         snapshot: &ShadowWorkspaceSnapshot,
         with_obligations: bool,
     ) -> ProtoResult<NpkcAnalysisBundle> {
+        self.run_with_scripts(snapshot, with_obligations)
+            .map(|(bundle, _)| bundle)
+    }
+
+    // Keep compiler input and output in the shadow directory. Only return SMT text
+    // when requested, since the temporary directory goes away before Z3 starts.
+    pub fn run_with_scripts(
+        &self,
+        snapshot: &ShadowWorkspaceSnapshot,
+        with_obligations: bool,
+    ) -> ProtoResult<(NpkcAnalysisBundle, BTreeMap<String, String>)> {
         let npkc = self
             .npkc_path
             .as_deref()
@@ -288,7 +315,7 @@ impl NpkcOracle {
             detail: format!("failed to create shadow dir: {e}"),
         })?;
         let ws_root = Path::new(&snapshot.workspace_root);
-        copy_npk_tree(ws_root, tmp.path())?;
+        copy_npk_tree(ws_root, tmp.path(), tmp.path(), &snapshot.unsaved_buffers)?;
 
         for (rel, content) in &snapshot.unsaved_buffers {
             let dst = tmp.path().join(rel);
@@ -326,11 +353,23 @@ impl NpkcOracle {
             cmd.arg("--extra-picky=no-wildx");
         }
 
-        let output = cmd.output().map_err(|e| NitpickProtoError::OracleExecFailed {
-            detail: format!("failed to spawn {}: {e}", npkc.display()),
-        })?;
+        let output = cmd
+            .output()
+            .map_err(|e| NitpickProtoError::OracleExecFailed {
+                detail: format!("failed to spawn {}: {e}", npkc.display()),
+            })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let diagnostics = parse_stderr_diagnostics(&stderr);
+        let mut diagnostics = parse_stderr_diagnostics(&stderr);
+        for diag in &mut diagnostics {
+            if let Ok(rel) = Path::new(&diag.rel_path).strip_prefix(tmp.path()) {
+                diag.rel_path = rel.display().to_string();
+            }
+        }
+        if !output.status.success() && diagnostics.is_empty() {
+            return Err(NitpickProtoError::OracleExecFailed {
+                detail: format!("npkc exited with {}: {}", output.status, stderr.trim()),
+            });
+        }
         let reach_arms = fs::read_to_string(&reach_path)
             .map(|c| parse_reach_file(&c))
             .unwrap_or_default();
@@ -341,18 +380,31 @@ impl NpkcOracle {
             Vec::new()
         };
 
-        Ok(NpkcAnalysisBundle {
-            clean_exit: output.status.success(),
-            diagnostics,
-            reach_arms,
-            raw_escape_refs,
-            smt_rows,
-            emitted_ll_path: if ll_path.is_file() {
-                Some(ll_path.display().to_string())
-            } else {
-                None
+        let mut scripts = BTreeMap::new();
+        for row in &smt_rows {
+            if row.encoded
+                && row.file_index.bytes().all(|b| b.is_ascii_digit())
+                && !scripts.contains_key(&row.file_index)
+            {
+                let script = fs::read_to_string(smt_dir.join(&row.smt2_path)).map_err(|e| {
+                    NitpickProtoError::StorageOrIo {
+                        detail: format!("cannot load {}: {e}", row.smt2_path),
+                    }
+                })?;
+                scripts.insert(row.file_index.clone(), script);
+            }
+        }
+        Ok((
+            NpkcAnalysisBundle {
+                clean_exit: output.status.success(),
+                diagnostics,
+                reach_arms,
+                raw_escape_refs,
+                smt_rows,
+                emitted_ll_path: None,
             },
-        })
+            scripts,
+        ))
     }
 }
 
@@ -378,14 +430,16 @@ mod tests {
 
     #[test]
     fn parses_real_stderr_and_reach_samples() {
-        let stderr = "NITPICK-REACH-002 reach_err2.npk:10:5: `failsafe` does not name `reach_err2.EBoom`\n";
+        let stderr =
+            "NITPICK-REACH-002 reach_err2.npk:10:5: `failsafe` does not name `reach_err2.EBoom`\n";
         let diags = parse_stderr_diagnostics(stderr);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].code, "NITPICK-REACH-002");
         assert_eq!(diags[0].range.start_line, 10);
         assert_eq!(diags[0].range.start_col, 5);
 
-        let reach = "the identities `failsafe` must name (D-179):\nhello: E9\nbare: Unreachable HeapOom\n";
+        let reach =
+            "the identities `failsafe` must name (D-179):\nhello: E9\nbare: Unreachable HeapOom\n";
         let arms = parse_reach_file(reach);
         assert_eq!(arms, vec!["hello.E9", "Unreachable", "HeapOom"]);
     }
@@ -436,11 +490,12 @@ mod tests {
         assert!(ok_bundle.reach_arms.contains(&"hello.E9".to_owned()));
 
         // Overlay unsaved broken buffer; disk file must remain untouched (AT-04)
-        let bad_src = fs::read_to_string(fixtures.join("16_err_lex_003_hex_prefix.npk")).map_err(|e| {
-            NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            }
-        })?;
+        let bad_src =
+            fs::read_to_string(fixtures.join("16_err_lex_003_hex_prefix.npk")).map_err(|e| {
+                NitpickProtoError::StorageOrIo {
+                    detail: e.to_string(),
+                }
+            })?;
         let mut unsaved = BTreeMap::new();
         unsaved.insert("hello.npk".to_owned(), bad_src);
         let bad_bundle = oracle
@@ -451,7 +506,10 @@ mod tests {
             })
             .await?;
         assert!(!bad_bundle.clean_exit);
-        assert!(bad_bundle.diagnostics.iter().any(|d| d.code == "NITPICK-LEX-003"));
+        assert!(bad_bundle
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "NITPICK-LEX-003"));
         let disk_after = fs::read_to_string(dir.path().join("hello.npk")).map_err(|e| {
             NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
@@ -460,11 +518,10 @@ mod tests {
         assert_eq!(disk_after, hello_src);
 
         // Verify NITPICK-REACH-002 detection (filename matches `mod:err_reach_002;` per D-248)
-        let reach_src = fs::read_to_string(fixtures.join("17_err_reach_002_missing_arm.npk")).map_err(|e| {
-            NitpickProtoError::StorageOrIo {
+        let reach_src = fs::read_to_string(fixtures.join("17_err_reach_002_missing_arm.npk"))
+            .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         let reach_oracle = NpkcOracle::new("err_reach_002.npk");
         let mut unsaved2 = BTreeMap::new();
         unsaved2.insert("err_reach_002.npk".to_owned(), reach_src);
@@ -476,7 +533,10 @@ mod tests {
             })
             .await?;
         assert!(
-            reach_bundle.diagnostics.iter().any(|d| d.code == "NITPICK-REACH-002"),
+            reach_bundle
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "NITPICK-REACH-002"),
             "got diagnostics: {:?}",
             reach_bundle.diagnostics
         );
@@ -510,7 +570,11 @@ mod tests {
                 extra_picky_no_wildx: false,
             })
             .await?;
-        assert!(bundle.clean_exit, "got diagnostics: {:?}", bundle.diagnostics);
+        assert!(
+            bundle.clean_exit,
+            "got diagnostics: {:?}",
+            bundle.diagnostics
+        );
         assert!(!bundle.smt_rows.is_empty());
         assert!(bundle.smt_rows.iter().any(|r| r.site_line > 1));
         Ok(())

@@ -13,7 +13,17 @@ use nitpick_proto::ports::DiffOptRunnerPort;
 use similar::TextDiff;
 use tokio::process::Command;
 
-const DEFAULT_NPKRT_O: &str = "/home/randy/Workspace/REPOS/nitpick/build/npkrt.o";
+pub fn discover_runtime() -> Option<PathBuf> {
+    std::env::var_os("NPKRT_O")
+        .map(PathBuf::from)
+        .or_else(|| {
+            discover_npkc(None)?
+                .canonicalize()
+                .ok()
+                .map(|p| p.with_file_name("npkrt.o"))
+        })
+        .filter(|p| p.is_file())
+}
 
 pub fn compare_leg_outcomes(
     leg_o0: OptLegOutcome,
@@ -48,7 +58,7 @@ impl Default for DiffOptRunnerService {
     fn default() -> Self {
         Self {
             npkc_path: discover_npkc(None),
-            npkrt_obj: PathBuf::from(DEFAULT_NPKRT_O),
+            npkrt_obj: discover_runtime().unwrap_or_default(),
         }
     }
 }
@@ -129,6 +139,8 @@ impl DiffOptRunnerService {
         let output = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             Command::new(&bin_path)
+                .current_dir(work_dir)
+                .kill_on_drop(true)
                 .args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -172,7 +184,7 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
             })?;
         if !self.npkrt_obj.is_file() {
             return Err(NitpickProtoError::OracleExecFailed {
-                detail: format!("npkrt.o missing at {}", self.npkrt_obj.display()),
+                detail: "npkrt.o missing (set NPKRT_O or place it beside npkc)".to_owned(),
             });
         }
         let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {

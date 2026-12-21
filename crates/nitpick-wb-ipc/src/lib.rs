@@ -4,33 +4,54 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
-use nitpick_proto::domain::{
-    DiffProposalStatus, McpChatProposeDiffRequest, WorkbenchContext,
-};
+use nitpick_proto::domain::{DiffProposalStatus, McpChatProposeDiffRequest, WorkbenchContext};
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkbenchBridgePort;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+fn storage(detail: impl ToString) -> NitpickProtoError {
+    NitpickProtoError::StorageOrIo {
+        detail: detail.to_string(),
+    }
+}
+
 pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
-    let p = Path::new(rel_path);
-    if rel_path.is_empty() || p.is_absolute() {
+    // Canonical spelling also prevents aliases in the buffer and proposal maps.
+    if rel_path
+        .split('/')
+        .any(|c| matches!(c, "" | "." | ".." | ".git" | ".nitpick"))
+        || !Path::new(rel_path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
         return Err(NitpickProtoError::UnsafePath {
             path: rel_path.to_owned(),
         });
     }
-    for c in p.components() {
-        if matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-            return Err(NitpickProtoError::UnsafePath {
-                path: rel_path.to_owned(),
-            });
-        }
-    }
     Ok(())
+}
+
+fn staged_file(target: &Path, content: &str) -> ProtoResult<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let parent = target.parent().ok_or_else(|| storage("missing parent"))?;
+    fs::create_dir_all(parent).map_err(storage)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(storage)?;
+    tmp.write_all(content.as_bytes()).map_err(storage)?;
+    if let Ok(meta) = target.metadata() {
+        if meta.permissions().readonly() {
+            return Err(storage(format!("{} is read-only", target.display())));
+        }
+        tmp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(storage)?;
+    }
+    tmp.as_file().sync_all().map_err(storage)?;
+    Ok(tmp)
 }
 
 pub fn sha256_hex(content: &str) -> String {
@@ -94,11 +115,56 @@ impl WorkbenchStateStore {
         &self.workspace_root
     }
 
-    pub fn set_unsaved_buffer(&self, rel_path: &str, content: String) -> ProtoResult<()> {
+    pub fn resolve(&self, rel_path: &str) -> ProtoResult<PathBuf> {
         validate_safe_rel_path(rel_path)?;
-        let mut guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+        let mut full = self.workspace_root.clone();
+        for component in Path::new(rel_path).components() {
+            full.push(component);
+            if full.is_symlink() {
+                return Err(NitpickProtoError::UnsafePath {
+                    path: rel_path.to_owned(),
+                });
+            }
+        }
+        Ok(full)
+    }
+
+    /// The empty expected hash means the caller is creating a new file.
+    pub fn save_file(&self, rel: &str, content: &str, expected: Option<&str>) -> ProtoResult<()> {
+        let mut guard = self.inner.lock().map_err(storage)?;
+        let target = self.resolve(rel)?;
+        if let Some(expected) = expected {
+            let actual = match fs::read_to_string(&target) {
+                Ok(text) => sha256_hex(&text),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => return Err(storage(err)),
+            };
+            if actual != expected {
+                return Err(NitpickProtoError::DiffBaseShaMismatch {
+                    rel_path: rel.to_owned(),
+                    expected: expected.to_owned(),
+                    actual,
+                });
+            }
+        }
+        let file = staged_file(&target, content)?;
+        if expected == Some("") {
+            file.persist_noclobber(target).map_err(storage)?;
+        } else {
+            file.persist(target).map_err(storage)?;
+        }
+        guard.unsaved_buffers.remove(rel);
+        Ok(())
+    }
+
+    pub fn set_unsaved_buffer(&self, rel_path: &str, content: String) -> ProtoResult<()> {
+        self.resolve(rel_path)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         guard.unsaved_buffers.insert(rel_path.to_owned(), content);
         if !guard.context.open_tabs.iter().any(|t| t == rel_path) {
             guard.context.open_tabs.push(rel_path.to_owned());
@@ -106,22 +172,29 @@ impl WorkbenchStateStore {
         Ok(())
     }
 
-    pub fn read_buffer(&self, rel_path: &str, prefer_unsaved: bool) -> ProtoResult<(String, bool, String)> {
-        validate_safe_rel_path(rel_path)?;
-        let guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+    pub fn read_buffer(
+        &self,
+        rel_path: &str,
+        prefer_unsaved: bool,
+    ) -> ProtoResult<(String, bool, String)> {
+        let full = self.resolve(rel_path)?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         if prefer_unsaved {
             if let Some(buf) = guard.unsaved_buffers.get(rel_path) {
                 return Ok((buf.clone(), true, sha256_hex(buf)));
             }
         }
         drop(guard);
-        let full = self.workspace_root.join(rel_path);
         let text = fs::read_to_string(&full).map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to read {}: {e}", full.display()),
         })?;
-        Ok((text.clone(), false, sha256_hex(&text)))
+        let hash = sha256_hex(&text);
+        Ok((text, false, hash))
     }
 
     pub fn unsaved_buffers(&self) -> BTreeMap<String, String> {
@@ -152,16 +225,27 @@ impl WorkbenchStateStore {
     }
 
     /// Rejects a pending proposal without modifying disk.
-    pub fn reject_diff(&self, proposal_id: &str, feedback: Option<String>) -> ProtoResult<DiffProposalStatus> {
-        let mut guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
-        let prop = guard
-            .proposals
-            .get_mut(proposal_id)
-            .ok_or_else(|| NitpickProtoError::StorageOrIo {
-                detail: format!("unknown proposal {proposal_id}"),
+    pub fn reject_diff(
+        &self,
+        proposal_id: &str,
+        feedback: Option<String>,
+    ) -> ProtoResult<DiffProposalStatus> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
             })?;
+        let prop =
+            guard
+                .proposals
+                .get_mut(proposal_id)
+                .ok_or_else(|| NitpickProtoError::StorageOrIo {
+                    detail: format!("unknown proposal {proposal_id}"),
+                })?;
+        if prop.status != DiffProposalStatus::PendingUserApproval {
+            return Err(storage("proposal is no longer pending"));
+        }
         prop.status = DiffProposalStatus::Rejected;
         prop.user_feedback = feedback;
         Ok(prop.status)
@@ -169,108 +253,68 @@ impl WorkbenchStateStore {
 
     /// Applies an approved diff proposal after re-checking base SHA-256 hashes.
     pub fn approve_and_apply_diff(&self, proposal_id: &str) -> ProtoResult<DiffProposalStatus> {
-        let req = {
-            let mut guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "wb mutex poisoned".to_owned(),
-            })?;
-            let prop = guard
-                .proposals
-                .get_mut(proposal_id)
-                .ok_or_else(|| NitpickProtoError::StorageOrIo {
-                    detail: format!("unknown proposal {proposal_id}"),
-                })?;
-            if prop.status != DiffProposalStatus::PendingUserApproval {
-                return Ok(prop.status);
-            }
-            prop.request.clone()
-        };
-
-        // Pre-validate every hunk before mutating disk
-        let mut writes: Vec<(PathBuf, String, String)> = Vec::new();
-        for hunk in &req.hunks {
-            validate_safe_rel_path(&hunk.rel_path)?;
-            let target = self.workspace_root.join(&hunk.rel_path);
-            let current = fs::read_to_string(&target).map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("failed to read {}: {e}", target.display()),
-            })?;
-            let actual_sha = sha256_hex(&current);
-            if actual_sha != hunk.expected_base_sha256 {
-                if let Ok(mut guard) = self.inner.lock() {
-                    if let Some(p) = guard.proposals.get_mut(proposal_id) {
-                        p.status = DiffProposalStatus::Conflict;
-                    }
-                }
+        // Serialize approval with saves and rejections. Stage every target before
+        // publishing any of them, including the final base and context checks.
+        let mut guard = self.inner.lock().map_err(storage)?;
+        let prop = guard
+            .proposals
+            .get_mut(proposal_id)
+            .ok_or_else(|| storage("unknown proposal"))?;
+        if prop.status != DiffProposalStatus::PendingUserApproval {
+            return Err(storage("proposal is no longer pending"));
+        }
+        let mut writes = Vec::new();
+        for hunk in &prop.request.hunks {
+            let target = self.resolve(&hunk.rel_path)?;
+            let current = fs::read_to_string(&target).map_err(storage)?;
+            let actual = sha256_hex(&current);
+            if actual != hunk.expected_base_sha256 {
+                prop.status = DiffProposalStatus::Conflict;
                 return Err(NitpickProtoError::DiffBaseShaMismatch {
                     rel_path: hunk.rel_path.clone(),
                     expected: hunk.expected_base_sha256.clone(),
-                    actual: actual_sha,
+                    actual,
                 });
             }
-            let patched = apply_simple_unified_diff(&current, &hunk.unified_diff);
-            writes.push((target, hunk.rel_path.clone(), patched));
-        }
-
-        for (target, rel, content) in writes {
-            fs::write(&target, &content).map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("failed to write {}: {e}", target.display()),
-            })?;
-            let _ = self.set_unsaved_buffer(&rel, content);
-        }
-
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(p) = guard.proposals.get_mut(proposal_id) {
-                p.status = DiffProposalStatus::Applied;
+            let patch = diffy::Patch::from_str(&hunk.unified_diff).map_err(storage)?;
+            let patched = diffy::apply(&current, &patch).map_err(storage)?;
+            if patched == current {
+                return Err(storage("proposal contains no changes"));
             }
+            let staged = staged_file(&target, &patched)?;
+            writes.push((target, hunk.rel_path.clone(), staged));
+        }
+        for (target, rel, file) in writes {
+            file.persist(target).map_err(storage)?;
+            guard.unsaved_buffers.remove(&rel);
+        }
+        if let Some(prop) = guard.proposals.get_mut(proposal_id) {
+            prop.status = DiffProposalStatus::Applied;
         }
         Ok(DiffProposalStatus::Applied)
     }
 }
 
-fn apply_simple_unified_diff(original: &str, diff: &str) -> String {
-    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
-    let mut cursor: usize = 0;
-    for dline in diff.lines() {
-        if let Some(hdr) = dline.strip_prefix("@@ -") {
-            let start_num = hdr
-                .split([',', ' '])
-                .next()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            cursor = start_num.saturating_sub(1).min(lines.len());
-        } else if let Some(added) = dline.strip_prefix('+') {
-            if !dline.starts_with("+++") {
-                lines.insert(cursor.min(lines.len()), added.to_owned());
-                cursor += 1;
-            }
-        } else if dline.starts_with('-') && !dline.starts_with("---") {
-            if cursor < lines.len() {
-                lines.remove(cursor);
-            }
-        } else if dline.starts_with(' ') {
-            cursor += 1;
-        }
-    }
-    let mut out = lines.join("\n");
-    if original.ends_with('\n') || !out.is_empty() {
-        out.push('\n');
-    }
-    out
-}
-
 #[async_trait]
 impl WorkbenchBridgePort for WorkbenchStateStore {
     async fn get_context(&self) -> ProtoResult<WorkbenchContext> {
-        let guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         Ok(guard.context.clone())
     }
 
     async fn open_location(&self, rel_path: &str, line: u32, col: u32) -> ProtoResult<()> {
-        validate_safe_rel_path(rel_path)?;
-        let mut guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+        self.resolve(rel_path)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         guard.context.active_file_rel_path = Some(rel_path.to_owned());
         guard.context.cursor_line = line.max(1);
         guard.context.cursor_col = col.max(1);
@@ -281,9 +325,12 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
     }
 
     async fn get_pane_snapshot(&self, pane_kind: &str) -> ProtoResult<serde_json::Value> {
-        let guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         Ok(guard
             .pane_snapshots
             .get(pane_kind)
@@ -293,13 +340,27 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
 
     async fn propose_diff(&self, req: &McpChatProposeDiffRequest) -> ProtoResult<String> {
         // Validate paths without mutating disk (AT-21 hard invariant!)
+        if req.hunks.is_empty() {
+            return Err(storage("proposal requires at least one file"));
+        }
+        let mut paths = std::collections::BTreeSet::new();
         for hunk in &req.hunks {
-            validate_safe_rel_path(&hunk.rel_path)?;
+            self.resolve(&hunk.rel_path)?;
+            if !paths.insert(&hunk.rel_path) {
+                return Err(storage("group all hunks for a file in one unified diff"));
+            }
+            let patch = diffy::Patch::from_str(&hunk.unified_diff).map_err(storage)?;
+            if patch.hunks().is_empty() {
+                return Err(storage("missing unified diff hunks"));
+            }
         }
         let id = format!("prop_{}", self.next_id.fetch_add(1, Ordering::SeqCst));
-        let mut guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         guard.proposals.insert(
             id.clone(),
             StoredDiffProposal {
@@ -313,9 +374,12 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
     }
 
     async fn get_diff_status(&self, proposal_id: &str) -> ProtoResult<DiffProposalStatus> {
-        let guard = self.inner.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "wb mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "wb mutex poisoned".to_owned(),
+            })?;
         guard
             .proposals
             .get(proposal_id)
@@ -330,6 +394,37 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
 mod tests {
     use super::*;
     use nitpick_proto::domain::DiffHunkInput;
+
+    #[test]
+    fn stale_save_keeps_disk_and_buffer_intact() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = WorkbenchStateStore::new(dir.path());
+        store.save_file("a.npk", "first", Some(""))?;
+        store.set_unsaved_buffer("a.npk", "draft".into())?;
+        assert!(store.save_file("a.npk", "lost", Some("")).is_err());
+        assert!(store
+            .save_file("a.npk", "lost", Some(&sha256_hex("stale")))
+            .is_err());
+        assert_eq!(store.read_buffer("a.npk", false)?.0, "first");
+        assert_eq!(store.read_buffer("a.npk", true)?.0, "draft");
+        store.save_file("a.npk", "saved", Some(&sha256_hex("first")))?;
+        assert!(!store.read_buffer("a.npk", true)?.1);
+        assert_eq!(store.read_buffer("a.npk", true)?.0, "saved");
+        assert!(store.unsaved_buffers().is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = WorkbenchStateStore::new(dir.path());
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("link"))?;
+        for rel in ["link/a.npk", "a//b", "a/./b", ".git/config", "../a", "/a"] {
+            assert!(store.save_file(rel, "invalid", None).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn propose_diff_never_mutates_disk_until_approved() -> ProtoResult<()> {
@@ -352,12 +447,16 @@ mod tests {
                 hunks: vec![DiffHunkInput {
                     rel_path: "a.npk".to_owned(),
                     expected_base_sha256: sha256_hex(original),
-                    unified_diff: "@@ -2,1 +2,1 @@\n-int32:x = 1i32;\n+int32:x = 2i32;\n".to_owned(),
+                    unified_diff: "@@ -2,1 +2,1 @@\n-int32:x = 1i32;\n+int32:x = 2i32;\n"
+                        .to_owned(),
                 }],
             })
             .await?;
 
-        assert_eq!(store.get_diff_status(&id).await?, DiffProposalStatus::PendingUserApproval);
+        assert_eq!(
+            store.get_diff_status(&id).await?,
+            DiffProposalStatus::PendingUserApproval
+        );
         assert_eq!(
             fs::read_to_string(&file).map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
@@ -367,6 +466,9 @@ mod tests {
 
         let st = store.approve_and_apply_diff(&id)?;
         assert_eq!(st, DiffProposalStatus::Applied);
+        assert!(store.reject_diff(&id, None).is_err());
+        assert!(store.approve_and_apply_diff(&id).is_err());
+        assert!(!store.read_buffer("a.npk", true)?.1);
         assert!(fs::read_to_string(&file)
             .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),

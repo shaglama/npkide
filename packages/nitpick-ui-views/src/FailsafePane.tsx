@@ -81,7 +81,7 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
             return (
               <span key={err} className={`npk-chip ${cls}`}>
                 {err}
-                {st?.exitCode != null ? ` (${st.exitCode})` : st ? " (MISSING)" : ""}
+                {st?.exitCode != null ? ` (${st.exitCode})` : st && !st.coveredInPick ? " (MISSING)" : ""}
               </span>
             );
           })}
@@ -97,7 +97,7 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
                 key={u.errorId}
                 className={`npk-chip ${u.coveredInPick ? "npk-chip-ok" : "npk-chip-err"}`}
               >
-                {u.errorId} {u.exitCode != null ? `(${u.exitCode})` : "(MISSING)"}
+                {u.errorId} {u.exitCode != null ? `(${u.exitCode})` : u.coveredInPick ? "" : "(MISSING)"}
               </span>
             ))}
           </div>
@@ -110,7 +110,7 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
           <div className="npk-empty">No witness trap paths recorded.</div>
         ) : (
           data.witnessPaths.map((chain) => (
-            <div key={chain.errorId} className="npk-card">
+            <div key={chain.errorId + "-" + chain.hops.map(h => h.line).join("-")} className="npk-card">
               <div className="npk-card-title">{chain.errorId}</div>
               <div className="npk-hops">
                 {chain.hops.map((hop, idx) => (

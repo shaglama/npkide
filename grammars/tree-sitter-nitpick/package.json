@@ -2,7 +2,7 @@
   "name": "tree-sitter-nitpick",
   "version": "0.1.0",
   "description": "Tree-sitter grammar for the Nitpick safety-critical systems language (WP-08)",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-only",
   "main": "bindings/node",
   "keywords": ["incremental", "parsing", "tree-sitter", "nitpick"],
   "files": ["grammar.js", "src/", "queries/"]

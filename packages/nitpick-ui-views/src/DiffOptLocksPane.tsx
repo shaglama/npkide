@@ -15,7 +15,7 @@ export function DiffOptLocksPane({
     <div className="npk-pane">
       <div className="npk-pane-header">
         <div>
-          <span className="npk-pane-title">-O0 vs -O2 Fuzz Lens & Capabilities</span>
+          <span className="npk-pane-title">Optimization comparison</span>
           <span
             className={`npk-badge ${diffOpt.identicalBehavior ? "npk-badge-ok" : "npk-badge-err"}`}
           >
@@ -44,7 +44,7 @@ export function DiffOptLocksPane({
 
       {diffOpt.irDiffUnified ? (
         <div className="npk-section">
-          <div className="npk-section-label">Unified LLVM 20 IR Diff (preview)</div>
+          <div className="npk-section-label">Unified LLVM IR diff (preview)</div>
           <pre className="npk-pre npk-pre-tall">
             {diffOpt.irDiffUnified.slice(0, 2400)}
           </pre>

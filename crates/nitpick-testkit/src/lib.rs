@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
@@ -98,10 +98,10 @@ pub fn default_ide_config() -> LayeredIdeConfig {
     LayeredIdeConfig {
         profile: IdeProfile::Standard,
         toolchain: ToolchainConfig {
-            npkc_path: Some("/home/randy/Workspace/REPOS/nitpick/build/npkc".to_owned()),
-            npkg_path: Some("/home/randy/Workspace/REPOS/nitpick/build/builder".to_owned()),
-            llvm_bin_dir: Some("/home/randy/.local/bin".to_owned()),
-            z3_path: Some("/home/randy/.local/bin/z3".to_owned()),
+            npkc_path: Some("/opt/nitpick/bin/npkc".to_owned()),
+            npkg_path: Some("/opt/nitpick/bin/builder".to_owned()),
+            llvm_bin_dir: Some("/usr/bin".to_owned()),
+            z3_path: Some("/usr/bin/z3".to_owned()),
             nikos_bin_dir: Some("/usr/local/bin".to_owned()),
             extra_picky_no_wildx: false,
             shadow_debounce_ms: 350,
@@ -323,9 +323,12 @@ impl WorkspaceManifestPort for MockWorkspaceManifest {
     }
 
     async fn load_ide_config(&self, _workspace_root: &str) -> ProtoResult<LayeredIdeConfig> {
-        let guard = self.config.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "mock config mutex poisoned".to_owned(),
-        })?;
+        let guard = self
+            .config
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "mock config mutex poisoned".to_owned(),
+            })?;
         Ok(guard.clone())
     }
 
@@ -334,9 +337,12 @@ impl WorkspaceManifestPort for MockWorkspaceManifest {
         _workspace_root: &str,
         toml_patch: &str,
     ) -> ProtoResult<LayeredIdeConfig> {
-        let mut guard = self.config.lock().map_err(|_| NitpickProtoError::StorageOrIo {
-            detail: "mock config mutex poisoned".to_owned(),
-        })?;
+        let mut guard = self
+            .config
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "mock config mutex poisoned".to_owned(),
+            })?;
         if toml_patch.contains("formal-strict") {
             guard.profile = IdeProfile::FormalStrict;
         }
@@ -403,11 +409,9 @@ impl PackageResolverPort for MockPackageResolver {
         dep_req: &DependencySourceReq,
     ) -> ProtoResult<CapabilityBlastRadius> {
         match dep_req {
-            DependencySourceReq::GitStub { url, .. } => {
-                Err(NitpickProtoError::PkgRemoteStubbed {
-                    pkg_source: url.clone(),
-                })
-            }
+            DependencySourceReq::GitStub { url, .. } => Err(NitpickProtoError::PkgRemoteStubbed {
+                pkg_source: url.clone(),
+            }),
             DependencySourceReq::RegistryStub { registry, .. } => {
                 Err(NitpickProtoError::PkgRemoteStubbed {
                     pkg_source: registry.clone(),
@@ -661,11 +665,7 @@ pub struct MockZ3Verifier;
 
 #[async_trait]
 impl Z3VerifierPort for MockZ3Verifier {
-    async fn enqueue_obligations(
-        &self,
-        _rows: Vec<SmtRowRecord>,
-        tier: u8,
-    ) -> ProtoResult<String> {
+    async fn enqueue_obligations(&self, _rows: Vec<SmtRowRecord>, tier: u8) -> ProtoResult<String> {
         Ok(format!("mock-z3-job-tier{tier}"))
     }
 
@@ -967,7 +967,10 @@ impl ChatStorePort for MockChatStore {
         let record = ChatMessageRecord {
             seq,
             msg_id: format!("msg_{seq}"),
-            thread_id: req.thread_id.clone().unwrap_or_else(|| "default".to_owned()),
+            thread_id: req
+                .thread_id
+                .clone()
+                .unwrap_or_else(|| "default".to_owned()),
             role: req.role.unwrap_or(ChatRole::Assistant),
             agent_badge: req.agent_badge.clone(),
             markdown: req.markdown.clone(),
@@ -1101,7 +1104,10 @@ mod tests {
         let cst = syntax.parse_cst("mod:a;");
         let bad_fmt = MockFormatter::with_token_drift();
         let res = bad_fmt.format_file(&cst, &default_ide_config().formatter);
-        assert!(matches!(res, Err(NitpickProtoError::FormatTokenDrift { .. })));
+        assert!(matches!(
+            res,
+            Err(NitpickProtoError::FormatTokenDrift { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1117,7 +1123,10 @@ mod tests {
         assert!(fmt_out.changed);
 
         let manifest = bundle.manifest.load_manifest("nitpick.toml").await?;
-        let pkg = bundle.package_resolver.resolve_workspace(&manifest, None, true).await?;
+        let pkg = bundle
+            .package_resolver
+            .resolve_workspace(&manifest, None, true)
+            .await?;
         assert_eq!(pkg.root_project, "pump_ctrl");
         let git_err = bundle
             .package_resolver
@@ -1126,7 +1135,10 @@ mod tests {
                 rev_sha1: "0".repeat(40),
             })
             .await;
-        assert!(matches!(git_err, Err(NitpickProtoError::PkgRemoteStubbed { .. })));
+        assert!(matches!(
+            git_err,
+            Err(NitpickProtoError::PkgRemoteStubbed { .. })
+        ));
 
         let oracle = bundle
             .compiler_oracle
@@ -1140,11 +1152,15 @@ mod tests {
 
         let dag = bundle.failsafe_graph.compute_failsafe_dag(&oracle, None)?;
         assert!(!dag.missing_arms.is_empty());
-        assert!(!bundle.failsafe_graph.synthesize_failsafe_arms(&dag, 65)?.is_empty());
+        assert!(!bundle
+            .failsafe_graph
+            .synthesize_failsafe_arms(&dag, 65)?
+            .is_empty());
 
-        let borrows = bundle
-            .borrow_model
-            .compute_borrow_swimlanes(&oracle, "src/pump_ctrl.npk", "main")?;
+        let borrows =
+            bundle
+                .borrow_model
+                .compute_borrow_swimlanes(&oracle, "src/pump_ctrl.npk", "main")?;
         assert_eq!(borrows.claims.len(), 2);
 
         let limits = bundle.limit_rule.analyze_rules(&cst, &oracle).await?;
@@ -1155,11 +1171,21 @@ mod tests {
             .await?
             .is_none());
 
-        let job = bundle.z3_verifier.enqueue_obligations(oracle.smt_rows.clone(), 1).await?;
+        let job = bundle
+            .z3_verifier
+            .enqueue_obligations(oracle.smt_rows.clone(), 1)
+            .await?;
         assert!(job.contains("tier1"));
-        let status = bundle.z3_verifier.query_status("file:///ws/src/pump_ctrl.npk").await?;
+        let status = bundle
+            .z3_verifier
+            .query_status("file:///ws/src/pump_ctrl.npk")
+            .await?;
         assert_eq!(status.elision_summary.total, 3);
-        assert!(!bundle.z3_verifier.synthesize_repro_test("o3").await?.is_empty());
+        assert!(!bundle
+            .z3_verifier
+            .synthesize_repro_test("o3")
+            .await?
+            .is_empty());
 
         let nikos = bundle
             .nikos_analyzer
@@ -1173,8 +1199,16 @@ mod tests {
             .await?;
         assert!(diff_opt.identical_behavior);
 
-        assert!(!bundle.docs_index.search_docs("failsafe", 5).await?.is_empty());
-        assert!(bundle.docs_index.doc_for_error_code("NITPICK-REACH-002").await?.is_some());
+        assert!(!bundle
+            .docs_index
+            .search_docs("failsafe", 5)
+            .await?
+            .is_empty());
+        assert!(bundle
+            .docs_index
+            .doc_for_error_code("NITPICK-REACH-002")
+            .await?
+            .is_some());
         assert!(bundle.docs_index.doc_for_token("$$m").await?.is_some());
 
         let dap_id = bundle
@@ -1188,13 +1222,23 @@ mod tests {
             .await?;
         assert!(!dap_id.is_empty());
         assert!(!bundle.debug_adapter.map_ir_to_npk("a.ll").await?.is_empty());
-        let dbg_val = bundle.debug_adapter.format_npk_value("0x2a", "Result<int32>").await?;
+        let dbg_val = bundle
+            .debug_adapter
+            .format_npk_value("0x2a", "Result<int32>")
+            .await?;
         assert!(dbg_val.display_summary.contains("pass"));
 
         let ctx = bundle.workbench_bridge.get_context().await?;
         assert_eq!(ctx.cursor_line, 29);
-        bundle.workbench_bridge.open_location("src/pump_ctrl.npk", 29, 1).await?;
-        assert!(bundle.workbench_bridge.get_pane_snapshot("failsafe").await?.is_object());
+        bundle
+            .workbench_bridge
+            .open_location("src/pump_ctrl.npk", 29, 1)
+            .await?;
+        assert!(bundle
+            .workbench_bridge
+            .get_pane_snapshot("failsafe")
+            .await?
+            .is_object());
         let prop_id = bundle
             .workbench_bridge
             .propose_diff(&McpChatProposeDiffRequest {
@@ -1239,7 +1283,11 @@ mod tests {
             })
             .await?;
         assert!(turn.contains("qwen3-coder:30b"));
-        assert!(!bundle.outbound_harness.list_local_ollama_models().await?.is_empty());
+        assert!(!bundle
+            .outbound_harness
+            .list_local_ollama_models()
+            .await?
+            .is_empty());
         Ok(())
     }
 }

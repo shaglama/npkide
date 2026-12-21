@@ -7,10 +7,12 @@ use std::process::ExitCode;
 
 use nitpick_dap::{ir_map, launcher, repl};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("npkdb 0.1.0 — Nitpick DAP & IR trap debugger helper");
+        println!("npkdb {VERSION} — Nitpick DAP & IR trap debugger helper");
         println!("  npkdb --version");
         println!("  npkdb --check-lldb-dap");
         println!("  npkdb --map-ir <file.ll>");
@@ -19,7 +21,7 @@ fn main() -> ExitCode {
     }
     match args[0].as_str() {
         "--version" => {
-            println!("npkdb 0.1.0");
+            println!("npkdb {VERSION}");
             ExitCode::SUCCESS
         }
         "--check-lldb-dap" => match launcher::discover_lldb_dap() {

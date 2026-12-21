@@ -9,7 +9,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::ProtoResult;
 use nitpick_proto::ports::BorrowModelPort;
-use nitpick_syntax::{SyntaxKind, lex, parse_syntax_tree};
+use nitpick_syntax::{lex, parse_syntax_tree, SyntaxKind};
 
 fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
     let capped = byte_offset.min(source.len());
@@ -17,7 +17,9 @@ fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
 }
 
 fn is_owning_type(ty: &str) -> bool {
-    matches!(ty, "string" | "OwnedFd" | "Buffer") || ty.starts_with("List<") || ty.starts_with("Bridge")
+    matches!(ty, "string" | "OwnedFd" | "Buffer")
+        || ty.starts_with("List<")
+        || ty.starts_with("Bridge")
 }
 
 #[derive(Debug, Default)]
@@ -74,7 +76,8 @@ impl BorrowModelPort for BorrowAnalyzer {
 
         if let Some((base_line, fn_text)) = self.extract_function_block(fn_name) {
             let mut brace_depth: usize = 0;
-            let mut block_end_line = base_line + u32::try_from(fn_text.lines().count()).unwrap_or(1);
+            let mut block_end_line =
+                base_line + u32::try_from(fn_text.lines().count()).unwrap_or(1);
             let mut open_mut_claims: BTreeMap<String, (usize, u32)> = BTreeMap::new();
             let mut claim_counter: u32 = 1;
 
@@ -95,23 +98,25 @@ impl BorrowModelPort for BorrowAnalyzer {
                     is_fixed = true;
                     start_idx = 1;
                 }
-                if let (Some(ty), Some(colon), Some(name)) =
-                    (nt.get(start_idx), nt.get(start_idx + 1), nt.get(start_idx + 2))
-                {
+                if let (Some(ty), Some(colon), Some(name)) = (
+                    nt.get(start_idx),
+                    nt.get(start_idx + 1),
+                    nt.get(start_idx + 2),
+                ) {
                     if colon.kind == SyntaxKind::Colon
                         && name.kind == SyntaxKind::Ident
                         && !matches!(ty.text, "func" | "mod" | "struct" | "enum" | "error")
                     {
-                        bindings_map
-                            .entry(name.text.to_owned())
-                            .or_insert_with(|| BindingLifecycle {
+                        bindings_map.entry(name.text.to_owned()).or_insert_with(|| {
+                            BindingLifecycle {
                                 name: name.text.to_owned(),
                                 type_name: ty.text.to_owned(),
                                 is_owning: is_owning_type(ty.text),
                                 is_fixed,
                                 init_line: Some(line_no),
                                 moved_at_line: None,
-                            });
+                            }
+                        });
                     }
                 }
 
@@ -125,7 +130,8 @@ impl BorrowModelPort for BorrowAnalyzer {
                 }
 
                 // Track lexical borrows: `$$m x`, `$$i x`, `@x`
-                let is_call_arg_line = line.contains('(') && line.contains(')') && !line.contains("= $$");
+                let is_call_arg_line =
+                    line.contains('(') && line.contains(')') && !line.contains("= $$");
                 for i in 0..nt.len() {
                     let sigil = match nt[i].kind {
                         SyntaxKind::BorrowMut => Some("$$m"),
@@ -143,7 +149,8 @@ impl BorrowModelPort for BorrowAnalyzer {
                                 block_end_line
                             };
                             if sig == "$$m" && !is_call_arg_line {
-                                open_mut_claims.insert(target.text.to_owned(), (claims.len(), line_no));
+                                open_mut_claims
+                                    .insert(target.text.to_owned(), (claims.len(), line_no));
                             }
                             claims.push(BorrowClaim {
                                 claim_id: id,
@@ -177,7 +184,11 @@ impl BorrowModelPort for BorrowAnalyzer {
 
                 // Detect BORROW-013: direct read/write of binding while exclusive `$$m` claim is open
                 for (borrowed, (claim_idx, open_line)) in &open_mut_claims {
-                    if line_no > *open_line && !line.contains("<-") && nt.iter().any(|t| t.text == borrowed.as_str()) && line.contains('=') {
+                    if line_no > *open_line
+                        && !line.contains("<-")
+                        && nt.iter().any(|t| t.text == borrowed.as_str())
+                        && line.contains('=')
+                    {
                         if let Some(c) = claims.get_mut(*claim_idx) {
                             let conflict_tag = format!("line:{line_no}");
                             if !c.conflicts_with.contains(&conflict_tag) {
@@ -205,14 +216,24 @@ impl BorrowModelPort for BorrowAnalyzer {
                 for alloc_kw in ["alloc(", "aalloc(", "calloc(", "ralloc("] {
                     if line.contains(alloc_kw) {
                         if let Some(lhs) = line.split('=').next() {
-                            let var = lhs.split(':').next_back().unwrap_or("wild_ptr").trim().to_owned();
+                            let var = lhs
+                                .split(':')
+                                .next_back()
+                                .unwrap_or("wild_ptr")
+                                .trim()
+                                .to_owned();
                             wild_allocs.push((var, line_no));
                         }
                     }
                 }
                 if line.contains("dalloc(") {
                     if let Some(after) = line.split("dalloc(").nth(1) {
-                        let var = after.split([')', ',']).next().unwrap_or("").trim().to_owned();
+                        let var = after
+                            .split([')', ','])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
                         wild_frees.insert(var);
                     }
                 }
@@ -226,7 +247,12 @@ impl BorrowModelPort for BorrowAnalyzer {
                 }
                 if line.contains("wildx_seal(") {
                     if let Some(after) = line.split("wildx_seal(").nth(1) {
-                        let var = after.split([')', ',']).next().unwrap_or("").trim().to_owned();
+                        let var = after
+                            .split([')', ','])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
                         wildx_states.insert(var, "SEALED_RX");
                     }
                 }
@@ -270,7 +296,12 @@ impl BorrowModelPort for BorrowAnalyzer {
                 }
                 if line.contains("wildx_free(") {
                     if let Some(after) = line.split("wildx_free(").nth(1) {
-                        let var = after.split([')', ',']).next().unwrap_or("").trim().to_owned();
+                        let var = after
+                            .split([')', ','])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
                         wildx_states.insert(var, "FREED");
                     }
                 }
@@ -333,7 +364,10 @@ mod tests {
             "main",
         )?;
         assert_eq!(model.claims.len(), 2);
-        assert!(model.bindings.iter().any(|b| b.name == "flow" && b.is_fixed));
+        assert!(model
+            .bindings
+            .iter()
+            .any(|b| b.name == "flow" && b.is_fixed));
 
         let b13 = fixtures
             .iter()
@@ -354,7 +388,10 @@ mod tests {
             "wx.npk",
             "main",
         )?;
-        assert!(mwx.wildx_violations.iter().any(|d| d.code == "NITPICK-WILDX-001"));
+        assert!(mwx
+            .wildx_violations
+            .iter()
+            .any(|d| d.code == "NITPICK-WILDX-001"));
         Ok(())
     }
 }

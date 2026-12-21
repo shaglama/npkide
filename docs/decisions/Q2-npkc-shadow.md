@@ -1,7 +1,9 @@
 # Q2 — `npkc` Shadow-Dir Latency & Wire Format Spike (`WP-05`)
 
+> Historical compiler measurements and proposals. In 0.0.2 the user starts analysis or verification explicitly. The daemon copies source files and overlays the active draft. The scheduling and cancellation recommendations in section 3 remain proposals.
+
 - **Date**: 2026-12-20
-- **Compiler Binary**: `/home/randy/Workspace/REPOS/nitpick/build/npkc` (unmodified, run strictly in temporary `/tmp/npk-*-spike-*` directories with automatic cleanup).
+- **Compiler Binary**: `../nitpick/build/npkc` (unmodified, run strictly in temporary `/tmp/npk-*-spike-*` directories with automatic cleanup).
 - **CLI Usage (exact output)**:
   ```text
   usage: npkc <root.npk> [-o out.ll] [--obligations DIR] [--elide nitpick.obligations] [--dump-refs FILE] [--reach FILE] [--extra-picky=no-wildx]
@@ -93,4 +95,4 @@ Files emitted: `index.txt`, `rows.txt`, and `NNNN.smt2` (`0001.smt2`, `0002.smt2
    - **Tier 2 (live edit / debounced check)**: invoke `npkc <entry> -o <shadow>/out.ll --reach <shadow>/reach.txt --dump-refs <shadow>/refs.txt` — only **~282 ms** on small modules (`+12 ms` over plain compile). Default **`shadow_debounce_ms = 350`** (`500 ms` on workspaces > 10 modules).
    - **Tier 3 (on-save / explicit verify)**: invoke `--obligations <shadow>/smt` separately (`~3.7 s` baseline on small modules) so live diagnostics, failsafe arms, and borrow refs never block behind SMT emission.
 2. **Large-project guardrails**: default subprocess timeout `30 s` for Tier-2 (configurable) and `120 s` for Tier-3/self-hosted builds, with `$/cancelRequest` process-group kill.
-3. **Zero working-tree mutation**: copy/symlink project sources into a temp shadow directory and overlay unsaved buffers before spawning `npkc`; verified `/home/randy/Workspace/REPOS/nitpick` and `/home/randy/Workspace/REPOS/nitpick-docs` remain untouched.
+3. **Zero working-tree mutation**: copy/symlink project sources into a temp shadow directory and overlay unsaved buffers before spawning `npkc`; verified `../nitpick` and `../nitpick-docs` remain untouched.
