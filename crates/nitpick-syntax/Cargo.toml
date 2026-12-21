@@ -1,0 +1,21 @@
+[package]
+name = "nitpick-syntax"
+description = "Zero-copy Nitpick lexer, exact keyword table, lossless Rowan CST parser, semantic tokens, and syntax quick-fixes (WP-06)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+rowan = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+nitpick-testkit = { workspace = true }

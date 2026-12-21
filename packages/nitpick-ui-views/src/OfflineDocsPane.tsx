@@ -1,0 +1,95 @@
+import type { DocCard } from "@nitpick/protocol";
+import { useState } from "react";
+
+export interface OfflineDocsExample {
+  readonly id: string;
+  readonly title: string;
+  readonly filename: string;
+  readonly source: string;
+}
+
+export interface OfflineDocsPaneProps {
+  readonly hits: readonly DocCard[];
+  readonly examples: readonly OfflineDocsExample[];
+  readonly onSearch?: (query: string) => void;
+  readonly onLoadExample?: (ex: OfflineDocsExample) => void;
+}
+
+export function OfflineDocsPane({
+  hits,
+  examples,
+  onSearch,
+  onLoadExample,
+}: OfflineDocsPaneProps) {
+  const [query, setQuery] = useState("failsafe");
+
+  return (
+    <div className="npk-pane">
+      <div className="npk-pane-header">
+        <span className="npk-pane-title">Offline Docs & Specs (SQLite FTS5)</span>
+        <span className="npk-badge npk-badge-ok">100% offline</span>
+      </div>
+
+      <form
+        className="npk-inline-row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSearch?.(query);
+        }}
+      >
+        <input
+          type="text"
+          className="npk-input"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search NITPICK-REACH-002, D-179, wildx, borrows..."
+        />
+        <button type="submit" className="npk-btn npk-btn-primary">
+          Search
+        </button>
+      </form>
+
+      {examples.length > 0 ? (
+        <div className="npk-section">
+          <div className="npk-section-label">Runnable Scratchpad Examples</div>
+          <div className="npk-chip-grid">
+            {examples.map((ex) => (
+              <button
+                key={ex.id}
+                type="button"
+                className="npk-btn"
+                onClick={() => onLoadExample?.(ex)}
+              >
+                Open {ex.title}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="npk-section">
+        <div className="npk-section-label">Results ({hits.length})</div>
+        {hits.map((doc, idx) => (
+          <div key={`${doc.title}-${idx}`} className="npk-card">
+            <div className="npk-card-title-row">
+              <strong>{doc.title}</strong>
+              <span className="npk-mono npk-sub">
+                {doc.tutorialRelPath ?? doc.specRelPath ?? ""}
+              </span>
+            </div>
+            {doc.decisionIds.length > 0 ? (
+              <div className="npk-chip-grid">
+                {doc.decisionIds.slice(0, 6).map((d) => (
+                  <span key={d} className="npk-badge npk-badge-info">
+                    {d}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <pre className="npk-pre">{doc.markdownExcerpt}</pre>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

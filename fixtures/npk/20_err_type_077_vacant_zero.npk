@@ -1,0 +1,28 @@
+// Intentional diagnostic fixture: NITPICK-TYPE-077 (Rules excluding 0 on struct field)
+mod:err_type_077;
+
+Rules<int32>:r_positive = { $ >= 1i32, $ <= 100i32 };
+
+struct:Sensor = {
+    limit<r_positive> int32:sample_hz;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    Sensor:s = Sensor { sample_hz: 10i32 };
+    discard(s.sample_hz);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (LimitViolated)  { exit 65i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

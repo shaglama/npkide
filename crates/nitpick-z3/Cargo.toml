@@ -1,0 +1,23 @@
+[package]
+name = "nitpick-z3"
+description = "22-kind async Z3 4.16.0 verifier with SQLite WAL content-addressed cache and counterexample extraction (WP-22)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+async-trait = { workspace = true }
+rusqlite = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

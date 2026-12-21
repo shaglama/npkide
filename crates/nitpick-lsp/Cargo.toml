@@ -1,0 +1,27 @@
+[package]
+name = "nitpick-lsp"
+description = "LSP 3.17 server with 12 custom nitpick/* safety/prover extensions and quick-fix catalog (WP-15, WP-16)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../nitpick-syntax" }
+nitpick-fmt = { path = "../nitpick-fmt" }
+nitpick-hir = { path = "../nitpick-hir" }
+nitpick-failsafe = { path = "../nitpick-failsafe" }
+nitpick-borrow = { path = "../nitpick-borrow" }
+nitpick-limits = { path = "../nitpick-limits" }
+nitpick-docs-index = { path = "../nitpick-docs-index" }
+lsp-server = { workspace = true }
+lsp-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

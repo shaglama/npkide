@@ -1,0 +1,32 @@
+// Precedence trap fixture: arithmetic binds tighter than `?!`
+mod:precedence_trap;
+
+error:E9;
+
+func:read_val = int32(int32:x) {
+    if (x < 0i32) { fail E9; }
+    pass x;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    int32:good = (read_val(5i32) ?! E9) + 1i32;
+    int32:trap_form = read_val(5i32) ?! E9 + 1i32;
+    discard(good);
+    discard(trap_form);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (E9)             { exit 9i32; },
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (IntOverflow)    { exit 65i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

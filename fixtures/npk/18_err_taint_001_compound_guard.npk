@@ -1,0 +1,29 @@
+// Intentional diagnostic fixture: NITPICK-TAINT-001 (compound guard on Result.value)
+mod:err_taint_001;
+
+error:EFail;
+
+func:maybe_num = int32() {
+    pass 7i32;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    Result<int32>:r = maybe_num();
+    if (!r.is_error && r.value > 0i32) {
+        exit 0i32;
+    }
+    exit 1i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

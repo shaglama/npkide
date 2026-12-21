@@ -1,0 +1,19 @@
+[package]
+name = "nitpick-borrow"
+description = "Lexical second-class borrow ($$i, $$m, @), move lifecycle, wild leak, and wildx W^X analyzer (WP-20)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../nitpick-syntax" }
+
+[dev-dependencies]
+nitpick-testkit = { workspace = true }

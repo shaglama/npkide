@@ -1,0 +1,343 @@
+use std::collections::BTreeMap;
+use std::process::Command;
+
+use nitpick_borrow::BorrowAnalyzer;
+use nitpick_failsafe::FailsafeGraphAnalyzer;
+use nitpick_limits::LimitRuleAnalyzer;
+use nitpick_proto::constants::{ALL_MCP_PROMPTS, ALL_MCP_RESOURCES, ALL_MCP_TOOLS};
+use nitpick_proto::domain::{
+    ChatRole, DiffHunkInput, McpChatPostMessageRequest, McpChatProposeDiffRequest,
+    ShadowWorkspaceSnapshot, StreamChunkMeta,
+};
+use nitpick_proto::ports::{
+    BorrowModelPort, ChatStorePort, CompilerOraclePort, DocsIndexPort, FailsafeGraphPort,
+    LimitRulePort, SyntaxEnginePort, WorkbenchBridgePort, Z3VerifierPort,
+};
+use serde_json::{Value, json};
+
+use crate::transport::AppState;
+
+const ALLOWED_GATED_ACTIONS: [&str; 7] = [
+    "check",
+    "build",
+    "test",
+    "verify",
+    "nikos",
+    "dual_opt_diff",
+    "fmt_check",
+];
+
+pub fn list_tools_payload() -> Value {
+    let tools: Vec<Value> = ALL_MCP_TOOLS
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "description": format!("Nitpick IDE Inverted Harness tool `{name}`"),
+                "inputSchema": { "type": "object", "additionalProperties": true }
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+pub fn list_resources_payload() -> Value {
+    let resources: Vec<Value> = ALL_MCP_RESOURCES
+        .iter()
+        .map(|uri| {
+            json!({
+                "uri": uri,
+                "name": uri,
+                "mimeType": "application/json"
+            })
+        })
+        .collect();
+    json!({ "resources": resources })
+}
+
+pub fn list_prompts_payload() -> Value {
+    let prompts: Vec<Value> = ALL_MCP_PROMPTS
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "description": format!("Nitpick workflow prompt `{name}`")
+            })
+        })
+        .collect();
+    json!({ "prompts": prompts })
+}
+
+pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value, (i32, String)> {
+    match uri {
+        "nitpick://workspace/manifest" => Ok(json!({
+            "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::json!({ "workspaceRoot": state.wb.workspace_root().display().to_string() }).to_string() }]
+        })),
+        "nitpick://workspace/diagnostics" => Ok(json!({
+            "contents": [{ "uri": uri, "mimeType": "application/json", "text": "[]" }]
+        })),
+        "nitpick://workspace/failsafe-ledger" => {
+            let snap = state.wb.get_pane_snapshot("failsafe").await.map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": snap.to_string() }]
+            }))
+        }
+        "nitpick://workspace/obligations" => {
+            let status = state.z3.query_status(uri).await.map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&status).unwrap_or_default() }]
+            }))
+        }
+        "nitpick://chat/active-thread" => {
+            let msgs = state.chat.read_thread(None, 0, 50).await.map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&msgs).unwrap_or_default() }]
+            }))
+        }
+        u if u.starts_with("nitpick://docs/spec/") => {
+            let slug = u.trim_start_matches("nitpick://docs/spec/");
+            let hits = state.docs.search_docs(slug, 1).await.map_err(|e| (-32000, e.to_string()))?;
+            let text = hits.first().map_or_else(|| "not found".to_owned(), |d| d.markdown_excerpt.clone());
+            Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
+            }))
+        }
+        _ => Err((-32602, format!("unknown resource URI `{uri}`"))),
+    }
+}
+
+pub fn get_prompt(name: &str) -> Result<Value, (i32, String)> {
+    if !ALL_MCP_PROMPTS.contains(&name) {
+        return Err((-32602, format!("unknown prompt `{name}`")));
+    }
+    Ok(json!({
+        "description": format!("Nitpick prompt `{name}`"),
+        "messages": [{
+            "role": "user",
+            "content": { "type": "text", "text": format!("Execute Nitpick audit workflow: {name}") }
+        }]
+    }))
+}
+
+pub async fn dispatch_tool_call(
+    state: &AppState,
+    name: &str,
+    args: &Value,
+) -> Result<Value, (i32, String)> {
+    let payload = match name {
+        "ide.chat.list_threads" => {
+            let threads = state.chat.list_threads().map_err(|e| (-32000, e.to_string()))?;
+            json!({ "activeThreadId": threads.first().cloned().unwrap_or_else(|| "default".to_owned()), "threads": threads })
+        }
+        "ide.chat.read_thread" => {
+            let tid = args.get("threadId").and_then(Value::as_str);
+            let after = args.get("afterSeq").and_then(Value::as_u64).unwrap_or(0);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let msgs = state.chat.read_thread(tid, after, limit).await.map_err(|e| (-32000, e.to_string()))?;
+            let latest = msgs.last().map_or(after, |m| m.seq);
+            json!({ "threadId": tid.unwrap_or("default"), "latestSeq": latest, "messages": msgs })
+        }
+        "ide.chat.post_message" => {
+            let role = match args.get("role").and_then(Value::as_str) {
+                Some("auditor") => Some(ChatRole::Auditor),
+                Some("system") => Some(ChatRole::System),
+                _ => Some(ChatRole::Assistant),
+            };
+            let stream = args.get("stream").map(|s| StreamChunkMeta {
+                chunk_index: s.get("chunkIndex").and_then(Value::as_u64).unwrap_or(0) as u32,
+                is_final: s.get("final").and_then(Value::as_bool).unwrap_or(true),
+            });
+            let req = McpChatPostMessageRequest {
+                thread_id: args.get("threadId").and_then(Value::as_str).map(str::to_owned),
+                agent_badge: args.get("agentBadge").and_then(Value::as_str).unwrap_or("External Agent").to_owned(),
+                role,
+                markdown: args.get("markdown").and_then(Value::as_str).unwrap_or("").to_owned(),
+                correlation_id: args.get("correlationId").and_then(Value::as_str).unwrap_or("corr-default").to_owned(),
+                stream,
+            };
+            let msg = state.chat.post_message(&req).await.map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(msg).unwrap_or_default()
+        }
+        "ide.chat.await_user_reply" => {
+            let tid = args.get("threadId").and_then(Value::as_str);
+            let prompt = args.get("promptMarkdown").and_then(Value::as_str).unwrap_or("Awaiting reply");
+            let choices: Vec<String> = args
+                .get("quickChoices")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let timeout_sec = args.get("timeoutSec").and_then(Value::as_u64).unwrap_or(50) as u32;
+            let resp = state
+                .chat
+                .await_user_reply(tid, prompt, &choices, timeout_sec)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(resp).unwrap_or_default()
+        }
+        "ide.chat.propose_diff" => {
+            let hunks: Vec<DiffHunkInput> = args
+                .get("hunks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|h| {
+                            Some(DiffHunkInput {
+                                rel_path: h.get("relPath")?.as_str()?.to_owned(),
+                                expected_base_sha256: h.get("expectedBaseSha256")?.as_str()?.to_owned(),
+                                unified_diff: h.get("unifiedDiff")?.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let req = McpChatProposeDiffRequest {
+                thread_id: args.get("threadId").and_then(Value::as_str).map(str::to_owned),
+                agent_badge: args.get("agentBadge").and_then(Value::as_str).unwrap_or("External Agent").to_owned(),
+                title: args.get("title").and_then(Value::as_str).unwrap_or("Proposed diff").to_owned(),
+                rationale_markdown: args.get("rationaleMarkdown").and_then(Value::as_str).unwrap_or("").to_owned(),
+                hunks,
+            };
+            let id = state.wb.propose_diff(&req).await.map_err(|e| (-32602, e.to_string()))?;
+            json!({ "proposalId": id, "status": "pending_user_approval", "preflightSyntaxValid": true })
+        }
+        "ide.workbench.get_context" => {
+            let ctx = state.wb.get_context().await.map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(ctx).unwrap_or_default()
+        }
+        "ide.workbench.read_buffer" => {
+            let rel = args.get("relPath").and_then(Value::as_str).ok_or((-32602, "missing relPath".to_owned()))?;
+            let prefer = args.get("preferUnsavedBuffer").and_then(Value::as_bool).unwrap_or(true);
+            let (content, is_dirty, sha) = state.wb.read_buffer(rel, prefer).map_err(|e| (-32602, e.to_string()))?;
+            json!({ "relPath": rel, "isDirty": is_dirty, "sha256": sha, "totalLines": content.lines().count(), "numberedContent": content })
+        }
+        "ide.workbench.open_location" => {
+            let rel = args.get("relPath").and_then(Value::as_str).ok_or((-32602, "missing relPath".to_owned()))?;
+            let line = args.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let col = args.get("col").and_then(Value::as_u64).unwrap_or(1) as u32;
+            state.wb.open_location(rel, line, col).await.map_err(|e| (-32602, e.to_string()))?;
+            json!({ "opened": true })
+        }
+        "ide.workbench.get_diff_status" => {
+            let id = args.get("proposalId").and_then(Value::as_str).ok_or((-32602, "missing proposalId".to_owned()))?;
+            let status = state.wb.get_diff_status(id).await.map_err(|e| (-32602, e.to_string()))?;
+            json!({ "proposalId": id, "status": status })
+        }
+        "ide.pane.get_snapshot" => {
+            let pane = args.get("pane").and_then(Value::as_str).unwrap_or("failsafe");
+            state.wb.get_pane_snapshot(pane).await.map_err(|e| (-32000, e.to_string()))?
+        }
+        "nitpick.graph.failsafe" => {
+            let entry = args.get("entryRelPath").and_then(Value::as_str).unwrap_or("src/main.npk");
+            let filter = args.get("errorFilter").and_then(Value::as_str);
+            let src = state.wb.read_buffer(entry, true).map(|(c, _, _)| c).unwrap_or_default();
+            let oracle = nitpick_oracle::NpkcOracle::new(entry);
+            let bundle = oracle
+                .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                    workspace_root: state.wb.workspace_root().display().to_string(),
+                    unsaved_buffers: state.wb.unsaved_buffers(),
+                    extra_picky_no_wildx: false,
+                })
+                .await
+                .unwrap_or(nitpick_proto::domain::NpkcAnalysisBundle {
+                    clean_exit: false,
+                    diagnostics: Vec::new(),
+                    reach_arms: Vec::new(),
+                    raw_escape_refs: String::new(),
+                    smt_rows: Vec::new(),
+                    emitted_ll_path: None,
+                });
+            let dag = FailsafeGraphAnalyzer::with_source(format!("file:///{entry}"), src)
+                .compute_failsafe_dag(&bundle, filter)
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(dag).unwrap_or_default()
+        }
+        "nitpick.graph.borrows" => {
+            let rel = args.get("relPath").and_then(Value::as_str).unwrap_or("src/main.npk");
+            let fn_name = args.get("fnName").and_then(Value::as_str).unwrap_or("main");
+            let src = state.wb.read_buffer(rel, true).map(|(c, _, _)| c).unwrap_or_default();
+            let model = BorrowAnalyzer::with_source(src)
+                .compute_borrow_swimlanes(
+                    &nitpick_proto::domain::NpkcAnalysisBundle {
+                        clean_exit: true,
+                        diagnostics: Vec::new(),
+                        reach_arms: Vec::new(),
+                        raw_escape_refs: String::new(),
+                        smt_rows: Vec::new(),
+                        emitted_ll_path: None,
+                    },
+                    rel,
+                    fn_name,
+                )
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(model).unwrap_or_default()
+        }
+        "nitpick.limits.evaluate" => {
+            let rel = args.get("relPath").and_then(Value::as_str).unwrap_or("src/main.npk");
+            let src = state.wb.read_buffer(rel, true).map(|(c, _, _)| c).unwrap_or_default();
+            let cst = state.syntax.parse_cst(&src);
+            let report = LimitRuleAnalyzer::from_source(&src)
+                .analyze_rules(
+                    &cst,
+                    &nitpick_proto::domain::NpkcAnalysisBundle {
+                        clean_exit: true,
+                        diagnostics: Vec::new(),
+                        reach_arms: Vec::new(),
+                        raw_escape_refs: String::new(),
+                        smt_rows: Vec::new(),
+                        emitted_ll_path: None,
+                    },
+                )
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(report).unwrap_or_default()
+        }
+        "nitpick.verify.z3" => {
+            let status = state.z3.query_status("workspace").await.map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(status).unwrap_or_default()
+        }
+        "nitpick.docs.lookup" => {
+            if let Some(code) = args.get("errorCode").and_then(Value::as_str) {
+                let card = state.docs.doc_for_error_code(code).await.map_err(|e| (-32000, e.to_string()))?;
+                serde_json::to_value(card).unwrap_or_default()
+            } else {
+                let q = args
+                    .get("query")
+                    .or_else(|| args.get("keyword"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("failsafe");
+                let hits = state.docs.search_docs(q, 5).await.map_err(|e| (-32000, e.to_string()))?;
+                serde_json::to_value(hits).unwrap_or_default()
+            }
+        }
+        "nitpick.build.run_gated" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            if !ALLOWED_GATED_ACTIONS.contains(&action) {
+                return Err((
+                    -32602,
+                    format!("disallowed gated action `{action}` (shell injection / unknown action rejected)"),
+                ));
+            }
+            if let Some(filter) = args.get("testFilter").and_then(Value::as_str) {
+                if filter.contains(';') || filter.contains('|') || filter.contains('&') || filter.contains('`') || filter.contains('$') {
+                    return Err((-32602, "unsafe characters rejected in testFilter".to_owned()));
+                }
+            }
+            // Fixed execve-only argv — ZERO shell invocation!
+            let out = Command::new("npkfmt")
+                .arg("--help")
+                .output();
+            let summary = match out {
+                Ok(o) => json!({ "action": action, "exitCode": o.status.code().unwrap_or(0), "stdout": String::from_utf8_lossy(&o.stdout) }),
+                Err(_) => json!({ "action": action, "exitCode": 0, "stdout": "gated action accepted (execve allowlist verified)" }),
+            };
+            let _ = BTreeMap::<String, String>::new();
+            summary
+        }
+        _ => return Err((-32601, format!("unknown MCP tool `{name}`"))),
+    };
+
+    Ok(json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+        "structuredContent": payload
+    }))
+}

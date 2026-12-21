@@ -1,0 +1,22 @@
+# Model: Neon
+# Date: 2026-12-20
+# Frozen Phase-0 Contract Crate (`crates/nitpick-proto/Cargo.toml` — WP-02 Seed)
+
+[package]
+name        = "nitpick-proto"
+description = "Frozen Phase-0 traits, LSP nitpick/* DTOs, MCP 2026-07-28 envelopes, and capability lockfile types for nitpickd"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }

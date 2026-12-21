@@ -1,0 +1,18 @@
+[package]
+name = "nitpick-nikos"
+description = "NIKOS v2.4.0 LLVM-20 abstract interpretation runner and SARIF parser (WP-23)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

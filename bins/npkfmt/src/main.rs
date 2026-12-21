@@ -1,0 +1,131 @@
+#![forbid(unsafe_code)]
+#![deny(missing_debug_implementations)]
+
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::process::ExitCode;
+
+use nitpick_fmt::NitpickFormatter;
+use nitpick_proto::domain::FormatConfig;
+use similar::TextDiff;
+
+fn print_help() {
+    println!("npkfmt 0.1.0 — Nitpick lossless formatter");
+    println!("USAGE: npkfmt [--check] [--diff] [--stdin] [--max-width N] <file.npk...>");
+    println!("EXIT: 0 clean/formatted, 1 diff needed (--check), 2 error or token-drift refusal");
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+
+    let mut check = false;
+    let mut show_diff = false;
+    let mut use_stdin = false;
+    let mut max_width: u32 = 100;
+    let mut files: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check = true,
+            "--diff" => show_diff = true,
+            "--stdin" => use_stdin = true,
+            "--max-width" => {
+                if let Some(val) = args.get(i + 1) {
+                    if let Ok(n) = val.parse::<u32>() {
+                        max_width = n;
+                        i += 1;
+                    } else {
+                        eprintln!("invalid --max-width value: {val}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--range" => {
+                i += 1; // reserved for line-range formatting
+            }
+            path => files.push(path.to_owned()),
+        }
+        i += 1;
+    }
+
+    let cfg = FormatConfig {
+        format_on_save: true,
+        max_width,
+        indent_spaces: 4,
+    };
+    let fmt = NitpickFormatter::new();
+
+    if use_stdin {
+        let mut buf = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut buf) {
+            eprintln!("failed to read stdin: {err}");
+            return ExitCode::from(2);
+        }
+        return match fmt.format_source(&buf, &cfg) {
+            Ok(out) => {
+                if show_diff && out.changed {
+                    print!("{}", TextDiff::from_lines(&buf, &out.formatted_text).unified_diff());
+                } else {
+                    print!("{}", out.formatted_text);
+                }
+                if check && out.changed {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    let mut needs_fmt = false;
+    for path in &files {
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("failed to read {path}: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        match fmt.format_source(&src, &cfg) {
+            Ok(out) => {
+                if out.changed {
+                    needs_fmt = true;
+                    if show_diff {
+                        print!(
+                            "{}",
+                            TextDiff::from_lines(&src, &out.formatted_text)
+                                .unified_diff()
+                                .header(path, path)
+                        );
+                    }
+                    if !check && !show_diff {
+                        if let Err(err) = fs::write(path, &out.formatted_text) {
+                            eprintln!("failed to write {path}: {err}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("{path}: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if check && needs_fmt {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}

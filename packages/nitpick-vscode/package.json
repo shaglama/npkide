@@ -1,0 +1,39 @@
+{
+  "name": "nitpick-vscode",
+  "displayName": "Nitpick (Anvil Language Support)",
+  "description": "Nitpick (.npk) syntax highlighting, LSP 3.17 + nitpick/* safety extensions, npkfmt, and Inverted MCP bridge",
+  "version": "0.0.1",
+  "publisher": "alternative-intelligence-cp",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "nitpick",
+        "aliases": ["Nitpick", "nitpick"],
+        "extensions": [".npk"],
+        "configuration": "../../grammars/textmate/language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "nitpick",
+        "scopeName": "source.nitpick",
+        "path": "../../grammars/textmate/nitpick.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      { "command": "nitpick.showFailsafe", "title": "Nitpick: Show Failsafe Reachability" },
+      { "command": "nitpick.verifyZ3", "title": "Nitpick: Run Z3 Obligations" },
+      { "command": "nitpick.runDualOpt", "title": "Nitpick: Run -O0 vs -O2 Diff" },
+      { "command": "nitpick.format", "title": "Nitpick: Format with npkfmt" }
+    ]
+  }
+}

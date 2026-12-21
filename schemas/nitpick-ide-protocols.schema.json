@@ -1,0 +1,450 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-lp.org/schemas/nitpick-ide/v1/nitpick-ide-protocols.schema.json",
+  "title": "NitpickIdePhase0ProtocolContracts",
+  "description": "Frozen Phase-0 Draft 2020-12 JSON Schema bundle for nitpickd LSP extensions, Inverted AI Harness MCP tools, nitpick.lock v1 capability lockfile, and layered .nitpick/ide.toml configuration (Model: Neon, 2026-12-20).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope_kind",
+    "payload"
+  ],
+  "properties": {
+    "envelope_kind": {
+      "type": "string",
+      "enum": [
+        "lsp.failsafe_paths_response",
+        "lsp.proof_status_response",
+        "mcp.chat_post_message_request",
+        "mcp.chat_propose_diff_request",
+        "mcp.chat_await_reply_response",
+        "pkg.nitpick_lock_v1",
+        "cfg.nitpick_ide_toml_v1"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "SafeRelPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?![/\\\\])(?!.*(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$))[^\\u0000-\\u001f]+$"
+    },
+    "SmtObligationKind": {
+      "type": "string",
+      "enum": [
+        "div-zero",
+        "div-min",
+        "overflow",
+        "bounds",
+        "cast-range",
+        "exhaustive",
+        "requires",
+        "ensures",
+        "invariant",
+        "limit",
+        "limit-subsume",
+        "terminate",
+        "stack-depth",
+        "err-exit",
+        "failsafe-post",
+        "prove",
+        "assert-static",
+        "loop-step",
+        "shift-range",
+        "disjoint",
+        "floor-spec",
+        "floor-model"
+      ]
+    },
+    "SystemFailsafeError": {
+      "type": "string",
+      "enum": [
+        "Unreachable",
+        "HeapOom",
+        "HeapBadRequest",
+        "WildLeak",
+        "StackExhausted",
+        "MachineFault",
+        "IntOverflow",
+        "DivByZero",
+        "DivOverflow",
+        "OutOfBounds",
+        "TbbErr",
+        "BadStep",
+        "StaleHandle",
+        "DeadlineExceeded",
+        "LimitViolated",
+        "ShiftRange",
+        "CastRange",
+        "RequiresViolated",
+        "EnsuresViolated",
+        "InvariantViolated",
+        "DecreasesViolated",
+        "BorrowOverlap"
+      ]
+    },
+    "FailsafePathsResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "failsafeSpan",
+        "requiredArms",
+        "missingArms",
+        "deadArms",
+        "witnessPaths",
+        "deferHazards"
+      ],
+      "properties": {
+        "failsafeSpan": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["uri", "startLine", "endLine"],
+          "properties": {
+            "uri": { "type": "string", "minLength": 7 },
+            "startLine": { "type": "integer", "minimum": 1 },
+            "endLine": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "requiredArms": {
+          "type": "array",
+          "minItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["errorId", "category", "coveredInPick", "exitCode"],
+            "properties": {
+              "errorId": { "type": "string", "minLength": 1 },
+              "category": {
+                "type": "string",
+                "enum": ["unconditional_system", "conditional_system", "user_error"]
+              },
+              "coveredInPick": { "type": "boolean" },
+              "exitCode": {
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "maximum": 255
+              }
+            }
+          }
+        },
+        "missingArms": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "deadArms": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "witnessPaths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["errorId", "hops"],
+            "properties": {
+              "errorId": { "type": "string", "minLength": 1 },
+              "hops": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["fnName", "uri", "line", "expr"],
+                  "properties": {
+                    "fnName": { "type": "string", "minLength": 1 },
+                    "uri": { "type": "string", "minLength": 7 },
+                    "line": { "type": "integer", "minimum": 1 },
+                    "expr": { "type": "string", "minLength": 1 },
+                    "smtDischarged": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "deferHazards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["fnName", "uri", "deferLine", "trapLine", "trapExpr", "warning"],
+            "properties": {
+              "fnName": { "type": "string", "minLength": 1 },
+              "uri": { "type": "string", "minLength": 7 },
+              "deferLine": { "type": "integer", "minimum": 1 },
+              "trapLine": { "type": "integer", "minimum": 1 },
+              "trapExpr": { "type": "string", "minLength": 1 },
+              "warning": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "ProofStatusResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["obligations", "elisionSummary"],
+      "properties": {
+        "obligations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "symbol", "kind", "state", "tier", "smtSha256", "line"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "symbol": { "type": "string", "minLength": 1 },
+              "kind": { "$ref": "#/$defs/SmtObligationKind" },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "queued",
+                  "verifying",
+                  "discharged",
+                  "open",
+                  "budget",
+                  "checker",
+                  "unencoded",
+                  "stale"
+                ]
+              },
+              "tier": { "type": "integer", "enum": [1, 2] },
+              "smtSha256": { "$ref": "#/$defs/Sha256Hex" },
+              "line": { "type": "integer", "minimum": 1 },
+              "rlimitUsed": { "type": ["integer", "null"], "minimum": 0 },
+              "wallMs": { "type": ["integer", "null"], "minimum": 0 },
+              "candidateCounterexample": {
+                "type": ["object", "null"],
+                "additionalProperties": { "type": "string" }
+              }
+            }
+          }
+        },
+        "elisionSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "discharged", "open", "budget"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "discharged": { "type": "integer", "minimum": 0 },
+            "open": { "type": "integer", "minimum": 0 },
+            "budget": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "McpChatPostMessageRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentBadge", "markdown", "correlationId"],
+      "properties": {
+        "threadId": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,128}$" },
+        "agentBadge": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "role": { "type": "string", "enum": ["assistant", "auditor", "system"] },
+        "markdown": { "type": "string", "minLength": 1, "maxLength": 262144 },
+        "correlationId": { "type": "string", "pattern": "^[a-zA-Z0-9._:-]{4,128}$" },
+        "stream": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["chunkIndex", "final"],
+          "properties": {
+            "chunkIndex": { "type": "integer", "minimum": 0 },
+            "final": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "McpChatProposeDiffRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentBadge", "title", "rationaleMarkdown", "hunks"],
+      "properties": {
+        "threadId": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,128}$" },
+        "agentBadge": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "rationaleMarkdown": { "type": "string", "minLength": 1, "maxLength": 65536 },
+        "hunks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["relPath", "expectedBaseSha256", "unifiedDiff"],
+            "properties": {
+              "relPath": { "$ref": "#/$defs/SafeRelPath" },
+              "expectedBaseSha256": { "$ref": "#/$defs/Sha256Hex" },
+              "unifiedDiff": { "type": "string", "minLength": 1, "maxLength": 1048576 }
+            }
+          }
+        }
+      }
+    },
+    "McpChatAwaitReplyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "latestSeq"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["replied", "input_required", "timeout", "cancelled"]
+        },
+        "latestSeq": { "type": "integer", "minimum": 0 },
+        "replyMarkdown": { "type": ["string", "null"] },
+        "selectedChoice": { "type": ["string", "null"] },
+        "requestState": { "type": ["string", "null"] }
+      }
+    },
+    "NitpickLockV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lock_version", "root_project", "packages"],
+      "properties": {
+        "lock_version": { "const": 1 },
+        "root_project": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,127}$" },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version",
+              "source",
+              "tree_sha256",
+              "uses_wild",
+              "uses_wildx",
+              "extern_drivers",
+              "public_errors",
+              "conditional_traps_introduced",
+              "lock_levels_used"
+            ],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,127}$" },
+              "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$" },
+              "source": {
+                "type": "string",
+                "pattern": "^(?:path\\+[^\\u0000]+|git\\+https://[^#]+#[0-9a-f]{40}|registry\\+[a-zA-Z0-9._-]+)$"
+              },
+              "tree_sha256": { "$ref": "#/$defs/Sha256Hex" },
+              "uses_wild": { "type": "boolean" },
+              "uses_wildx": { "type": "boolean" },
+              "extern_drivers": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "public_errors": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "conditional_traps_introduced": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/SystemFailsafeError" }
+              },
+              "lock_levels_used": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0, "maximum": 65535 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "NitpickIdeConfigV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "toolchain", "verify", "formatter", "mcp_server"],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "enum": ["learner", "standard", "formal-strict", "compiler-hacker"]
+        },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["extra_picky_no_wildx", "shadow_debounce_ms"],
+          "properties": {
+            "npkc_path": { "type": ["string", "null"] },
+            "npkg_path": { "type": ["string", "null"] },
+            "llvm_bin_dir": { "type": ["string", "null"] },
+            "z3_path": { "type": ["string", "null"] },
+            "nikos_bin_dir": { "type": ["string", "null"] },
+            "extra_picky_no_wildx": { "type": "boolean" },
+            "shadow_debounce_ms": { "type": "integer", "minimum": 50, "maximum": 5000 }
+          }
+        },
+        "verify": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trigger", "tier1_rlimit", "tier1_timeout_ms", "tier2_rlimit", "tier2_timeout_ms"],
+          "properties": {
+            "trigger": { "type": "string", "enum": ["on_type", "on_save", "manual"] },
+            "tier1_rlimit": { "type": "integer", "minimum": 10000, "maximum": 100000000 },
+            "tier1_timeout_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+            "tier2_rlimit": { "type": "integer", "minimum": 100000, "maximum": 500000000 },
+            "tier2_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 300000 }
+          }
+        },
+        "formatter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format_on_save", "max_width", "indent_spaces"],
+          "properties": {
+            "format_on_save": { "type": "boolean" },
+            "max_width": { "type": "integer", "minimum": 60, "maximum": 200 },
+            "indent_spaces": { "type": "integer", "const": 4 }
+          }
+        },
+        "mcp_server": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "transport", "await_reply_max_sec", "require_diff_approval"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "transport": { "type": "string", "enum": ["uds_only", "uds_and_loopback_http"] },
+            "await_reply_max_sec": { "type": "integer", "minimum": 5, "maximum": 55 },
+            "require_diff_approval": { "const": true }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "envelope_kind": { "const": "lsp.failsafe_paths_response" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/FailsafePathsResponse" } } }
+    },
+    {
+      "if": { "properties": { "envelope_kind": { "const": "lsp.proof_status_response" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProofStatusResponse" } } }
+    },
+    {
+      "if": { "properties": { "envelope_kind": { "const": "mcp.chat_post_message_request" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/McpChatPostMessageRequest" } } }
+    },
+    {
+      "if": { "properties": { "envelope_kind": { "const": "mcp.chat_propose_diff_request" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/McpChatProposeDiffRequest" } } }
+    },
+    {
+      "if": { "properties": { "envelope_kind": { "const": "mcp.chat_await_reply_response" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/McpChatAwaitReplyResponse" } } }
+    },
+    {
+      "if": { "properties": { "envelope_kind": { "const": "pkg.nitpick_lock_v1" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NitpickLockV1" } } }
+    },
+    {
+      "if": { "properties": { "envelope_kind": { "const": "cfg.nitpick_ide_toml_v1" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NitpickIdeConfigV1" } } }
+    }
+  ]
+}

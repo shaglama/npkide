@@ -1,0 +1,419 @@
+// THE WHOLE GRAMMAR, in one file.
+//
+// Cycle 0.2.7. This file is never compiled and never run. It is fed to the REAL
+// parser, which must accept every line of it with no diagnostics.
+//
+// That is the point cycle 0.2 exists to reach. `CLAUDE.md`: the frontend is
+// built once, in full, because rewriting the parser at every bootstrap stage is
+// the failure mode the predecessors hit repeatedly. So the parser accepts the
+// whole language from the first commit -- generics, traits, `async`, contracts,
+// macros -- even though no backend rung can lower most of it.
+//
+//     The parser never restricts. The backend does.  (D-085)
+//
+// `tests/rejection/` shows that constructs outside subset 1 parse and are refused
+// later. This shows the other half: that the grammar is COMPLETE, including the
+// corners no rejection test happens to use.
+
+mod:whole_grammar;
+use "a/b.npk".*;
+use "a/b.npk".one;
+use "a/b.npk".{one, two};
+use "a/b.npk" as alias;
+use std.collections.{HashMap, HashSet};
+use std.math.*;
+
+mod:inline_module = {
+    pub func:helper = int32() never fails { pass 0i32; };
+};
+
+mod:external_module;
+
+pub mod:nested = {
+    mod:deeper = {
+        func:leaf = int32() never fails { pass 0i32; };
+    };
+};
+
+// --- types ---------------------------------------------------------------------
+
+pub struct:Point = {
+    flt64:x;
+    flt64:y;
+};
+
+#[align(16i32)]
+#[derive(Copy, Clone)]
+pub struct:Aligned = {
+    int64:value;
+};
+
+pub struct:Container<T> = {
+    T:value;
+    T[]:many;
+    T[8]:fixed_size;
+    T->:pointer;
+    T?:maybe;
+};
+
+pub enum:Net = {
+    Connected;
+    Disconnect(int32, string);
+    Retry = 3i32;
+};
+
+pub enum:Color = {
+    Red = 1i32;
+    Green = 2i32;
+};
+
+// --- units (D-196, 1.3.3) ----------------------------------------------------------
+//
+// A named unit for `dim256<U>`: the right-hand side is unit algebra — names,
+// `1`, `*`, `/`, parentheses — evaluated at compile time to an exponent
+// vector. `pub` composes like any declaration's.
+unit:Fathoms = Meters;
+pub unit:Knots = Meters / Seconds;
+pub unit:PerSecond = 1 / Seconds;
+unit:Momentum = Kilograms * Meters / (Seconds * Seconds) * Seconds;
+
+// --- traits ------------------------------------------------------------------------
+
+pub trait:Serializable = {
+    assoc:Item;
+    assoc:Output = int32;
+    func:to_bytes = buffer(Self:self);
+    func:described = string(Self:self) never fails { pass "default body"; };
+};
+
+trait:Ordered = Equatable & Comparable & {
+    func:cmp = int32(Self:self, Self:other);
+};
+
+impl:Point = {
+    func:magnitude = flt64(Point:self) never fails { pass 0.0f64; };
+};
+
+impl:Message:Serializable = {
+    func:to_bytes = buffer(Message:self) never fails { pass 0i32; };
+};
+
+// A BLANKET IMPL (TRAITS_REFERENCE 2.6). It was absent from this file and did not
+// parse — the target position took a type and `<` is not one — so the form the
+// specification gives for implementing a trait over every type satisfying a bound
+// answered "expected a type" (D-105). A construct missing from this corpus is a
+// construct nothing checks the parser against, which is exactly how that lasted.
+impl:<T: Printable>:T:Loggable = {
+    func:log_str = string(T:self) { pass "x"; };
+};
+
+// --- verification ----------------------------------------------------------------------
+
+Rules<int32>:r_positive = { $ > 0i32 };
+Rules<int32>:r_small = { limit<r_positive>, $ < 100i32 };
+
+// --- functions -----------------------------------------------------------------------------
+
+pub func:divide = int32(int32:a, int32:b)
+    requires b != 0i32
+    ensures result > old(b)
+{
+    pass 1i32;
+};
+
+pub func:extract<T> = T(Container<T>:c) { pass c.value; };
+
+// `never fails` (D-163): on an ordinary function, on a trait method, and on a
+// function TYPE — the three homes the contract has.
+func:steady = int32(int32:v) never fails { pass v; };
+trait:Steadier = {
+    func:value = int32(Self:self) never fails;
+};
+func:takes_nf = int32(func int32(int32) never fails:f) never fails {
+    pass 0i32;
+};
+
+pub func:bounded<T: Renderable & Serializable> = NIL(T:item) { pass NIL; };
+
+pub func:staged<comptime int32:LEVEL> = int32() { pass LEVEL; };
+
+pub func:constrained = int32(limit<r_positive> int32:n) { pass n; };
+
+// `pure`: the marker contract clause (D-221, 1.5.1), in the contract window
+// beside `never fails`.
+pub func:total = int32(int32:a, int32:b) never fails pure { pass (a + b); };
+
+pub func:variadic_call = int32(int32:first, ..*int64[]:rest) { pass first; };
+
+inline func:hot = int32() { pass 1i32; };
+noinline func:cold = int32() { pass 1i32; };
+comptime func:at_build = int32() { pass 1i32; };
+async func:fetch = int32() { int32:v = raw await inner(); pass v; };
+
+// --- macros: three body shapes, four invocation positions ---------------------
+//
+// THIS CORPUS HAD A MACRO DECLARATION AND NO INVOCATION, which is why cycle 0.6.1
+// found that three of the four positions did not parse at all. The real-parser
+// sweep checks what is written here; a construct absent from this file is one it
+// cannot check.
+
+macro:assert_positive = (x) { prove(x > 0i32); };
+
+// A body of DECLARATIONS — invoked at module level, emitting them.
+macro:emit_helpers = () {
+    func:helper_a = int32() never fails { pass 11i32; };
+    func:helper_b = int32() never fails { pass 31i32; };
+};
+
+#emit_helpers();
+
+// A body of STATEMENTS — spliced into a struct body as fields.
+macro:xy_fields = () { int32:mx; int32:my; };
+
+struct:Spliced = {
+    #xy_fields();
+    int32:literal_field;
+};
+
+// Spliced into an `impl` body as methods.
+macro:emit_method = () {
+    func:spliced_method = int32(Spliced:self) never fails { pass self.literal_field; };
+};
+
+impl:Spliced = {
+    #emit_method();
+};
+
+// A body of ONE EXPRESSION — invoked where an expression goes.
+macro:four = () { 2i32 + 2i32; };
+
+// `#caller(NAME)` — the sole opt-out from hygiene (D-057), and the one thing in a
+// macro body that resolves at the INVOCATION site rather than where it is written.
+macro:reaches_out = () { #caller(reachable) + 1i32; };
+
+// A body of STATEMENTS invoked as a STATEMENT. The fourth position, and the one
+// that decides how `#` is read inside a body: this body contains no declaration,
+// so `#four_stmt();` in another body is a statement rather than a splice.
+macro:stmt_body = () {
+    int32:inside_macro = 1i32;
+    discard(inside_macro);
+};
+
+// Nested: a macro body containing another invocation, which the fixed-point loop
+// resolves on a later round.
+macro:outer_emit = () {
+    #emit_helpers();
+    func:helper_c = int32() never fails { pass 7i32; };
+};
+
+extern:"libc" = {
+    opaque struct:OpHandle;
+    func:open = int32(int8->:path, int32:flags) fails on result < 0i32 with errno;
+    func:malloc = wild any->(int64:size) fails on result == NULL;
+    func:strlen = int64(int8->:s) never fails;
+    func:printf = int32(int8->:fmt, ..*) fails on result < 0i32;
+};
+
+pub fixed int32:MAX = 100i32;
+wild int8->:global_buffer;
+stack int32:scoped = 1i32;
+fixed int32:immutable = 2i32;
+
+// --- statements ------------------------------------------------------------------------------
+
+func:every_statement = NIL(int32:n) {
+    int32:plain = 0i32;
+    limit<r_positive> int32:ruled = 1i32;
+    #[cfg(debug)] int32:annotated = 2i32;
+    wild int8->:raw_mem = alloc(64i64);
+    Handle<Node<int64>>:nested_generic;
+    // A COMPTIME VALUE ARGUMENT (D-064 section 2). D-056's lock levels are the
+    // motivating case, and this form did not parse: a type-argument list took a
+    // TYPE per entry and `2` is not one, so `Mutex<Config, 2>` -- the
+    // specification's own example -- answered "expected a type". A construct
+    // missing from this corpus is a construct nothing checks the parser against.
+    Mutex<Point, 2i32>:value_argument;
+    Mutex<Point, (COUNT)>:parenthesised_value_argument;
+    dyn Drawable & Printable:trait_object;
+    int32[4]:array_of;
+    int32[COUNT]:array_sized_by_name;
+    int32[COUNT + 1i32]:array_sized_by_expr;
+    int32[]:slice_of;
+    Self:self_typed;
+    cstring:c_string;
+    wild any->:erased;
+    func int32(int32, int64):function_value;
+    func NIL()->:function_pointer;
+    func int32(int32)[]:function_slice;
+
+    plain = 1i32;
+    plain += 1i32;
+    plain -= 1i32;
+    plain *= 2i32;
+    plain /= 2i32;
+    plain %= 2i32;
+    plain &= 1i32;
+    plain |= 1i32;
+    plain ^= 1i32;
+    plain <<= 1i32;
+    plain >>= 1i32;
+
+    if (n == 0i32) { plain = 1i32; }
+    else if (n == 1i32) { plain = 2i32; }
+    else { plain = 3i32; }
+
+    while (n > 0i32) decreases n { n = n - 1i32; }
+    // the grammar's sample of a labelled loop with an invariant; it breaks on its first trip
+    outer: while (n > 0i32) unbounded invariant n >= 0i32, plain >= 0i32 {
+        break outer;
+    }
+
+    for (int64:i in 1i64..3i64) { plain = plain + 1i32; }
+    counting: for (int64:j in 0i64...10i64) invariant j >= 0i64 { continue counting; }
+
+    loop (0i64, 10i64, 1i64) { plain = plain + ($ => int32); }
+    till (10i64, 2i64) invariant $ >= 0i64 { plain = plain + 1i32; }
+
+    // the grammar's sample of a `when` loop; `n` is never written
+    when (n > 0i32) unbounded { plain = 1i32; } then { plain = 2i32; } end { plain = 3i32; }
+    // the grammar's sample of a labelled `when` with an invariant; `n` is never written
+    tracked: when (n > 0i32) unbounded invariant n >= 0i32 { plain = 1i32; }
+
+    { plain = 9i32; }
+
+    defer { dalloc(raw_mem); }
+    discard(side_effect());
+    _~ side_effect();
+    prove(plain >= 0i32);
+    assert_static(1i32 == 1i32);
+
+    pick (n) {
+        (0i32) { plain = 1i32; },
+        one: (1i32) { fall two; },
+        two: (2i32) { plain = 2i32; },
+        (3i32, 4i32, 7i32) { plain = 10i32; },        // a value list: several values, one body (D-363)
+        (Net.Retry, Net.Disconnect) { plain = 11i32; }, // bind-free paths list too
+        (500i32..599i32) { plain = 3i32; },
+        (0i32...10i32) { plain = 4i32; },
+        (Point { x, y }) { plain = 5i32; },
+        (Net.Disconnect(reason)) { plain = 6i32; },
+        (Net.Connected) { plain = 7i32; },
+        (n) where (n > 100i32) { plain = 8i32; },
+        ERR: { plain = 9i32; },
+        (*) { plain = 0i32; }
+    }
+
+    int32:from_pick = pick (n) {
+        (0i32) { give 1i32; },
+        (*) { give 2i32; }
+    };
+
+    pass NIL;
+};
+
+func:every_expression = int32(int32:a, int32:b, Point:p, int8->:ptr) never fails {
+    int32:v = 0i32;
+
+    v = 1i32 + 2i32 - 3i32 * 4i32 / 5i32 % 6i32;
+    v = a << 1i32 >> 1i32;
+    v = a & b | b ^ a;
+    v = (a < b) => int32;
+    v = (a <= b) => int32;
+    v = (a > b) => int32;
+    v = (a >= b) => int32;
+    v = (a == b) => int32;
+    v = (a != b) => int32;
+    v = (a <=> b);
+    v = ((a > 0i32) && (b > 0i32)) => int32;
+    v = ((a > 0i32) || (b > 0i32)) => int32;
+    v = -a;
+    v = ~a;
+    v = (!(a > 0i32)) => int32;
+    v = a =>! int32;
+
+    v = is (a > b) : a : b;
+    // `?|` / `defaults` is struck (D-167): `?` is the one Result fallback.
+    v = a ?? b;
+    v = a ?| b;
+    v = a ?! 7i32;
+    v = a ??! 7i32;   // the Optional's unwrap-or-trap (D-360): parse-only here
+
+    v = raw fallible();
+    v = _! fallible();
+    v = relay_free();
+    v = _^ fallible();
+    drop fallible();
+    _? fallible();
+
+    v = p.x => int32;
+    v = p?.x => int32;
+    v = ptr[0i64] => int32;
+    v = <-ptr => int32;
+    v = @a => int32;
+    v = $$i a => int32;
+    v = $$m a => int32;
+    // `++` / `--` are struck (D-174): an increment is `x += 1`, not a value.
+
+    v = call_it(a, b);
+    v = generic_call::<int32>(a);
+    v = staged_call::<2i32>(a);
+    v = p.method_call(a);
+    v = #size_of<int32>() => int32;
+    v = #wild_ptr<int8>(0i64) => int32;
+    v = comptime(1i32 + 2i32);
+    v = move(a);
+    // `Result{...}` is the language's ONLY constructor and the only legal operand
+    // of `return`, and it did not parse: the struct-literal path is gated on an
+    // identifier and `Result` is a keyword (D-097).
+    Result<int32>:okr = Result{value: 1i32 };
+    Result<int32>:okr2 = Result{value: 1i32};
+    bool:bad = okr.is_error;
+    // `is_err` tests a `tbb` for ERR without trapping — the one test that is safe
+    // on every value, since branching on ERR otherwise traps.
+    bool:tainted = is_err(1tbb32);
+    // An `Optional` is built by writing the value, and emptied by writing `NIL`
+    // (D-099). There is no constructor to spell: `NIL` is "no value" exactly as
+    // `NULL` is "no pointer", which is the pair the language has always had.
+    // `Some(x)` appeared in a single IR comment and nowhere else — no production,
+    // no keyword, no node, no trace in the prototype.
+    Optional<int32>:someval = 7i32;
+    int32?:noneval = NIL;
+    bool:present = (noneval == NIL);
+    int32:orelse = noneval ?? 0i32;
+    v = #user_macro(a, b);
+
+    Point:made = Point{ x: 1.0f64, y: 2.0f64 };
+    int32[3]:literal = [1i32, 2i32, 3i32];
+    v = spread_into(..^literal);
+
+    v = 255hex + 1010bin + 777oct + 1T0t + 2An;
+    v = 1_000i32;
+    flt64:f = 1.5e10f64;
+    char8:c = 'x';
+    string:s = "escaped \n \t \x41 \u{1F600}";
+    string:r = r"no \n escapes";
+    string:t = `interpolated &{a} and &{b}`;
+    bool:yes = true;
+    bool:no = false;
+    int8->:nul = NULL;
+    tbb32:err = ERR;
+
+    v = dyn_target => dyn Drawable & Printable => int32;
+    // `simd<T, N>` IS THE VECTOR MECHANISM (D-135), and `simd(…)` is the one
+    // builtin-type-keyword-followed-by-a-paren the parser still reads as a vector
+    // constructor. `vec3` is a LIBRARY type now, so `vec3(1.0f64, …)` is an ordinary
+    // call over an ordinary identifier and needs no entry of its own.
+    v = simd(1.0f64, 2.0f64, 3.0f64) => int32;
+
+    // `dim256<Unit>` (D-196): the annotation takes a single unit name, and a
+    // `dim256`-suffixed literal carries its unit as a `<Name>` tail — both
+    // literal forms, integer and fractional.
+    dim256<Knots>:knots = 12.5dim256<Knots>;
+    dim256<Meters>:fathom_floor = 5dim256<Meters>;
+    v = ((knots => tfp256) =>! int32) + ((fathom_floor => tfp256) =>! int32);
+
+    pass v;
+};
+
+func:main = int32(cstring[]:_~argv) { exit 0i32; };
+func:failsafe = int32(Error:_~err) { exit 1i32; };

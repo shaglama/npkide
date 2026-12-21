@@ -1,0 +1,18 @@
+export { FailsafePane, type FailsafePaneProps } from "./FailsafePane.js";
+export { BorrowSwimlanePane, type BorrowSwimlanePaneProps } from "./BorrowSwimlanePane.js";
+export { LimitStudioPane, type LimitStudioPaneProps } from "./LimitStudioPane.js";
+export { Z3CockpitPane, type Z3CockpitPaneProps } from "./Z3CockpitPane.js";
+export { DiffOptLocksPane, type DiffOptLocksPaneProps } from "./DiffOptLocksPane.js";
+export { DebugTrapPane, type DebugTrapPaneProps } from "./DebugTrapPane.js";
+export {
+  OfflineDocsPane,
+  type OfflineDocsExample,
+  type OfflineDocsPaneProps,
+} from "./OfflineDocsPane.js";
+export { SettingsPane, type DoctorEntry, type SettingsPaneProps } from "./SettingsPane.js";
+export {
+  InvertedChatDock,
+  type InvertedChatDockProps,
+  type UiChatMessage,
+  type UiDiffProposal,
+} from "./InvertedChatDock.js";

@@ -1,0 +1,21 @@
+[package]
+name = "nitpickd"
+description = "Unified Nitpick LSP/MCP daemon, Workbench API host, and toolchain doctor CLI (WP-19)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+nitpick-lsp = { path = "../../crates/nitpick-lsp" }
+nitpick-mcp = { path = "../../crates/nitpick-mcp" }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

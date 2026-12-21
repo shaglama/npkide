@@ -1,0 +1,199 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Nitpick",
+  "scopeName": "source.nitpick",
+  "fileTypes": ["npk"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#keywords" },
+    { "include": "#declarations" },
+    { "include": "#identifiers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.nitpick",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.nitpick",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.template.nitpick",
+          "begin": "`",
+          "end": "`",
+          "patterns": [
+            { "name": "constant.character.escape.nitpick", "match": "\\\\." },
+            {
+              "name": "meta.embedded.expression.nitpick",
+              "begin": "&\\{",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.embedded.begin.nitpick" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.embedded.end.nitpick" }
+              },
+              "patterns": [
+                { "include": "#nested-braces" },
+                { "include": "$self" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.nitpick",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.nitpick", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.single.nitpick",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "name": "constant.character.escape.nitpick", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "nested-braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        { "include": "#nested-braces" },
+        { "include": "$self" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "invalid.illegal.prefix-number.nitpick",
+          "match": "\\b0[xXbBoO][0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.hex.nitpick",
+          "match": "\\b[0-9][0-9A-Fa-f_]*hex(?:u8|u16|u32|u64|u128|i8|i16|i32|i64|i128)?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.nitpick",
+          "match": "\\b[01][01_]*bin(?:u8|u16|u32|u64|i8|i16|i32|i64)?\\b"
+        },
+        {
+          "name": "constant.numeric.octal.nitpick",
+          "match": "\\b[0-7][0-7_]*oct(?:u8|u16|u32|u64|i8|i16|i32|i64)?\\b"
+        },
+        {
+          "name": "constant.numeric.ternary.nitpick",
+          "match": "\\b[01T][01T_]*(?:tri|ter|t)\\b"
+        },
+        {
+          "name": "constant.numeric.nonary.nitpick",
+          "match": "\\b[0-4A-D][0-4A-D_]*(?:non|n)\\b"
+        },
+        {
+          "name": "constant.numeric.float.nitpick",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:f32|f64|f128|f256|f512|flt32|flt64|flt128|flt256|flt512)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.nitpick",
+          "match": "\\b[0-9][0-9_]*(?:i8|i16|i32|i64|i128|i256|i512|i1024|i2048|i4096|u8|u16|u32|u64|u128|u256|u512|u1024|u2048|u4096|f32|f64|f128|f256|f512)?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.result.drop.nitpick", "match": "_\\?" },
+        { "name": "keyword.operator.result.raw.nitpick", "match": "_!" },
+        { "name": "keyword.operator.result.discard.nitpick", "match": "_~" },
+        { "name": "keyword.operator.result.relay.nitpick", "match": "_\\^" },
+        { "name": "keyword.operator.borrow.exclusive.nitpick", "match": "\\$\\$m" },
+        { "name": "keyword.operator.borrow.shared.nitpick", "match": "\\$\\$i" },
+        { "name": "keyword.operator.trap.failsafe.nitpick", "match": "!!!|\\?!" },
+        { "name": "keyword.operator.default.nitpick", "match": "\\?\\|" },
+        { "name": "keyword.operator.cast.unchecked.nitpick", "match": "=>!" },
+        { "name": "keyword.operator.cast.widening.nitpick", "match": "=>" },
+        { "name": "keyword.operator.deref.nitpick", "match": "<-" },
+        { "name": "storage.modifier.pointer.fat.nitpick", "match": "->" },
+        { "name": "keyword.operator.address.plain.nitpick", "match": "@" },
+        { "name": "keyword.operator.range.nitpick", "match": "\\.\\.\\.|\\.\\." },
+        { "name": "keyword.operator.comparison.nitpick", "match": "==|!=|<=|>=" },
+        { "name": "keyword.operator.logical.nitpick", "match": "&&|\\|\\|" },
+        { "name": "keyword.operator.assignment.nitpick", "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|=" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "storage.modifier.unsafe.wild.nitpick",
+          "match": "\\b(wild|wildx)\\b"
+        },
+        {
+          "name": "storage.modifier.memory.nitpick",
+          "match": "\\b(fixed|stack|arena|shared_arena|move|nodrop|sealed|opaque|NULL)\\b"
+        },
+        {
+          "name": "constant.language.atomic.nitpick",
+          "match": "\\b(atomic|relaxed|acquire|release|acq_rel|seq_cst)\\b"
+        },
+        {
+          "name": "keyword.control.nitpick",
+          "match": "\\b(if|else|pick|while|when|for|loop|till|then|end|break|continue|pass|fail|relay|return|exit|defer|drop|raw|discard|fall|give|gives|never|fails|is_err)\\b"
+        },
+        {
+          "name": "constant.language.nitpick",
+          "match": "\\b(ERR|NIL|true|false)\\b"
+        },
+        {
+          "name": "keyword.other.verify.nitpick",
+          "match": "\\b(Rules|limit|requires|ensures|invariant|decreases|unbounded|prove|assert_static|old|result|pure|comptime)\\b"
+        },
+        {
+          "name": "keyword.other.concurrency.nitpick",
+          "match": "\\b(async|await|thread|joins|acquires|Mutex|RwLock|Guard|RGuard|Barrier|Channel|CondVar|Future)\\b"
+        },
+        {
+          "name": "keyword.declaration.nitpick",
+          "match": "\\b(mod|use|pub|prot|hidden|func|struct|enum|trait|impl|error|extern|derive|defaults|assoc|macro|inline|noinline|where|with|as|in|is|on|cfg|dyn|Self|any)\\b"
+        },
+        {
+          "name": "support.type.builtin.nitpick",
+          "match": "\\b(bool|char8|char16|char32|string|cstring|unit|buffer|array|range|complex|dim256|fd|gid|pid|tid|uid|fmode|mflags|oflags|trit|tryte|nit|nyte|Handle|OwnedFd|Optional|Result|int8|int16|int32|int64|int128|int256|int512|int1024|int2048|int4096|uint8|uint16|uint32|uint64|uint128|uint256|uint512|uint1024|uint2048|uint4096|flt32|flt64|flt128|flt256|flt512|frac8|frac16|frac32|frac64|tbb8|tbb16|tbb32|tbb64|tbb128|tbb256|tfp32|tfp64|tfp128|tfp256)\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(func|mod|struct|enum|trait|error):([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.nitpick" },
+            "2": { "name": "entity.name.function.nitpick" }
+          }
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.nitpick" }
+          }
+        }
+      ]
+    }
+  }
+}

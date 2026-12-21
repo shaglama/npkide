@@ -1,0 +1,159 @@
+// The forms that clear the `unknown` taint, which the frontend must ACCEPT (D-007).
+//
+// The counterweight to `rejection/taint.npk`. A taint analysis that refused every
+// `.value` read passes every case there, and this one has a specific way to be too
+// strict: it recognises the check by SHAPE, so any spelling it does not know
+// silently fails to clear anything.
+//
+// EVERY CASE HERE IS A FORM A PROGRAMMER ACTUALLY WRITES. The plan asked for that
+// explicitly — "the forms a programmer writes it in rather than one blessed
+// spelling" — because an analysis that recognises only one idiom pushes people
+// toward it, and the idiom it would push away from here is the more readable one.
+
+mod:taint;
+error:E5;
+error:E9;
+
+func:might_fail = int32(bool:c) {
+    if (c) { fail E5; }
+    pass 7i32;
+};
+
+// --- the early exit, which is the common shape --------------------------------------
+//
+// The `then` arm leaves, so it contributes nothing to the merge and what survives is
+// the else path — where the test proved the value is safe. Nothing special is
+// written for this form; it falls out of the branch refinement and the exit rule
+// 0.5.2 already had.
+
+func:early_exit = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    if (r.is_error) { pass 0i32; }
+    pass (r.value);
+};
+
+// --- both arms written out ------------------------------------------------------------
+
+func:else_arm = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    if (r.is_error) { pass 0i32; } else { pass (r.value); }
+};
+
+func:negated_test = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    if (!r.is_error) { pass (r.value); }
+    pass 0i32;
+};
+
+// --- the `pick` form ---------------------------------------------------------------------
+//
+// `.is_error` is a `bool`, so this is a two-armed `pick` that 0.5.4 made
+// exhaustive-checkable — and the arm matching `false` is where the value is safe.
+
+func:pick_form = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    int32:v = 0i32;
+    pick (r.is_error) {
+        (true) { v = 0i32; },
+        (false) { v = r.value; }
+    }
+    pass v;
+};
+
+// --- `raw` and the unwrap operators go through -----------------------------------------
+//
+// They do not read `.value` — they unwrap — so there is nothing here to refuse. That
+// is what an escape hatch is for, and both are explicit and greppable, which is the
+// only property this language asks of one.
+
+func:raw_unwrap = int32(bool:c) {
+    pass (might_fail(c)) ?! E9;
+};
+
+func:relay_propagates = int32(bool:c) {
+    int32:v = relay might_fail(c);
+    pass v;
+};
+
+// --- a checked binding stays checked -------------------------------------------------------
+//
+// The check dominates everything after it, so a second read needs no second test.
+
+func:two_reads_one_check = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    if (r.is_error) { pass 0i32; }
+    int32:a = r.value;
+    int32:b = r.value;
+    pass (a + b);
+};
+
+// --- `.err` on the error road is not tainted (DEF-381, landing 174) -------------------
+//
+// `.err` is read to FIND OUT what went wrong, on the road where `is_error` is known
+// true. OFF that road a zero `Error` would fabricate a success (DEF-381), so the bare
+// `pass (r.err);` -- accepted until (b) -- is now `NITPICK-TAINT-001` in
+// `rejection/taint.npk`. These are the legal forms, symmetric to the `.value` reads
+// above: the error road reached by an `if`, by a `pick` true arm, and by the `else`
+// of a `!is_error` test (the author's ruling (b), relayed `management_7` 2026-10-30).
+
+func:reads_err_if = Error(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    if (r.is_error) { pass (r.err); }
+    pass E5;
+};
+
+func:reads_err_pick = Error(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    pick (r.is_error) {
+        (true)  { pass (r.err); },
+        (false) { pass E5; }
+    }
+};
+
+func:reads_err_else = Error(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    if (!r.is_error) { pass E5; } else { pass (r.err); }
+};
+
+// --- the `pick` form's check leaves the `pick` (DEF-226, landing 110) -----------------
+//
+// The error arm LEAVES (a trap, or the bare `#unreachable();` DEF-225 made a leaver),
+// so every path past the `pick` ran the safe arm, and the read after it is checked --
+// as it is after `if (r.is_error) { !!! Unreachable; }`. The analysis took `must` out
+// of a total `pick` and not `checked` until this landing.
+
+func:pick_leaver_trap = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    pick (r.is_error) {
+        (true) { !!! Unreachable; },
+        (false) { }
+    }
+    pass (r.value);
+};
+
+func:pick_leaver_unreachable = int32(bool:c) never fails {
+    Result<int32>:r = might_fail(c);
+    pick (r.is_error) {
+        (true) { #unreachable(); },
+        (false) { }
+    }
+    pass (r.value);
+};
+
+func:main = int32(cstring[]:_~argv) {
+    exit 0i32;
+};
+
+// THE HANDLER A ROOT OWES (D-013; REACH-003 at 1.5.1b step 1b): this file
+// had a `main` and no `failsafe` from the day it was written, and the reach
+// analysis never asked until the workbench's DEF-5 -- every identity the
+// trap route can hand the handler is named (D-179), `(*)` beneath them.
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (E5) { exit 80i32; }, (E9) { exit 81i32; },
+        (Unreachable) { exit 95i32; }, (HeapOom) { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; }, (WildLeak) { exit 96i32; },
+        (IntOverflow) { exit 93i32; }, (StackExhausted) { exit 99i32; }, (MachineFault) { exit 99i32; }, (DecreasesViolated) { exit 99i32; }, (*) { exit 99i32; }
+    }
+    exit 9i32;
+};

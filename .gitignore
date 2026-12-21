@@ -1,0 +1,13 @@
+target/
+node_modules/
+dist/
+.nitpick/cache/
+.nitpick/state/
+*.sqlite3*
+*.deb
+*.AppImage
+.DS_Store
+*.tsbuildinfo
+release/
+*.vsix
+*.tar.gz

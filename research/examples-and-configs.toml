@@ -1,0 +1,207 @@
+# Model: Neon
+# Date: 2026-12-20
+# File: gemini-workspace/gemini-build/ide/examples-and-configs.toml
+# Valid UTF-8 TOML 1.0 bundle demonstrating:
+#   [ide_config]         -> Complete .nitpick/ide.toml customization reference
+#   [sample_manifest]    -> Forward-compatible nitpick.toml with npkg dependency stubs
+#   [sample_lockfile]    -> nitpick.lock v1 with AST-verified safety capability fingerprints
+#   [harness_connectors] -> Copy-paste external MCP client registrations (codex, agy, muse, claude)
+
+schema_bundle_version = 1
+
+# =============================================================================
+# 1. Complete Layered IDE Configuration Reference (.nitpick/ide.toml)
+# =============================================================================
+[ide_config]
+profile = "formal-strict" # "learner" | "standard" | "formal-strict" | "compiler-hacker"
+
+[ide_config.workbench]
+layout_preset          = "systems-builder" # "learner" | "systems-builder" | "formal-audit"
+keymap_profile         = "vscode"          # "vscode" | "vim" | "helix" | "emacs"
+theme                  = "anvil-dark"      # "anvil-dark" | "anvil-light" | "anvil-high-contrast"
+tint_wild_blocks       = true              # Subtle amber hazard background on `wild` / `wildx` scopes
+show_inlay_result_type = true              # Show implicit Result<T> return wrapper hints
+show_inlay_z3_rlimit   = true              # Show deterministic rlimit cost pill next to functions
+show_borrow_swimlanes  = "on_cursor"       # "always" | "on_cursor" | "errors_only" | "off"
+
+[ide_config.toolchain]
+npkc_path            = "build/npkc"
+npkg_path            = "build/npkg"
+llvm_bin_dir         = "~/.local/llvm-20.1.8/bin"
+z3_path              = "z3"
+nikos_bin_dir        = "~/.local/nikos-2.4.0/bin"
+extra_picky_no_wildx = true
+shadow_debounce_ms   = 180
+
+[ide_config.verify]
+trigger                = "on_save" # "on_type" | "on_save" | "manual"
+tier1_rlimit           = 2000000
+tier1_timeout_ms       = 5000
+tier2_rlimit           = 20000000
+tier2_timeout_ms       = 30000
+z3_deterministic_seeds = ["smt.random_seed=0", "sat.random_seed=0", "lp.dio=false"]
+brittleness_probe_runs = 5
+brittleness_warn_pct   = 70
+auto_check_elide_ready = true
+enabled_obligation_kinds = [
+    "div-zero", "div-min", "overflow", "bounds", "cast-range",
+    "exhaustive", "requires", "ensures", "invariant", "limit",
+    "limit-subsume", "terminate", "stack-depth", "err-exit", "failsafe-post",
+    "prove", "assert-static", "loop-step", "shift-range", "disjoint",
+    "floor-spec", "floor-model",
+]
+
+[ide_config.nikos]
+enabled_on_manual_audit = true
+domain                  = "interval" # "interval" | "octagon" | "apron-pk"
+checkers = [
+    "boa", "dbz", "nullity", "prover", "uva", "sio", "shc",
+    "pcmp", "sound", "fca", "dca", "dfa", "dbg",
+    "taint", "concurrency", "uaf", "uam",
+]
+
+[ide_config.failsafe_pane]
+default_synthesized_exit_code = 65
+group_unconditional_floor     = true
+warn_on_trap_bypassed_defer   = true
+highlight_elided_trap_edges   = true
+
+[ide_config.formatter]
+format_on_save               = true
+max_width                    = 100
+indent_spaces                = 4
+align_struct_field_equals    = false
+stack_contracts_over_columns = 90
+enforce_token_equivalence    = true
+
+[ide_config.docs]
+offline_only             = true
+enable_ollama_embeddings = true
+ollama_embedding_model   = "qwen3-embedding:8b"
+f1_opens_dual_spec_view  = true
+
+# Inverted AI Harness MCP Server (External harnesses use nitpick-ide as a tool)
+[ide_config.mcp_server]
+enabled                  = true
+transport                = "uds_and_loopback_http" # "uds_only" | "uds_and_loopback_http"
+loopback_bind_host       = "127.0.0.1"
+await_reply_max_sec      = 50                      # Safely under Codex CLI's 60s default tool timeout
+require_diff_approval    = true                    # Hard safety invariant: agents never silently overwrite disk
+allow_gated_build_runner = true
+allowed_gated_actions    = ["check", "build", "test", "verify", "nikos", "dual_opt_diff", "fmt_check"]
+
+# Standard Outbound BYO / Local Ollama / ACP v1 Harnesses inside nitpick-ide
+[ide_config.outbound_ai]
+default_local_endpoint       = "http://127.0.0.1:11434"
+local_inline_completion      = "qwen3-coder:30b"
+local_diagnostic_explainer   = "nemotron-3-nano:30b"
+local_fast_triage            = "granite4:3b"
+max_session_spend_usd        = 5.00
+max_consecutive_tool_retries = 3
+redact_secrets_before_egress = true
+
+[[ide_config.outbound_ai.byo_profiles]]
+id          = "grok-4-7"
+kind        = "openai_compatible"
+base_url    = "https://api.x.ai/v1"
+model       = "grok-4.7"
+api_key_env = "XAI_API_KEY"
+
+[[ide_config.outbound_ai.byo_profiles]]
+id          = "gemini-4-api"
+kind        = "gemini_native"
+model       = "gemini-4-pro"
+api_key_env = "GEMINI_API_KEY"
+
+[[ide_config.outbound_ai.acp_agents]]
+id      = "custom-acp-worker"
+command = "nitpick-acp-worker"
+args    = ["--stdio"]
+
+# =============================================================================
+# 2. Forward-Compatible Workspace Manifest Example (nitpick.toml)
+# =============================================================================
+[sample_manifest.project]
+name        = "cmark_npk"
+version     = "0.1.0"
+description = "Pure-Nitpick CommonMark parser with Z3-elided bounds & failsafe audit"
+authors     = ["Randy"]
+target      = "executable"
+
+[sample_manifest.project.capabilities]
+allows-wild       = false
+allows-wildx      = false
+allows-extern     = []
+public-errors-max = 4
+lock-level-range  = [10, 29]
+
+[sample_manifest.build]
+entry     = "src/main.npk"
+output    = "build/cmark_npk"
+opt-level = 0
+debug     = true # Consumed by Stage 2A npkdb-ir-dap and Stage 3A npkc -g DWARF v5
+
+[sample_manifest.toolchain]
+llvm          = "20.1.8"
+triple        = "x86_64-unknown-linux-gnu"
+datalayout    = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+llc-flags     = ["-O0", "-filetype=obj", "-relocation-model=static"]
+llc-opt-flags = ["-O2", "-filetype=obj", "-relocation-model=static"]
+opt-flags     = ["-O2", "-S"]
+lld-flags     = ["-static"]
+
+[sample_manifest.dependencies]
+nitpick-parse = { path = "../nitpick-parse" }
+nitpick-time  = { path = "../nitpick-time", capabilities = { wild = false, wildx = false } }
+# Stubbed future resolvers (validated cleanly by crates/nitpick-pkg):
+nitpick-regex = { version = "0.2.0", registry = "ailp-official", stub_expected = true }
+
+[sample_manifest.verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[sample_manifest.verify.nikos]
+domain = "interval"
+
+# =============================================================================
+# 3. Sample Capability-Audited Package Lockfile (nitpick.lock v1)
+# =============================================================================
+[sample_lockfile]
+lock_version = 1
+root_project = "cmark_npk"
+
+[[sample_lockfile.packages]]
+name                         = "nitpick-parse"
+version                      = "0.3.0"
+source                       = "path+../nitpick-parse"
+tree_sha256                  = "4e9b8a1f3c2d0987654321fedcba9876543210abcdef1234567890abcdef1234"
+uses_wild                    = false
+uses_wildx                   = false
+extern_drivers               = []
+public_errors                = []
+conditional_traps_introduced = ["HeapOom"]
+lock_levels_used             = []
+
+[[sample_lockfile.packages]]
+name                         = "nitpick-time"
+version                      = "0.2.1"
+source                       = "path+../nitpick-time"
+tree_sha256                  = "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+uses_wild                    = false
+uses_wildx                   = false
+extern_drivers               = []
+public_errors                = ["time.EInvalidTzRule"]
+conditional_traps_introduced = ["IntOverflow"]
+lock_levels_used             = []
+
+# =============================================================================
+# 4. External Harness Registration Commands (Inverted MCP Control Plane)
+# =============================================================================
+[harness_connectors]
+codex_cli  = "codex mcp add nitpick-ide -- nitpick-mcp-stdio --workspace ."
+agy_cli    = "agy mcp add nitpick-ide --command nitpick-mcp-stdio --args '--workspace .'"
+muse_cli   = "muse mcp register nitpick-ide --stdio 'nitpick-mcp-stdio --workspace .'"
+claude_cli = "claude mcp add nitpick-ide -- nitpick-mcp-stdio --workspace ."
+grok_cli   = "grok mcp add nitpick-ide --command 'nitpick-mcp-stdio --workspace .'"

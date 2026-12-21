@@ -1,0 +1,24 @@
+// Intentional diagnostic fixture: NITPICK-TYPE-039 (bare unused call without drop/discard)
+mod:err_type_039;
+
+func:helper = int32() never fails {
+    pass 42i32;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    helper();
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

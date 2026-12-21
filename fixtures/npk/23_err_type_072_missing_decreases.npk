@@ -1,0 +1,26 @@
+// Intentional diagnostic fixture: NITPICK-TYPE-072 (while loop missing decreases/unbounded)
+mod:err_type_072;
+
+func:main = int32(cstring[]:_~argv) {
+    int32:i = 0i32;
+    while (i < 5i32) {
+        i += 1i32;
+    }
+    discard(i);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable)       { exit 95i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (WildLeak)          { exit 96i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (IntOverflow)       { exit 65i32; },
+        (DecreasesViolated) { exit 66i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 99i32;
+};

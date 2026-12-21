@@ -1,0 +1,22 @@
+// Lesson 4: Rules<T>, limit<rule>, and Loop decreases
+mod:lesson_04;
+
+Rules<int32>:r_pct = { $ >= 0i32, $ <= 100i32 };
+
+func:main = int32(cstring[]:_~argv) {
+    limit<r_pct> int32:level = 0i32;
+    while (level < 10i32) decreases (10i32 - level) {
+        level += 1i32;
+    }
+    discard(level);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },
+        (IntOverflow, LimitViolated, DecreasesViolated) { exit 65i32; },
+        (*) { exit 1i32; }
+    }
+    exit 1i32;
+};

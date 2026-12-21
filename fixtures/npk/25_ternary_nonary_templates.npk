@@ -1,0 +1,46 @@
+// Lexical showcase: base-suffix literals, balanced ternary/nonary, templates, _?/_!/_~/_^, wild/wildx
+mod:ternary_nonary_templates;
+
+error:EBad;
+
+func:pure_id = int32(int32:x) never fails {
+    pass x;
+};
+
+func:fallible_step = int32(int32:x) {
+    if (x == 0i32) { fail EBad; }
+    pass _^pure_id(x);
+};
+
+func:main = int32(cstring[]:_~argv) {
+    uint8:h = 0FFhexu8;
+    uint8:b = 1010binu8;
+    uint16:o = 755octu16;
+    trit:t = 1T01tri;
+    int32:n = 1A2non => int32;
+    int32:v = _!pure_id(n);
+    _~v;
+    _?pure_id(1i32);
+    string:msg = `vals: h=&{h} b=&{b} o=&{o} t=&{t}`;
+    discard(msg);
+    wild int8->:wp = NULL;
+    discard(wp);
+    wildx int8->:wx = NULL;
+    discard(wx);
+    discard(fallible_step(1i32) ?! EBad);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EBad)           { exit 9i32; },
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

@@ -1,0 +1,545 @@
+#![forbid(unsafe_code)]
+#![deny(missing_debug_implementations)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use nitpick_proto::domain::{
+    DependencySourceReq, FormatConfig, IdeProfile, LayeredIdeConfig, McpServerConfig,
+    McpTransportMode, NitpickManifest, ToolchainConfig, VerifyConfig, VerifyTrigger,
+};
+use nitpick_proto::error::{NitpickProtoError, ProtoResult};
+use nitpick_proto::ports::WorkspaceManifestPort;
+use nitpick_syntax::{SyntaxKind, parse_syntax_tree};
+use toml_edit::DocumentMut;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    Func,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Error,
+    Rules,
+    Extern,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemEntry {
+    pub kind: ItemKind,
+    pub name: String,
+    pub is_pub: bool,
+    pub signature_hash: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemTree {
+    pub module_name: Option<String>,
+    pub items: Vec<ItemEntry>,
+    pub interface_blake3: String,
+}
+
+fn extract_decl_name(text: &str, keyword: &str) -> String {
+    if let Some(pos) = text.find(&format!("{keyword}:")) {
+        let rest = &text[pos + keyword.len() + 1..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '"')
+            .collect();
+        return name.trim_matches('"').to_owned();
+    }
+    if keyword == "Rules" {
+        if let Some(pos) = text.find(">:") {
+            let rest = &text[pos + 2..];
+            return rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+        }
+    }
+    "unknown".to_owned()
+}
+
+pub fn build_item_tree(source: &str) -> ItemTree {
+    let root = parse_syntax_tree(source);
+    let mut module_name: Option<String> = None;
+    let mut items = Vec::new();
+    let mut iface_hasher = blake3::Hasher::new();
+
+    for child in root.children() {
+        let kind = match child.kind() {
+            SyntaxKind::ModDecl => {
+                let name = extract_decl_name(&child.text().to_string(), "mod");
+                module_name = Some(name);
+                continue;
+            }
+            SyntaxKind::FuncDecl => (ItemKind::Func, "func"),
+            SyntaxKind::StructDecl => (ItemKind::Struct, "struct"),
+            SyntaxKind::EnumDecl => (ItemKind::Enum, "enum"),
+            SyntaxKind::TraitDecl => (ItemKind::Trait, "trait"),
+            SyntaxKind::ImplDecl => (ItemKind::Impl, "impl"),
+            SyntaxKind::ErrorDecl => (ItemKind::Error, "error"),
+            SyntaxKind::RulesDecl => (ItemKind::Rules, "Rules"),
+            SyntaxKind::ExternDecl => (ItemKind::Extern, "extern"),
+            _ => continue,
+        };
+        let text = child.text().to_string();
+        let sig_slice = text.split('{').next().unwrap_or(&text).trim();
+        let sig_hash = blake3::hash(sig_slice.as_bytes()).to_hex().to_string();
+        let is_pub = text.trim_start().starts_with("pub ");
+        let name = extract_decl_name(&text, kind.1);
+        iface_hasher.update(sig_slice.as_bytes());
+        iface_hasher.update(b"\n");
+        items.push(ItemEntry {
+            kind: kind.0,
+            name,
+            is_pub,
+            signature_hash: sig_hash,
+            start_byte: child.text_range().start().into(),
+            end_byte: child.text_range().end().into(),
+        });
+    }
+
+    ItemTree {
+        module_name,
+        items,
+        interface_blake3: iface_hasher.finalize().to_hex().to_string(),
+    }
+}
+
+pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
+    let (extra_picky, debounce, trigger, tier1_rlimit) = match profile {
+        IdeProfile::Learner => (false, 500, VerifyTrigger::OnSave, 2_000_000),
+        IdeProfile::Standard => (false, 350, VerifyTrigger::OnSave, 2_000_000),
+        IdeProfile::FormalStrict => (true, 250, VerifyTrigger::OnType, 5_000_000),
+        IdeProfile::CompilerHacker => (false, 180, VerifyTrigger::Manual, 20_000_000),
+    };
+    LayeredIdeConfig {
+        profile,
+        toolchain: ToolchainConfig {
+            npkc_path: None,
+            npkg_path: None,
+            llvm_bin_dir: None,
+            z3_path: None,
+            nikos_bin_dir: None,
+            extra_picky_no_wildx: extra_picky,
+            shadow_debounce_ms: debounce,
+        },
+        verify: VerifyConfig {
+            trigger,
+            tier1_rlimit,
+            tier1_timeout_ms: 5_000,
+            tier2_rlimit: 20_000_000,
+            tier2_timeout_ms: 30_000,
+        },
+        formatter: FormatConfig {
+            format_on_save: true,
+            max_width: 100,
+            indent_spaces: 4,
+        },
+        mcp_server: McpServerConfig {
+            enabled: true,
+            transport: McpTransportMode::UdsAndLoopbackHttp,
+            await_reply_max_sec: 50,
+            require_diff_approval: true,
+        },
+    }
+}
+
+fn parse_profile_str(raw: &str) -> IdeProfile {
+    match raw {
+        "learner" => IdeProfile::Learner,
+        "formal-strict" => IdeProfile::FormalStrict,
+        "compiler-hacker" => IdeProfile::CompilerHacker,
+        _ => IdeProfile::Standard,
+    }
+}
+
+fn parse_trigger_str(raw: &str) -> VerifyTrigger {
+    match raw {
+        "on_type" => VerifyTrigger::OnType,
+        "manual" => VerifyTrigger::Manual,
+        _ => VerifyTrigger::OnSave,
+    }
+}
+
+fn parse_transport_str(raw: &str) -> McpTransportMode {
+    match raw {
+        "uds_only" => McpTransportMode::UdsOnly,
+        _ => McpTransportMode::UdsAndLoopbackHttp,
+    }
+}
+
+fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
+    if let Some(p) = value.get("profile").and_then(toml::Value::as_str) {
+        let new_profile = parse_profile_str(p);
+        *cfg = profile_defaults(new_profile);
+    }
+    if let Some(tc) = value.get("toolchain").and_then(toml::Value::as_table) {
+        if let Some(v) = tc.get("npkc_path").and_then(toml::Value::as_str) {
+            cfg.toolchain.npkc_path = Some(v.to_owned());
+        }
+        if let Some(v) = tc.get("npkg_path").and_then(toml::Value::as_str) {
+            cfg.toolchain.npkg_path = Some(v.to_owned());
+        }
+        if let Some(v) = tc.get("llvm_bin_dir").and_then(toml::Value::as_str) {
+            cfg.toolchain.llvm_bin_dir = Some(v.to_owned());
+        }
+        if let Some(v) = tc.get("z3_path").and_then(toml::Value::as_str) {
+            cfg.toolchain.z3_path = Some(v.to_owned());
+        }
+        if let Some(v) = tc.get("nikos_bin_dir").and_then(toml::Value::as_str) {
+            cfg.toolchain.nikos_bin_dir = Some(v.to_owned());
+        }
+        if let Some(v) = tc.get("extra_picky_no_wildx").and_then(toml::Value::as_bool) {
+            cfg.toolchain.extra_picky_no_wildx = v;
+        }
+        if let Some(v) = tc.get("shadow_debounce_ms").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u32::try_from(v) {
+                cfg.toolchain.shadow_debounce_ms = u;
+            }
+        }
+    }
+    if let Some(vf) = value.get("verify").and_then(toml::Value::as_table) {
+        if let Some(v) = vf.get("trigger").and_then(toml::Value::as_str) {
+            cfg.verify.trigger = parse_trigger_str(v);
+        }
+        if let Some(v) = vf.get("tier1_rlimit").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u64::try_from(v) {
+                cfg.verify.tier1_rlimit = u;
+            }
+        }
+        if let Some(v) = vf.get("tier1_timeout_ms").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u64::try_from(v) {
+                cfg.verify.tier1_timeout_ms = u;
+            }
+        }
+        if let Some(v) = vf.get("tier2_rlimit").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u64::try_from(v) {
+                cfg.verify.tier2_rlimit = u;
+            }
+        }
+        if let Some(v) = vf.get("tier2_timeout_ms").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u64::try_from(v) {
+                cfg.verify.tier2_timeout_ms = u;
+            }
+        }
+    }
+    if let Some(fm) = value.get("formatter").and_then(toml::Value::as_table) {
+        if let Some(v) = fm.get("format_on_save").and_then(toml::Value::as_bool) {
+            cfg.formatter.format_on_save = v;
+        }
+        if let Some(v) = fm.get("max_width").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u32::try_from(v) {
+                cfg.formatter.max_width = u;
+            }
+        }
+        if let Some(v) = fm.get("indent_spaces").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u32::try_from(v) {
+                cfg.formatter.indent_spaces = u;
+            }
+        }
+    }
+    if let Some(mc) = value.get("mcp_server").and_then(toml::Value::as_table) {
+        if let Some(v) = mc.get("enabled").and_then(toml::Value::as_bool) {
+            cfg.mcp_server.enabled = v;
+        }
+        if let Some(v) = mc.get("transport").and_then(toml::Value::as_str) {
+            cfg.mcp_server.transport = parse_transport_str(v);
+        }
+        if let Some(v) = mc.get("await_reply_max_sec").and_then(toml::Value::as_integer) {
+            if let Ok(u) = u32::try_from(v) {
+                cfg.mcp_server.await_reply_max_sec = u;
+            }
+        }
+        if let Some(v) = mc
+            .get("require_diff_approval")
+            .and_then(toml::Value::as_bool)
+        {
+            cfg.mcp_server.require_diff_approval = v;
+        }
+    }
+}
+
+fn merge_toml_edit_table(target: &mut toml_edit::Table, patch: &toml_edit::Table) {
+    for (k, v) in patch.iter() {
+        if let Some(patch_tbl) = v.as_table() {
+            if let Some(existing_tbl) = target.get_mut(k).and_then(toml_edit::Item::as_table_mut) {
+                merge_toml_edit_table(existing_tbl, patch_tbl);
+                continue;
+            }
+        }
+        if let Some(existing) = target.get_mut(k) {
+            // Preserve leading/trailing decor comments when replacing scalar values
+            if let (Some(old_val), Some(new_val)) = (existing.as_value(), v.as_value()) {
+                let mut cloned = new_val.clone();
+                *cloned.decor_mut() = old_val.decor().clone();
+                *existing = toml_edit::Item::Value(cloned);
+                continue;
+            }
+        }
+        target.insert(k, v.clone());
+    }
+}
+
+fn user_global_config_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|base| base.join("nitpick-ide").join("config.toml"))
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkspaceManifestService;
+
+impl WorkspaceManifestService {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl WorkspaceManifestPort for WorkspaceManifestService {
+    async fn load_manifest(&self, manifest_path: &str) -> ProtoResult<NitpickManifest> {
+        let text = fs::read_to_string(manifest_path).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to read manifest {manifest_path}: {e}"),
+        })?;
+        let doc: toml::Value = toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("invalid TOML in {manifest_path}: {e}"),
+        })?;
+        let project = doc.get("project").and_then(toml::Value::as_table);
+        let build = doc.get("build").and_then(toml::Value::as_table);
+        let caps = project
+            .and_then(|p| p.get("capabilities"))
+            .and_then(toml::Value::as_table);
+
+        let project_name = project
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("unnamed")
+            .to_owned();
+        let version = project
+            .and_then(|p| p.get("version"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("0.1.0")
+            .to_owned();
+        let entry_rel_path = build
+            .and_then(|b| b.get("entry"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("src/main.npk")
+            .to_owned();
+        let output_rel_path = build
+            .and_then(|b| b.get("output"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("build/out")
+            .to_owned();
+        let allows_wild = caps
+            .and_then(|c| c.get("allows-wild"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let allows_wildx = caps
+            .and_then(|c| c.get("allows-wildx"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+
+        let mut dependencies = BTreeMap::new();
+        if let Some(deps) = doc.get("dependencies").and_then(toml::Value::as_table) {
+            for (name, spec) in deps {
+                if let Some(tbl) = spec.as_table() {
+                    if let Some(path) = tbl.get("path").and_then(toml::Value::as_str) {
+                        dependencies.insert(
+                            name.clone(),
+                            DependencySourceReq::Path {
+                                path: path.to_owned(),
+                            },
+                        );
+                    } else if let Some(git) = tbl.get("git").and_then(toml::Value::as_str) {
+                        let rev = tbl
+                            .get("rev")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        dependencies.insert(
+                            name.clone(),
+                            DependencySourceReq::GitStub {
+                                url: git.to_owned(),
+                                rev_sha1: rev,
+                            },
+                        );
+                    } else if let Some(ver) = tbl.get("version").and_then(toml::Value::as_str) {
+                        let reg = tbl
+                            .get("registry")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("ailp-official")
+                            .to_owned();
+                        dependencies.insert(
+                            name.clone(),
+                            DependencySourceReq::RegistryStub {
+                                version: ver.to_owned(),
+                                registry: reg,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(NitpickManifest {
+            project_name,
+            version,
+            entry_rel_path,
+            output_rel_path,
+            allows_wild,
+            allows_wildx,
+            dependencies,
+        })
+    }
+
+    async fn load_ide_config(&self, workspace_root: &str) -> ProtoResult<LayeredIdeConfig> {
+        let mut cfg = profile_defaults(IdeProfile::Standard);
+
+        if let Some(global_path) = user_global_config_path() {
+            if global_path.is_file() {
+                let text = fs::read_to_string(&global_path).map_err(|e| {
+                    NitpickProtoError::StorageOrIo {
+                        detail: format!("failed to read {}: {e}", global_path.display()),
+                    }
+                })?;
+                let parsed: toml::Value =
+                    toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
+                        detail: format!("invalid TOML in {}: {e}", global_path.display()),
+                    })?;
+                apply_toml_layer(&mut cfg, &parsed);
+            }
+        }
+
+        let ws_cfg_path = Path::new(workspace_root).join(".nitpick").join("ide.toml");
+        if ws_cfg_path.is_file() {
+            let text =
+                fs::read_to_string(&ws_cfg_path).map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: format!("failed to read {}: {e}", ws_cfg_path.display()),
+                })?;
+            let parsed: toml::Value =
+                toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: format!("invalid TOML in {}: {e}", ws_cfg_path.display()),
+                })?;
+            apply_toml_layer(&mut cfg, &parsed);
+        }
+
+        Ok(cfg)
+    }
+
+    async fn save_ide_config_patch(
+        &self,
+        workspace_root: &str,
+        toml_patch: &str,
+    ) -> ProtoResult<LayeredIdeConfig> {
+        let patch_doc: DocumentMut =
+            toml_patch
+                .parse()
+                .map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: format!("invalid TOML patch: {e}"),
+                })?;
+        let ws_dir = Path::new(workspace_root).join(".nitpick");
+        let ws_cfg_path = ws_dir.join("ide.toml");
+        fs::create_dir_all(&ws_dir).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to create {}: {e}", ws_dir.display()),
+        })?;
+
+        let existing_text = if ws_cfg_path.is_file() {
+            fs::read_to_string(&ws_cfg_path).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("failed to read {}: {e}", ws_cfg_path.display()),
+            })?
+        } else {
+            String::new()
+        };
+        let mut doc: DocumentMut =
+            existing_text
+                .parse()
+                .map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: format!("invalid existing TOML in {}: {e}", ws_cfg_path.display()),
+                })?;
+
+        merge_toml_edit_table(doc.as_table_mut(), patch_doc.as_table());
+        fs::write(&ws_cfg_path, doc.to_string()).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to write {}: {e}", ws_cfg_path.display()),
+        })?;
+
+        self.load_ide_config(workspace_root).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_item_tree_from_pump_ctrl() -> ProtoResult<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("npk")
+            .join("03_pump_ctrl.npk");
+        let src = fs::read_to_string(path).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let tree = build_item_tree(&src);
+        assert_eq!(tree.module_name.as_deref(), Some("pump_ctrl"));
+        assert!(tree.items.iter().any(|i| i.kind == ItemKind::Struct && i.name == "PumpState"));
+        assert!(tree.items.iter().any(|i| i.kind == ItemKind::Func && i.name == "compute_step_flow"));
+        assert!(tree.items.iter().any(|i| i.kind == ItemKind::Func && i.name == "failsafe"));
+        // Editing whitespace inside a function body does NOT change interface hash
+        let edited = src.replace("st.ticks += 1i64;", "st.ticks +=   1i64;");
+        assert_eq!(tree.interface_blake3, build_item_tree(&edited).interface_blake3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loads_real_nitpick_toml() -> ProtoResult<()> {
+        let svc = WorkspaceManifestService::new();
+        let manifest = svc
+            .load_manifest("/home/randy/Workspace/REPOS/nitpick/nitpick.toml")
+            .await?;
+        assert_eq!(manifest.project_name, "npkc");
+        assert_eq!(manifest.entry_rel_path, "src/npkc.npk");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn save_ide_config_patch_preserves_comments() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let cfg_dir = dir.path().join(".nitpick");
+        fs::create_dir_all(&cfg_dir).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let original = "# Team header comment\nprofile = \"standard\"\n\n[toolchain]\n# Keep this note\nshadow_debounce_ms = 350\n";
+        fs::write(cfg_dir.join("ide.toml"), original).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+
+        let svc = WorkspaceManifestService::new();
+        let updated = svc
+            .save_ide_config_patch(
+                &dir.path().display().to_string(),
+                "[toolchain]\nshadow_debounce_ms = 180\n",
+            )
+            .await?;
+        assert_eq!(updated.toolchain.shadow_debounce_ms, 180);
+        let written = fs::read_to_string(cfg_dir.join("ide.toml")).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+        assert!(written.contains("# Team header comment"));
+        assert!(written.contains("# Keep this note"));
+        Ok(())
+    }
+}

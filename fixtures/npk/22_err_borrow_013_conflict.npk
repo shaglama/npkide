@@ -1,0 +1,25 @@
+// Intentional diagnostic fixture: BORROW-013 (overlapping exclusive borrow and read)
+mod:err_borrow_013;
+
+func:main = int32(cstring[]:_~argv) {
+    int32:buf = 10i32;
+    int32->:w = $$m buf;
+    int32:snap = buf;
+    discard(snap);
+    <-w = 20i32;
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (BorrowOverlap)  { exit 67i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

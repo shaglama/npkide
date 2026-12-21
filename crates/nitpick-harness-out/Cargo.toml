@@ -1,0 +1,19 @@
+[package]
+name = "nitpick-harness-out"
+description = "Outbound local Ollama client, BYO API dispatch, secret redactor, and USD/token spend circuit breaker (WP-31, WP-32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

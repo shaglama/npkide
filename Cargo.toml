@@ -1,0 +1,76 @@
+# Model: Neon
+# Date: 2026-12-20
+# Target: Workspace root Cargo.toml (WP-00 Phase-0 Seed)
+# Zero-Collision Rule: Uses glob workspace members ("crates/*", "bins/*") and centralized
+# [workspace.dependencies] so parallel Tracks A-E add their assigned crates without editing
+# this root Cargo.toml after v0.1.0-contracts is tagged.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/*",
+    "bins/*",
+]
+
+[workspace.package]
+version      = "0.0.1"
+edition      = "2021"
+rust-version = "1.82"
+license      = "Apache-2.0"
+authors      = ["Alternative Intelligence Liberation Platform (AILP)"]
+repository   = "https://github.com/shaglama/npkide"
+
+[workspace.lints.rust]
+unsafe_code            = "forbid"
+unreachable_pub        = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all                    = { level = "warn", priority = -1 }
+unwrap_used            = "deny"
+expect_used            = "warn"
+panic                  = "deny"
+todo                   = "deny"
+unimplemented          = "deny"
+dbg_macro              = "deny"
+
+[workspace.dependencies]
+# Internal Phase-0 contract & testkit crates
+nitpick-proto   = { path = "crates/nitpick-proto" }
+nitpick-testkit = { path = "crates/nitpick-testkit" }
+
+# Serialization & configuration (comment-preserving TOML)
+serde           = { version = "1.0.215", features = ["derive"] }
+serde_json      = { version = "1.0.133", features = ["preserve_order"] }
+toml            = "0.8.19"
+toml_edit       = { version = "0.22.22", features = ["serde"] }
+
+# Async runtime, traits, HTTP/SSE/UDS transports (MCP 2026-07-28 + LSP + Workbench IPC)
+async-trait     = "0.1.83"
+tokio           = { version = "1.42.0", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "process", "sync", "time", "fs", "signal"] }
+futures-core    = "0.3.31"
+bytes           = "1.9.0"
+axum            = { version = "0.7.9", features = ["http1", "json", "tokio"] }
+tower           = "0.5.1"
+
+# Incremental CST, Salsa query DB & LSP 3.17 wire types
+rowan           = "0.15.15"
+salsa           = "0.18.0"
+lsp-types       = "0.97.0"
+lsp-server      = "0.7.7"
+tree-sitter     = "0.24.4"
+
+# Content-addressed caching, cryptographic digests & embedded SQLite FTS5/WAL
+blake3          = "1.5.5"
+sha2            = "0.10.8"
+subtle          = "2.6.1"
+hex             = "0.4.3"
+rusqlite        = { version = "0.32.1", features = ["bundled", "functions", "backup"] }
+
+# Diagnostics, logging & deterministic testing
+thiserror       = "2.0.6"
+tracing         = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
+tempfile        = "3.14.0"
+similar         = "2.6.0"
+proptest        = "1.5.0"

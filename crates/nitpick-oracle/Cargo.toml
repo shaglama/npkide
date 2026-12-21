@@ -1,0 +1,22 @@
+[package]
+name = "nitpick-oracle"
+description = "Isolated shadow-dir runner and exact output parser for self-hosted npkc (WP-13)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+nitpick-testkit = { workspace = true }

@@ -1,0 +1,86 @@
+mod:pump_ctrl;
+
+error:ESensorOffline;
+error:ECavitation;
+
+// Valid on struct fields because vacant value (0i32) satisfies 0 <= $ <= 100
+Rules<int32>:r_duty_pct = { $ >= 0i32, $ <= 100i32 };
+
+// Parameter-only rule: excludes 0i32 (would trigger NITPICK-TYPE-077 on a struct field!)
+Rules<int32>:r_nonzero_div = { $ >= 1i32, $ <= 1000i32 };
+
+// Narrower rule that mathematically implies r_duty_pct (proved via Z3 `limit-subsume`)
+Rules<int32>:r_cruise_pct = { $ >= 20i32, $ <= 80i32 };
+
+pub struct:PumpState = {
+    limit<r_duty_pct> int32:duty;
+    int64:ticks;
+    sealed bool:armed;
+};
+
+pub func:compute_step_flow = int32(
+    $$i PumpState:st,
+    limit<r_nonzero_div> int32:divisor
+) never fails
+    ensures result >= 0i32
+    ensures result <= 100i32
+{
+    // Both `div-zero` and `div-min` are discharged by Z3 because `divisor in [1, 1000]`!
+    pass (st.duty / divisor);
+};
+
+pub func:ramp_to_cruise = NIL(
+    $$m PumpState:st,
+    limit<r_cruise_pct> int32:target
+) never fails {
+    // Write site check `limit<r_duty_pct>` is elided under `--elide` via `limit-subsume`!
+    st.duty = target;
+    while (st.ticks < 10i64) decreases (10i64 - st.ticks) {
+        st.ticks += 1i64;
+    }
+    pass NIL;
+};
+
+func:poll_hardware = int32(int32:raw_code) {
+    if (raw_code < 0i32) {
+        fail ESensorOffline;
+    }
+    pass raw_code;
+};
+
+pub func:main = int32(cstring[]:argv) {
+    discard(argv);
+    PumpState:pump = PumpState { duty: 0i32, ticks: 0i64, armed: true };
+
+    Result<int32>:reading = poll_hardware(1T01tri => int32);
+    if (reading.is_error) {
+        // Taint-safe handling (`NITPICK-TAINT-001` compliant)
+        pick (reading.err) {
+            (ESensorOffline) { !!! ECavitation; }
+            (*) { exit(2i32); }
+        }
+    }
+
+    // Precedence note: parens around `?!` required if combined with `+`
+    _?ramp_to_cruise($$m pump, 50i32);
+    fixed int32:flow = _!compute_step_flow($$i pump, 5i32);
+    discard(flow);
+    pass 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) {
+            exit(70i32);
+        }
+        (IntOverflow, LimitViolated, DecreasesViolated, EnsuresViolated, CastRange) {
+            exit(65i32);
+        }
+        (pump_ctrl.ECavitation) {
+            exit(66i32);
+        }
+        (*) {
+            exit(1i32);
+        }
+    }
+};

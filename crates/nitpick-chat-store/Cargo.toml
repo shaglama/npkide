@@ -1,0 +1,21 @@
+[package]
+name = "nitpick-chat-store"
+description = "Durable SQLite-WAL multi-agent chat ledger and MRTR reply waiter (WP-27)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+async-trait = { workspace = true }
+rusqlite = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

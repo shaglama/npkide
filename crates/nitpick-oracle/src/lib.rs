@@ -1,0 +1,518 @@
+#![forbid(unsafe_code)]
+#![deny(missing_debug_implementations)]
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use async_trait::async_trait;
+use nitpick_proto::domain::{
+    CompilerDiagnostic, LineColRange, NpkcAnalysisBundle, ShadowWorkspaceSnapshot,
+    SmtObligationKind, SmtRowRecord,
+};
+use nitpick_proto::error::{NitpickProtoError, ProtoResult};
+use nitpick_proto::ports::CompilerOraclePort;
+
+const DEFAULT_NPKC_FALLBACK: &str = "/home/randy/Workspace/REPOS/nitpick/build/npkc";
+
+pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
+    let p = Path::new(rel_path);
+    if rel_path.is_empty() || p.is_absolute() {
+        return Err(NitpickProtoError::UnsafePath {
+            path: rel_path.to_owned(),
+        });
+    }
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(NitpickProtoError::UnsafePath {
+                    path: rel_path.to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn discover_npkc(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = configured {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(env_p) = env::var_os("NPKC") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let fb = Path::new(DEFAULT_NPKC_FALLBACK);
+    if fb.is_file() {
+        return Some(fb.to_path_buf());
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("npkc");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Parses real `npkc` stderr format captured in Q2-npkc-shadow.md:
+/// `<CODE> <path>:<line>:<col>: <message>`
+pub fn parse_stderr_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
+    let mut diags = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("NITPICK-") {
+            continue;
+        }
+        let Some((code, rest)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        let Some((loc, message)) = rest.split_once(": ") else {
+            continue;
+        };
+        let parts: Vec<&str> = loc.rsplitn(3, ':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let col = parts[0].parse::<u32>().unwrap_or(1);
+        let line_no = parts[1].parse::<u32>().unwrap_or(1);
+        let rel_path = parts[2].to_owned();
+        diags.push(CompilerDiagnostic {
+            code: code.to_owned(),
+            severity: "error".to_owned(),
+            message: message.to_owned(),
+            rel_path,
+            range: LineColRange {
+                start_line: line_no,
+                start_col: col,
+                end_line: line_no,
+                end_col: col.saturating_add(1),
+            },
+        });
+    }
+    diags
+}
+
+/// Parses real `npkc --reach <file>` format captured in Q2-npkc-shadow.md:
+/// skips the header line and parses `<scope>: <Err1> <Err2> ...`
+pub fn parse_reach_file(content: &str) -> Vec<String> {
+    let mut arms = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("the identities ") {
+            continue;
+        }
+        let Some((scope, list)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let scope = scope.trim();
+        for err in list.split_whitespace() {
+            if scope == "bare" {
+                arms.push(err.to_owned());
+            } else {
+                arms.push(format!("{scope}.{err}"));
+            }
+        }
+    }
+    arms
+}
+
+fn parse_smt_kind(raw: &str) -> Option<SmtObligationKind> {
+    let quoted = format!("\"{raw}\"");
+    serde_json::from_str(&quoted).ok()
+}
+
+fn parse_smt2_line_numbers(smt_dir: &Path) -> BTreeMap<(String, u32), u32> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(smt_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("smt2") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            // `; o2 failsafe-post <sha256> 13:28`
+            if let Some(rest) = line.strip_prefix("; o") {
+                let cols: Vec<&str> = rest.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    if let Ok(row_k) = cols[0].parse::<u32>() {
+                        if let Some((ln_str, _)) = cols[3].split_once(':') {
+                            if let Ok(ln) = ln_str.parse::<u32>() {
+                                map.insert((stem.clone(), row_k), ln);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Parses real `npkc --obligations DIR` (`rows.txt` 12 TSV columns + `.smt2` comment lines).
+pub fn parse_obligations_dir(smt_dir: &Path) -> Vec<SmtRowRecord> {
+    let rows_path = smt_dir.join("rows.txt");
+    let Ok(content) = fs::read_to_string(rows_path) else {
+        return Vec::new();
+    };
+    let line_map = parse_smt2_line_numbers(smt_dir);
+    let mut out = Vec::new();
+
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let file_index = cols[0].to_owned();
+        let row_k = cols[1].parse::<u32>().unwrap_or(0);
+        let Some(kind) = parse_smt_kind(cols[2]) else {
+            continue;
+        };
+        let hash64 = cols[3].to_owned();
+        let encoded = cols[4] != "c";
+        let tier = cols[4].parse::<u8>().unwrap_or(0);
+        let symbol = cols[5].to_owned();
+        let site_line = line_map.get(&(file_index.clone(), row_k)).copied().unwrap_or(1);
+        let smt2_path = format!("{file_index}.smt2");
+        out.push(SmtRowRecord {
+            file_index,
+            row_k,
+            kind,
+            hash64,
+            encoded,
+            symbol,
+            site_line,
+            tier,
+            smt2_path,
+        });
+    }
+    out
+}
+
+fn copy_npk_tree(src: &Path, dst: &Path) -> ProtoResult<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| NitpickProtoError::StorageOrIo {
+        detail: format!("failed to create shadow dir {}: {e}", dst.display()),
+    })?;
+    let entries = fs::read_dir(src).map_err(|e| NitpickProtoError::StorageOrIo {
+        detail: format!("failed to read {}: {e}", src.display()),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(name, ".git" | "target" | "build" | "node_modules" | ".nitpick") {
+            continue;
+        }
+        let target = dst.join(name);
+        if path.is_dir() {
+            copy_npk_tree(&path, &target)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("npk") {
+            fs::copy(&path, &target).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("failed to stage {}: {e}", path.display()),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct NpkcOracle {
+    npkc_path: Option<PathBuf>,
+    entry_rel_path: String,
+    include_obligations: bool,
+}
+
+impl NpkcOracle {
+    pub fn new(entry_rel_path: impl Into<String>) -> Self {
+        Self {
+            npkc_path: discover_npkc(None),
+            entry_rel_path: entry_rel_path.into(),
+            include_obligations: false,
+        }
+    }
+
+    pub fn with_npkc_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.npkc_path = Some(path.into());
+        self
+    }
+
+    pub fn with_obligations(mut self, enabled: bool) -> Self {
+        self.include_obligations = enabled;
+        self
+    }
+
+    /// Runs `npkc` inside a private temporary shadow directory (never mutating user files).
+    pub fn run_sync(
+        &self,
+        snapshot: &ShadowWorkspaceSnapshot,
+        with_obligations: bool,
+    ) -> ProtoResult<NpkcAnalysisBundle> {
+        let npkc = self
+            .npkc_path
+            .as_deref()
+            .filter(|p| p.is_file())
+            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+                detail: "npkc binary not found (set NPKC or build nitpick)".to_owned(),
+            })?;
+
+        validate_safe_rel_path(&self.entry_rel_path)?;
+        for rel in snapshot.unsaved_buffers.keys() {
+            validate_safe_rel_path(rel)?;
+        }
+
+        let tmp = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to create shadow dir: {e}"),
+        })?;
+        let ws_root = Path::new(&snapshot.workspace_root);
+        copy_npk_tree(ws_root, tmp.path())?;
+
+        for (rel, content) in &snapshot.unsaved_buffers {
+            let dst = tmp.path().join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: e.to_string(),
+                })?;
+            }
+            fs::write(&dst, content).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("failed to overlay buffer {rel}: {e}"),
+            })?;
+        }
+
+        let entry_path = tmp.path().join(&self.entry_rel_path);
+        let ll_path = tmp.path().join("out.ll");
+        let reach_path = tmp.path().join("reach.txt");
+        let refs_path = tmp.path().join("refs.txt");
+        let smt_dir = tmp.path().join("smt");
+
+        let mut cmd = Command::new(npkc);
+        cmd.arg(&entry_path)
+            .arg("-o")
+            .arg(&ll_path)
+            .arg("--reach")
+            .arg(&reach_path)
+            .arg("--dump-refs")
+            .arg(&refs_path);
+        if with_obligations {
+            fs::create_dir_all(&smt_dir).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?;
+            cmd.arg("--obligations").arg(&smt_dir);
+        }
+        if snapshot.extra_picky_no_wildx {
+            cmd.arg("--extra-picky=no-wildx");
+        }
+
+        let output = cmd.output().map_err(|e| NitpickProtoError::OracleExecFailed {
+            detail: format!("failed to spawn {}: {e}", npkc.display()),
+        })?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diagnostics = parse_stderr_diagnostics(&stderr);
+        let reach_arms = fs::read_to_string(&reach_path)
+            .map(|c| parse_reach_file(&c))
+            .unwrap_or_default();
+        let raw_escape_refs = fs::read_to_string(&refs_path).unwrap_or_default();
+        let smt_rows = if with_obligations {
+            parse_obligations_dir(&smt_dir)
+        } else {
+            Vec::new()
+        };
+
+        Ok(NpkcAnalysisBundle {
+            clean_exit: output.status.success(),
+            diagnostics,
+            reach_arms,
+            raw_escape_refs,
+            smt_rows,
+            emitted_ll_path: if ll_path.is_file() {
+                Some(ll_path.display().to_string())
+            } else {
+                None
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl CompilerOraclePort for NpkcOracle {
+    async fn run_npkc_analysis(
+        &self,
+        snapshot: &ShadowWorkspaceSnapshot,
+    ) -> ProtoResult<NpkcAnalysisBundle> {
+        let this = self.clone();
+        let snap = snapshot.clone();
+        tokio::task::spawn_blocking(move || this.run_sync(&snap, this.include_obligations))
+            .await
+            .map_err(|e| NitpickProtoError::OracleExecFailed {
+                detail: format!("oracle task panicked: {e}"),
+            })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_stderr_and_reach_samples() {
+        let stderr = "NITPICK-REACH-002 reach_err2.npk:10:5: `failsafe` does not name `reach_err2.EBoom`\n";
+        let diags = parse_stderr_diagnostics(stderr);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "NITPICK-REACH-002");
+        assert_eq!(diags[0].range.start_line, 10);
+        assert_eq!(diags[0].range.start_col, 5);
+
+        let reach = "the identities `failsafe` must name (D-179):\nhello: E9\nbare: Unreachable HeapOom\n";
+        let arms = parse_reach_file(reach);
+        assert_eq!(arms, vec!["hello.E9", "Unreachable", "HeapOom"]);
+    }
+
+    #[test]
+    fn rejects_parent_traversal_paths() {
+        assert!(matches!(
+            validate_safe_rel_path("../secret.npk"),
+            Err(NitpickProtoError::UnsafePath { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn real_npkc_runs_cleanly_in_shadow_dir_with_unsaved_overlays() -> ProtoResult<()> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("npk");
+
+        let hello_src = fs::read_to_string(fixtures.join("01_hello.npk")).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+        fs::write(dir.path().join("hello.npk"), &hello_src).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+
+        let oracle = NpkcOracle::new("hello.npk");
+        let ok_bundle = oracle
+            .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                workspace_root: dir.path().display().to_string(),
+                unsaved_buffers: BTreeMap::new(),
+                extra_picky_no_wildx: false,
+            })
+            .await?;
+        assert!(ok_bundle.clean_exit);
+        assert!(ok_bundle.reach_arms.contains(&"Unreachable".to_owned()));
+        assert!(ok_bundle.reach_arms.contains(&"hello.E9".to_owned()));
+
+        // Overlay unsaved broken buffer; disk file must remain untouched (AT-04)
+        let bad_src = fs::read_to_string(fixtures.join("16_err_lex_003_hex_prefix.npk")).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+        let mut unsaved = BTreeMap::new();
+        unsaved.insert("hello.npk".to_owned(), bad_src);
+        let bad_bundle = oracle
+            .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                workspace_root: dir.path().display().to_string(),
+                unsaved_buffers: unsaved,
+                extra_picky_no_wildx: false,
+            })
+            .await?;
+        assert!(!bad_bundle.clean_exit);
+        assert!(bad_bundle.diagnostics.iter().any(|d| d.code == "NITPICK-LEX-003"));
+        let disk_after = fs::read_to_string(dir.path().join("hello.npk")).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+        assert_eq!(disk_after, hello_src);
+
+        // Verify NITPICK-REACH-002 detection (filename matches `mod:err_reach_002;` per D-248)
+        let reach_src = fs::read_to_string(fixtures.join("17_err_reach_002_missing_arm.npk")).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+        let reach_oracle = NpkcOracle::new("err_reach_002.npk");
+        let mut unsaved2 = BTreeMap::new();
+        unsaved2.insert("err_reach_002.npk".to_owned(), reach_src);
+        let reach_bundle = reach_oracle
+            .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                workspace_root: dir.path().display().to_string(),
+                unsaved_buffers: unsaved2,
+                extra_picky_no_wildx: false,
+            })
+            .await?;
+        assert!(
+            reach_bundle.diagnostics.iter().any(|d| d.code == "NITPICK-REACH-002"),
+            "got diagnostics: {:?}",
+            reach_bundle.diagnostics
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_npkc_parses_obligations_rows_and_smt2_lines() -> ProtoResult<()> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let src_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("npk")
+            .join("12_divz_literal.npk");
+        fs::copy(src_path, dir.path().join("divz_literal.npk")).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            }
+        })?;
+        let oracle = NpkcOracle::new("divz_literal.npk").with_obligations(true);
+        let bundle = oracle
+            .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                workspace_root: dir.path().display().to_string(),
+                unsaved_buffers: BTreeMap::new(),
+                extra_picky_no_wildx: false,
+            })
+            .await?;
+        assert!(bundle.clean_exit, "got diagnostics: {:?}", bundle.diagnostics);
+        assert!(!bundle.smt_rows.is_empty());
+        assert!(bundle.smt_rows.iter().any(|r| r.site_line > 1));
+        Ok(())
+    }
+}

@@ -1,0 +1,43 @@
+[package]
+name = "nitpick-mcp"
+description = "Zero-trust loopback MCP 2026-07-28 + 2025-11-25 server and Workbench UI API (WP-25, WP-28, WP-29)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../nitpick-syntax" }
+nitpick-fmt = { path = "../nitpick-fmt" }
+nitpick-hir = { path = "../nitpick-hir" }
+nitpick-pkg = { path = "../nitpick-pkg" }
+nitpick-oracle = { path = "../nitpick-oracle" }
+nitpick-failsafe = { path = "../nitpick-failsafe" }
+nitpick-borrow = { path = "../nitpick-borrow" }
+nitpick-limits = { path = "../nitpick-limits" }
+nitpick-z3 = { path = "../nitpick-z3" }
+nitpick-nikos = { path = "../nitpick-nikos" }
+nitpick-diffopt = { path = "../nitpick-diffopt" }
+nitpick-docs-index = { path = "../nitpick-docs-index" }
+nitpick-wb-ipc = { path = "../nitpick-wb-ipc" }
+nitpick-chat-store = { path = "../nitpick-chat-store" }
+nitpick-harness-out = { path = "../nitpick-harness-out" }
+axum = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

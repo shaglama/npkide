@@ -1,0 +1,22 @@
+[package]
+name = "nitpick-failsafe"
+description = "REACH-001..004 failsafe reachability DAG builder, defer-hazard detector, and arm synthesizer (WP-14)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../nitpick-syntax" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+nitpick-oracle = { path = "../nitpick-oracle" }
+tempfile = { workspace = true }
+tokio = { workspace = true }

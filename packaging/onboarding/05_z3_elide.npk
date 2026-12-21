@@ -1,0 +1,23 @@
+// Lesson 5: Discharging Z3 Obligations (div-zero elided under --elide)
+mod:lesson_05;
+
+Rules<int32>:r_pos = { $ >= 1i32, $ <= 100i32 };
+
+func:safe_div = int32(int32:a, limit<r_pos> int32:b) never fails {
+    pass a / b;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    fixed int32:q = _!safe_div(100i32, 4i32);
+    discard(q);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },
+        (LimitViolated, DivByZero, DivOverflow) { exit 65i32; },
+        (*) { exit 1i32; }
+    }
+    exit 1i32;
+};

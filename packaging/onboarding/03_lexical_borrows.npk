@@ -1,0 +1,23 @@
+// Lesson 3: Lexical Second-Class Borrows ($$i shared, $$m exclusive)
+mod:lesson_03;
+
+func:bump = NIL($$m int32:x) never fails {
+    x += 1i32;
+    pass NIL;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    int32:counter = 0i32;
+    _?bump($$m counter);
+    discard(counter);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },
+        (IntOverflow) { exit 65i32; },
+        (*) { exit 1i32; }
+    }
+    exit 1i32;
+};

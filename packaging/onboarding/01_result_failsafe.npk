@@ -1,0 +1,27 @@
+// Lesson 1: First Result<T> & Exhaustive failsafe (D-179)
+mod:lesson_01;
+
+error:EBadInput;
+
+func:double_positive = int32(int32:x) {
+    if (x <= 0i32) {
+        fail EBadInput;
+    }
+    pass x * 2i32;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    int32:v = double_positive(21i32) ?! EBadInput;
+    discard(v);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },
+        (IntOverflow) { exit 65i32; },
+        (lesson_01.EBadInput) { exit 66i32; },
+        (*) { exit 1i32; }
+    }
+    exit 1i32;
+};
