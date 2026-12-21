@@ -12,7 +12,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::PackageResolverPort;
-use nitpick_syntax::{lex, SyntaxKind};
+use nitpick_syntax::{int_literal, lex, SyntaxKind};
 use sha2::{Digest, Sha256};
 
 const MAX_SCAN_DEPTH: usize = 24;
@@ -56,27 +56,18 @@ fn scan_directory_npk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) ->
 }
 
 fn parse_u16_level(text: &str) -> Option<u16> {
-    let cleaned = text.replace('_', "");
-    let digits_end = cleaned
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(cleaned.len());
-    cleaned[..digits_end].parse::<u16>().ok()
+    // Read the literal as the compiler does (`0FFhex` is 255, `0T0t` is -3):
+    // `nitpick_syntax::int_literal` is the workspace's one reader of values.
+    let value = int_literal(text)?.value;
+    u16::try_from(value).ok()
 }
 
 fn divisor_is_nonzero_literal(text: &str, kind: SyntaxKind) -> bool {
     match kind {
-        SyntaxKind::IntLit => {
-            let cleaned = text.replace('_', "");
-            for marker in ["hex", "bin", "oct", "tri", "ter", "non"] {
-                if let Some(pos) = cleaned.find(marker) {
-                    return cleaned[..pos].chars().any(|c| c != '0');
-                }
-            }
-            let end = cleaned
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(cleaned.len());
-            cleaned[..end].chars().any(|c| c != '0')
-        }
+        // By value, through the workspace's one literal reader: a balanced
+        // literal with a leading zero (`0T0t` is -3, `0A0n` is -9) is a
+        // nonzero divisor, and a literal the compiler refuses proves nothing.
+        SyntaxKind::IntLit => int_literal(text).is_some_and(|lit| lit.value != 0),
         SyntaxKind::FloatLit => {
             let cleaned = text.replace('_', "");
             let end = cleaned
@@ -519,6 +510,58 @@ mod tests {
         let encoded = serialize_lock_v1(&lock)?;
         let decoded = parse_lock_v1(&encoded)?;
         assert_eq!(decoded, lock);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn balanced_and_hex_literals_are_read_by_value() -> ProtoResult<()> {
+        let write_dep =
+            |dir: &std::path::Path, name: &str, body: &str| -> ProtoResult<std::path::PathBuf> {
+                let dep_dir = dir.join(name);
+                fs::create_dir_all(&dep_dir).map_err(|e| NitpickProtoError::StorageOrIo {
+                    detail: e.to_string(),
+                })?;
+                fs::write(dep_dir.join("lib.npk"), body).map_err(|e| {
+                    NitpickProtoError::StorageOrIo {
+                        detail: e.to_string(),
+                    }
+                })?;
+                Ok(dep_dir)
+            };
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        // 0T0t is -3 and 0A0n is -9: neither division can trap.
+        // 0FFhex is 255, so the lock level is 255, not 0.
+        let dep = write_dep(
+            dir.path(),
+            "balanced_lib",
+            "mod:balanced_lib;\nfunc:f = int32(int32:x) acquires 0FFhex {\n    int32:a = x / 0T0t;\n    int32:b = x % 0A0n;\n    pass a + b;\n};\n",
+        )?;
+        let (_, blast) = analyze_package_dir(&dep)?;
+        assert!(
+            !blast
+                .added_conditional_traps
+                .contains(&SystemFailsafeError::DivByZero),
+            "nonzero balanced divisors must not add DivByZero: {blast:?}"
+        );
+        assert!(
+            blast.lock_levels_used.contains(&255),
+            "0FFhex level must read as 255: {blast:?}"
+        );
+        // Control: a literal zero divisor still introduces the trap.
+        let zero_dep = write_dep(
+            dir.path(),
+            "zero_lib",
+            "mod:zero_lib;\nfunc:g = int32(int32:x) {\n    pass x / 0i32;\n};\n",
+        )?;
+        let (_, zero_blast) = analyze_package_dir(&zero_dep)?;
+        assert!(
+            zero_blast
+                .added_conditional_traps
+                .contains(&SystemFailsafeError::DivByZero),
+            "zero divisor must add DivByZero: {zero_blast:?}"
+        );
         Ok(())
     }
 }

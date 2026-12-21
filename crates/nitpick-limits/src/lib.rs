@@ -8,7 +8,7 @@ use nitpick_proto::domain::{
     CompilerDiagnostic, LimitWorkspaceReport, LineColRange, LosslessCstHandle, NpkcAnalysisBundle,
     RuleAnalysis,
 };
-use nitpick_proto::error::ProtoResult;
+use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::LimitRulePort;
 use nitpick_syntax::{declared_func_name, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind};
 
@@ -1058,11 +1058,15 @@ impl LimitRulePort for LimitRuleAnalyzer {
         sub_rule: &str,
         super_rule: &str,
     ) -> ProtoResult<Option<String>> {
-        let (Some(&sub), Some(&sup)) = (
-            self.known_intervals.get(sub_rule),
-            self.known_intervals.get(super_rule),
-        ) else {
-            return Ok(Some("unknown_rule".to_owned()));
+        let Some(&sub) = self.known_intervals.get(sub_rule) else {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!("unknown rule: {sub_rule}"),
+            });
+        };
+        let Some(&sup) = self.known_intervals.get(super_rule) else {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!("unknown rule: {super_rule}"),
+            });
         };
         // Vacuously empty interval subsumes everything.
         if let (Some(lo), Some(hi)) = (sub.min, sub.max) {
@@ -1076,26 +1080,15 @@ impl LimitRulePort for LimitRuleAnalyzer {
             .or_else(|| self.known_target_types.get(super_rule))
             .map_or("i32", |t| type_literal_suffix(t));
 
-        if let Err(cex) = sub.subsumed_by(sup) {
-            // Confirm `cex` itself satisfies `sub_rule` (e.g., if `sub` has parity
-            // or `$ != cex`, probe nearby values in `sub` outside `sup`).
-            if eval_rule_value(&self.known_clauses, sub_rule, cex) != Some(false) {
-                return Ok(Some(format!("{cex}{sfx}")));
-            }
-            for delta in 1..=32i128 {
-                for cand in [cex.saturating_sub(delta), cex.saturating_add(delta)] {
-                    if eval_rule_value(&self.known_clauses, sub_rule, cand) == Some(true)
-                        && eval_rule_value(&self.known_clauses, super_rule, cand) == Some(false)
-                    {
-                        return Ok(Some(format!("{cand}{sfx}")));
-                    }
-                }
-            }
-            return Ok(Some(format!("{cex}{sfx}")));
-        }
-
-        // Interval hull is subsumed; verify non-interval clauses (`$ != k`,
-        // `$ % m == r`, transitive `limit<...>`) on candidate test points.
+        // A counterexample is only ever a value verified against both
+        // rules. The interval hulls alone cannot name one: a clause of
+        // `sub` (`$ != k`, `$ % m == r`) may exclude the hull witness, and
+        // reporting it anyway would accuse `super_rule` with a value that
+        // is not in `sub_rule` at all.
+        let verified = |v: i128| {
+            eval_rule_value(&self.known_clauses, sub_rule, v) == Some(true)
+                && eval_rule_value(&self.known_clauses, super_rule, v) == Some(false)
+        };
         let mut candidates: Vec<i128> = vec![0, -1, 1];
         for bound in [sub.min, sub.max, sup.min, sup.max].into_iter().flatten() {
             candidates.push(bound);
@@ -1103,17 +1096,66 @@ impl LimitRulePort for LimitRuleAnalyzer {
             candidates.push(bound.saturating_add(1));
         }
         self.collect_excluded_points(super_rule, &mut BTreeSet::new(), &mut candidates);
-        let sweep_start = sub.min.unwrap_or(-32).max(-1000);
-        let sweep_end = sub.max.map_or(sweep_start.saturating_add(64), |hi| {
-            hi.min(sweep_start.saturating_add(64))
-        });
-        for v in sweep_start..=sweep_end {
-            candidates.push(v);
+        // Every value satisfying `sub_rule` lies in its interval hull, so a
+        // hull narrow enough to search whole decides the question. A wider
+        // or open hull is searched at its start, as before.
+        let hull_decided = match (sub.min, sub.max) {
+            (Some(lo), Some(hi)) if hi - lo <= 100_000 => {
+                candidates.extend(lo..=hi);
+                true
+            }
+            _ => {
+                let sweep_start = sub.min.unwrap_or(-32).max(-1000);
+                let sweep_end = sub.max.map_or(sweep_start.saturating_add(64), |hi| {
+                    hi.min(sweep_start.saturating_add(64))
+                });
+                candidates.extend(sweep_start..=sweep_end);
+                false
+            }
+        };
+
+        if let Err(cex) = sub.subsumed_by(sup) {
+            // The hulls disagree. Confirm the hull witness itself, probe
+            // nearby values, then the shared candidates. When the hull was
+            // searched whole, finding nothing proves subsumption; when it
+            // was not, the honest answer is that it cannot be decided.
+            if verified(cex) {
+                return Ok(Some(format!("{cex}{sfx}")));
+            }
+            self.collect_excluded_points(sub_rule, &mut BTreeSet::new(), &mut candidates);
+            for delta in 1..=32i128 {
+                candidates.push(cex.saturating_sub(delta));
+                candidates.push(cex.saturating_add(delta));
+            }
+            if !hull_decided {
+                if let Some(lo) = sub.min {
+                    candidates.extend(lo..=lo.saturating_add(8192));
+                }
+                if let Some(hi) = sub.max {
+                    candidates.extend(hi.saturating_sub(8192)..=hi);
+                }
+                candidates.extend(cex.saturating_sub(8192)..=cex.saturating_add(8192));
+            }
+            for v in candidates {
+                if verified(v) {
+                    return Ok(Some(format!("{v}{sfx}")));
+                }
+            }
+            if hull_decided {
+                return Ok(None);
+            }
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!(
+                    "cannot decide whether {sub_rule} is subsumed by {super_rule}: no verified counterexample in the searched values"
+                ),
+            });
         }
+
+        // Interval hull is subsumed; verify non-interval clauses
+        // (`$ != k`, `$ % m == r`, transitive `limit<...>`) on the
+        // candidate test points.
         for v in candidates {
-            if eval_rule_value(&self.known_clauses, sub_rule, v) == Some(true)
-                && eval_rule_value(&self.known_clauses, super_rule, v) == Some(false)
-            {
+            if verified(v) {
                 return Ok(Some(format!("{v}{sfx}")));
             }
         }
@@ -1423,6 +1465,48 @@ func:main = int32() {
         assert_eq!(
             rep.unbounded_or_missing_decreases[0].code,
             "NITPICK-TYPE-072"
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn subsumption_reports_only_verified_counterexamples() -> ProtoResult<()> {
+        // `sub` is exactly {5}: it is subsumed by [0, 5], and the hull
+        // witness 6 (excluded by `$ != 6i32`) must never be reported.
+        let src = "Rules<int32>:r_sub = { $ >= 5i32, $ <= 6i32, $ != 6i32 };\nRules<int32>:r_sup = { $ >= 0i32, $ <= 5i32 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        assert_eq!(
+            analyzer.check_rule_subsumption("r_sub", "r_sup").await?,
+            None
+        );
+        // The reported witness must satisfy `sub`: against [0, 5] the
+        // multiples of 100 in [0, 1000] refute subsumption (the bound
+        // 1000 is found first), never the hull witness 6, which `sub`
+        // excludes (`6 % 100 != 0`).
+        let src = "Rules<int32>:r_sub = { $ >= 0i32, $ <= 1000i32, $ % 100i32 == 0i32 };\nRules<int32>:r_sup = { $ >= 0i32, $ <= 5i32 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        assert_eq!(
+            analyzer
+                .check_rule_subsumption("r_sub", "r_sup")
+                .await?
+                .as_deref(),
+            Some("1000i32")
+        );
+        // A sparse witness far from every bound is found as well: 99991 is
+        // the only multiple of 99991 in [5, 100000], and `super` excludes it.
+        let src = "Rules<int32>:r_sub = { $ >= 5i32, $ <= 100000i32 };\nRules<int32>:r_sup = { $ >= 0i32, $ <= 100000i32, $ % 99991i32 != 0i32 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        assert_eq!(
+            analyzer
+                .check_rule_subsumption("r_sub", "r_sup")
+                .await?
+                .as_deref(),
+            Some("99991i32")
+        );
+        // An unknown rule is an error, never a fabricated counterexample.
+        let missing = analyzer.check_rule_subsumption("r_missing", "r_sup").await;
+        assert!(
+            matches!(&missing, Err(e) if e.to_string().contains("r_missing")),
+            "{missing:?}"
         );
         Ok(())
     }
