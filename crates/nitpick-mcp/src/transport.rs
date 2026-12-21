@@ -32,15 +32,26 @@ use nitpick_z3::Z3VerifierService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{validate_mcp_header_parity, verify_bearer_constant_time, verify_origin_allowed};
+use crate::auth::{
+    generate_ephemeral_token_hex, validate_mcp_header_parity, verify_bearer_constant_time,
+    verify_origin_allowed, verify_token_constant_time,
+};
 use crate::tools::{
     dispatch_tool_call, get_prompt, list_prompts_payload, list_resources_payload,
     list_tools_payload, read_resource,
 };
 
+/// Header the workbench UI sends its token in. Deliberately not the MCP
+/// bearer: an MCP client must not be able to approve its own diffs.
+pub const UI_TOKEN_HEADER: &str = "x-nitpick-ui-token";
+
 #[derive(Clone)]
 pub struct AppState {
     pub bearer_token: String,
+    /// Token for `/api/workbench/*`, injected into the served `index.html`.
+    /// Separate from the MCP bearer so a connected agent cannot approve its
+    /// own proposals or write files through the unauthenticated UI routes.
+    pub ui_token: String,
     pub ui_dist: Option<PathBuf>,
     pub syntax: Arc<SyntaxEngine>,
     pub formatter: Arc<NitpickFormatter>,
@@ -85,8 +96,22 @@ impl AppState {
             }
         }
         let chat = SqliteChatStore::open_file(&chat_db).map_err(|e| e.to_string())?;
+        // `NITPICKD_UI_TOKEN` pins the token (local development against the
+        // Vite dev server, which serves its own index page); otherwise a
+        // fresh random one per daemon start.
+        let ui_token = match std::env::var("NITPICKD_UI_TOKEN") {
+            Ok(pinned) if !pinned.is_empty() => pinned,
+            _ => {
+                let mut token = generate_ephemeral_token_hex().map_err(|e| e.to_string())?;
+                if token == bearer_token {
+                    token = generate_ephemeral_token_hex().map_err(|e| e.to_string())?;
+                }
+                token
+            }
+        };
         Ok(Self {
             bearer_token,
+            ui_token,
             ui_dist,
             syntax: Arc::new(SyntaxEngine::new()),
             formatter: Arc::new(NitpickFormatter::new()),
@@ -102,10 +127,29 @@ impl AppState {
     }
 }
 
+async fn require_ui_token(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let presented = req
+        .headers()
+        .get(UI_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if !verify_token_constant_time(presented, &state.ui_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized: missing or wrong workbench token" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: AppState) -> Router {
     let mut app = Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405));
     if state.ui_dist.is_some() {
-        app = app
+        let api = Router::new()
             .route("/api/workbench/doctor", get(api_doctor))
             .route("/api/workbench/files", get(api_list_files))
             .route(
@@ -135,7 +179,11 @@ pub fn build_router(state: AppState) -> Router {
                 get(api_config_get).post(api_config_post),
             )
             .route("/api/workbench/ollama", get(api_ollama_models))
-            .fallback(handle_static_ui);
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_ui_token,
+            ));
+        app = app.merge(api).fallback(handle_static_ui);
     }
     app.layer(axum::middleware::from_fn(loopback_only))
         .with_state(state)
@@ -256,24 +304,43 @@ async fn handle_mcp_post(
 
 // --- Local Workbench UI HTTP API (consumed by apps/nitpick-ide & browser preview) ---
 
-async fn api_doctor() -> Json<Value> {
-    tokio::task::spawn_blocking(tool_report)
-        .await
-        .unwrap_or_else(|_| Json(json!({})))
+async fn api_doctor() -> Response {
+    match tokio::task::spawn_blocking(tool_report).await {
+        Ok(report) => report.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("doctor report failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
-fn tool_report() -> Json<Value> {
-    let check_cmd = |bin: &str, args: &[&str]| match std::process::Command::new(bin)
-        .args(args)
-        .output()
-    {
-        Ok(o) => json!({
+/// One bounded version probe for the workbench doctor report.
+fn probe_bounded(bin: &str, args: &[&str]) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (bin, args): (String, Vec<String>) = (
+        bin.to_owned(),
+        args.iter().map(|a| (*a).to_owned()).collect(),
+    );
+    std::thread::spawn(move || {
+        let _ = tx.send(std::process::Command::new(bin).args(args).output());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(o)) => json!({
             "found": true,
             "ok": o.status.success(),
             "detail": String::from_utf8_lossy(if !o.stdout.is_empty() { &o.stdout } else { &o.stderr }).lines().next().unwrap_or("").trim().to_owned()
         }),
-        Err(_) => json!({ "found": false, "ok": false, "detail": "not found" }),
-    };
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!({ "found": false, "ok": false, "detail": "not found" })
+        }
+        Ok(Err(e)) => json!({ "found": true, "ok": false, "detail": e.to_string() }),
+        Err(_) => json!({ "found": true, "ok": false, "detail": "probe timed out after 5s" }),
+    }
+}
+
+fn tool_report() -> Json<Value> {
+    let check_cmd = probe_bounded;
     let npkc_found = nitpick_oracle::discover_npkc(None);
     let dap = nitpick_dap::launcher::discover_lldb_dap();
     let runtime = nitpick_diffopt::discover_runtime();
@@ -292,6 +359,13 @@ fn tool_report() -> Json<Value> {
 }
 
 fn collect_ws_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
+    collect_ws_files_at(root, cur, out, 0);
+}
+
+fn collect_ws_files_at(root: &Path, cur: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 24 || out.len() >= 4000 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(cur) else {
         return;
     };
@@ -308,7 +382,7 @@ fn collect_ws_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
             continue;
         };
         if kind.is_dir() {
-            collect_ws_files(root, &p, out);
+            collect_ws_files_at(root, &p, out, depth + 1);
         } else if kind.is_file()
             && matches!(
                 p.extension().and_then(|s| s.to_str()),
@@ -358,6 +432,16 @@ struct WriteFileReq {
 }
 
 async fn api_write_file(State(state): State<AppState>, Json(req): Json<WriteFileReq>) -> Response {
+    // A disk save must name the base it was made against (empty string for a
+    // new file); without it there is no way to notice overwriting someone
+    // else's on-disk change.
+    if req.save_to_disk && req.expected_base_sha256.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "expectedBaseSha256 is required to save to disk" })),
+        )
+            .into_response();
+    }
     let sha = nitpick_wb_ipc::sha256_hex(&req.content);
     let result = if req.save_to_disk {
         state.wb.save_file(
@@ -484,22 +568,43 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
     });
     let uri = format!("file:///{}", req.rel_path);
     let analyzer = FailsafeGraphAnalyzer::with_source(&uri, &req.content);
-    let failsafe = error
-        .is_none()
-        .then(|| analyzer.compute_failsafe_dag(&bundle, None).ok())
-        .flatten();
+    // Section failures are reported per section: a null pane must mean
+    // "nothing to show", never "this analyzer broke".
+    let mut section_errors = serde_json::Map::new();
+    let failsafe = if error.is_none() {
+        match analyzer.compute_failsafe_dag(&bundle, None) {
+            Ok(dag) => Some(dag),
+            Err(e) => {
+                section_errors.insert("failsafe".to_owned(), json!(e.to_string()));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let arm_edits = failsafe
         .as_ref()
         .and_then(|dag| analyzer.synthesize_failsafe_arms(dag, 65).ok())
         .unwrap_or_default();
     let target_fn = req.fn_name.as_deref().unwrap_or("main");
-    let borrows = BorrowAnalyzer::with_source(&req.content)
-        .compute_borrow_swimlanes(&bundle, &req.rel_path, target_fn)
-        .ok();
-    let limits = LimitRuleAnalyzer::new()
-        .analyze_rules(&cst, &bundle)
-        .await
-        .ok();
+    let borrows = match BorrowAnalyzer::with_source(&req.content).compute_borrow_swimlanes(
+        &bundle,
+        &req.rel_path,
+        target_fn,
+    ) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            section_errors.insert("borrows".to_owned(), json!(e.to_string()));
+            None
+        }
+    };
+    let limits = match LimitRuleAnalyzer::new().analyze_rules(&cst, &bundle).await {
+        Ok(r) => Some(r),
+        Err(e) => {
+            section_errors.insert("limits".to_owned(), json!(e.to_string()));
+            None
+        }
+    };
 
     let proof_status = if verify && bundle.clean_exit {
         match state
@@ -537,23 +642,27 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         }
     }
 
-    let pkg_graph = if let Ok(manifest) = state
-        .manifest
-        .load_manifest(
-            &state
-                .wb
-                .workspace_root()
-                .join("nitpick.toml")
-                .display()
-                .to_string(),
-        )
-        .await
-    {
-        state
-            .pkg
-            .resolve_workspace(&manifest, None, true)
+    // A missing nitpick.toml simply means no package graph; a manifest that
+    // fails to *parse* is a section error worth naming.
+    let manifest_path = state.wb.workspace_root().join("nitpick.toml");
+    let pkg_graph = if manifest_path.is_file() {
+        match state
+            .manifest
+            .load_manifest(&manifest_path.display().to_string())
             .await
-            .ok()
+        {
+            Ok(manifest) => match state.pkg.resolve_workspace(&manifest, None, true).await {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    section_errors.insert("packageGraph".to_owned(), json!(e.to_string()));
+                    None
+                }
+            },
+            Err(e) => {
+                section_errors.insert("packageGraph".to_owned(), json!(e.to_string()));
+                None
+            }
+        }
     } else {
         None
     };
@@ -561,6 +670,7 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
     let result = json!({
         "cleanExit": bundle.clean_exit,
         "analysisError": error,
+        "sectionErrors": Value::Object(section_errors),
         "armEdits": arm_edits,
         "diagnostics": all_diagnostics,
         "semanticTokens": semantic_tokens,
@@ -834,13 +944,15 @@ async fn api_config_post(
     }
 }
 
-async fn api_ollama_models(State(state): State<AppState>) -> Json<Value> {
-    let models = state
-        .outbound
-        .list_local_ollama_models()
-        .await
-        .unwrap_or_default();
-    Json(json!({ "models": models }))
+async fn api_ollama_models(State(state): State<AppState>) -> Response {
+    match state.outbound.list_local_ollama_models().await {
+        Ok(models) => Json(json!({ "models": models, "reachable": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("Ollama unreachable: {e}"), "models": [], "reachable": false })),
+        )
+            .into_response(),
+    }
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -881,6 +993,31 @@ async fn handle_static_ui(State(state): State<AppState>, uri: Uri) -> Response {
     match fs::read(&candidate) {
         Ok(bytes) => {
             let ct = content_type_for(&candidate);
+            if candidate.file_name().is_some_and(|n| n == "index.html") {
+                // The workbench token rides in a meta tag; the page must not
+                // be cached, or a restarted daemon's token would never reach
+                // an already-open browser.
+                let html = String::from_utf8_lossy(&bytes);
+                let meta = format!(
+                    "<meta name=\"nitpick-ui-token\" content=\"{}\">",
+                    state.ui_token
+                );
+                let served = if let Some(at) = html.find("<head>") {
+                    let mut out = String::with_capacity(html.len() + meta.len());
+                    out.push_str(&html[..at + "<head>".len()]);
+                    out.push_str(&meta);
+                    out.push_str(&html[at + "<head>".len()..]);
+                    out
+                } else {
+                    format!("{meta}{html}")
+                };
+                return (
+                    StatusCode::OK,
+                    [("content-type", ct), ("cache-control", "no-store")],
+                    served,
+                )
+                    .into_response();
+            }
             (StatusCode::OK, [("content-type", ct)], bytes).into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),

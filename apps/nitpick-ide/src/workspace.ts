@@ -14,6 +14,14 @@ export function changed(doc: Document) {
   return doc.model.getAlternativeVersionId() !== doc.savedVersion;
 }
 
+/** Disposes a model after the current commit: the editor still bound to it
+ *  saves its view state from the model during cleanup. */
+function deferDispose(model: monaco.editor.ITextModel) {
+  window.setTimeout(() => {
+    if (!model.isDisposed()) model.dispose();
+  }, 0);
+}
+
 export function useWorkspace(status: (message: string) => void, invalidate: () => void) {
   // Retain undo history and the original disk hash with each draft. Clean files
   // can be read afresh when revisited, so large projects don't fill memory.
@@ -77,10 +85,13 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
           invalidate();
           monaco.editor.setModelMarkers(model, "nitpickd", []);
           updateDrafts();
-          status("Unsaved changes");
+          // Undoing back to the saved version is not an unsaved change.
+          status(changed(next) ? "Unsaved changes" : "Ready");
         });
+        const replaced = doc;
         documents.current.set(path, next);
         doc = next;
+        if (replaced && replaced !== previous) deferDispose(replaced.model);
       }
       invalidate();
       if (previous && !previous.model.isDisposed()) {
@@ -88,7 +99,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       }
       if (previous && previous !== doc && (previous.path === path || !changed(previous))) {
         if (previous.path !== path) documents.current.delete(previous.path);
-        previous.model.dispose();
+        deferDispose(previous.model);
       }
       current.current = doc;
       setActive(doc);
@@ -143,6 +154,19 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     [invalidate, status, updateDrafts],
   );
 
+  /** Re-reads the workspace file list; agents and other tools create files too. */
+  const refreshFiles = useCallback(async () => {
+    const result = await fetchFiles();
+    if (!result) return;
+    setFiles((previous) => {
+      const merged = [...new Set([...result.files, ...documents.current.keys()])].sort();
+      return previous.length === merged.length &&
+        previous.every((path, i) => path === merged[i])
+        ? previous
+        : merged;
+    });
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     void fetchFiles().then((result) => {
@@ -171,17 +195,20 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         else void save();
       }
     }
+    const onFocus = () => void refreshFiles();
+    window.addEventListener("focus", onFocus);
     window.addEventListener("beforeunload", beforeUnload);
     window.addEventListener("keydown", keydown, true);
     return () => {
       mounted = false;
       ++loading.current;
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("beforeunload", beforeUnload);
       window.removeEventListener("keydown", keydown, true);
       documents.current.forEach((d) => d.model.dispose());
       documents.current.clear();
     };
-  }, [open, save, status]);
+  }, [open, save, status, refreshFiles]);
 
-  return { active, files, drafts, online, saving, open, save, dialog, setDialog };
+  return { active, files, drafts, online, saving, open, save, dialog, setDialog, refreshFiles };
 }

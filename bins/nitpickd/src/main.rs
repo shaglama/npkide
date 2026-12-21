@@ -34,6 +34,18 @@ struct DoctorReport {
     tools: Vec<ToolProbe>,
 }
 
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn find_on_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
@@ -45,9 +57,17 @@ fn find_on_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+/// Runs a version probe with a deadline: one hung tool must not hang the
+/// whole doctor report.
 fn probe_version(path: &Path, args: &[&str]) -> (bool, Option<String>) {
-    let Ok(output) = Command::new(path).args(args).output() else {
-        return (false, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned_path = path.to_owned();
+    let owned_args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    std::thread::spawn(move || {
+        let _ = tx.send(Command::new(owned_path).args(owned_args).output());
+    });
+    let Ok(Ok(output)) = rx.recv_timeout(std::time::Duration::from_secs(5)) else {
+        return (false, Some("probe timed out after 5s".to_owned()));
     };
     let ok = output.status.success();
     let combined = if !output.stdout.is_empty() {
@@ -101,7 +121,15 @@ fn probe_tool(
     let (found, working, path_str, version) = match found_path {
         Some(p) => {
             if version_args.is_empty() {
-                (true, true, Some(p.display().to_string()), None)
+                // No safe no-op invocation is known for this tool; the
+                // executable bit is the least a "working" claim can mean.
+                let runnable = is_executable(&p);
+                (
+                    true,
+                    runnable,
+                    Some(p.display().to_string()),
+                    (!runnable).then(|| "found but not executable".to_owned()),
+                )
             } else {
                 let (ok, ver) = probe_version(&p, version_args);
                 (true, ok, Some(p.display().to_string()), ver)
@@ -246,10 +274,12 @@ async fn run_http_server(
         .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let endpoint = format!("http://{local_addr}/mcp");
-    let token = generate_ephemeral_token_hex();
+    let token = generate_ephemeral_token_hex().map_err(|e| e.to_string())?;
+    // Build the state before publishing the session: a failed build must not
+    // leave a live token and an endpoint pointing at a dead listener.
+    let state = AppState::build(workspace.clone(), token.clone(), ui_dist)?;
     let (session_path, token_path) =
         write_session_and_token_files(&workspace, &endpoint, &token).map_err(|e| e.to_string())?;
-    let state = AppState::build(workspace.clone(), token, ui_dist)?;
     let router = build_router(state);
 
     println!("nitpickd {VERSION} listening on http://{local_addr}");

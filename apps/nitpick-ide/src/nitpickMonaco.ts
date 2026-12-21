@@ -12,8 +12,23 @@ import "monaco-editor/editor/contrib/suggest/browser/suggestController.js";
 import "monaco-editor/editor/contrib/contextmenu/browser/contextmenu.js";
 import "monaco-editor/editor/contrib/clipboard/browser/clipboard.js";
 import "monaco-editor/editor/contrib/tokenization/browser/tokenization.js";
+import "monaco-editor/editor/contrib/format/browser/formatActions.js";
+import "monaco-editor/editor/contrib/codeAction/browser/codeActionContributions.js";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
+import { formatCode, type AnalyzePayload } from "./apiClient.js";
 import { ALL_170_KEYWORDS, NITPICK_MONARCH } from "./nitpickMonarch.js";
+
+type Quickfix = AnalyzePayload["quickfixes"][number];
+
+let publishedFixes: { model: monaco.editor.ITextModel; fixes: readonly Quickfix[] } | null = null;
+
+/** The quickfixes Ctrl+. offers for a model, from its latest analysis. */
+export function publishQuickfixes(
+  model: monaco.editor.ITextModel | null,
+  fixes: readonly Quickfix[] = [],
+): void {
+  publishedFixes = model ? { model, fixes } : null;
+}
 
 let registered = false;
 
@@ -63,6 +78,63 @@ export function ensureNitpickMonacoRegistered(): void {
   monaco.languages.setMonarchTokensProvider(
     "nitpick",
     NITPICK_MONARCH as monaco.languages.IMonarchLanguage,
+  );
+
+  // Format Document (Shift+Alt+F) runs the same npkfmt as the toolbar.
+  monaco.languages.registerDocumentFormattingEditProvider("nitpick", {
+    async provideDocumentFormattingEdits(model) {
+      const result = await formatCode(model.getValue());
+      if ("error" in result || !result.changed) return [];
+      return [{ range: model.getFullModelRange(), text: result.formattedText }];
+    },
+  });
+
+  // Quick fixes (Ctrl+.) from the latest analysis of this exact model.
+  monaco.languages.registerCodeActionProvider(
+    "nitpick",
+    {
+      provideCodeActions(model, range) {
+        if (!publishedFixes || publishedFixes.model !== model) {
+          return { actions: [], dispose() {} };
+        }
+        const actions = publishedFixes.fixes
+          .filter((fix) =>
+            fix.edits.some((e) =>
+              monaco.Range.areIntersectingOrTouching(
+                range,
+                new monaco.Range(
+                  e.range.startLine,
+                  e.range.startCol,
+                  e.range.endLine,
+                  e.range.endCol,
+                ),
+              ),
+            ),
+          )
+          .map((fix) => ({
+            title: fix.title,
+            kind: "quickfix",
+            isPreferred: false,
+            edit: {
+              edits: fix.edits.map((e) => ({
+                resource: model.uri,
+                versionId: model.getVersionId(),
+                textEdit: {
+                  range: new monaco.Range(
+                    e.range.startLine,
+                    e.range.startCol,
+                    e.range.endLine,
+                    e.range.endCol,
+                  ),
+                  text: e.newText,
+                },
+              })),
+            },
+          }));
+        return { actions, dispose() {} };
+      },
+    },
+    { providedCodeActionKinds: ["quickfix"] },
   );
 
   monaco.editor.defineTheme("anvil-dark", {

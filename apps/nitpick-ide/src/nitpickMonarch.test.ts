@@ -57,6 +57,11 @@ describe("Nitpick Monarch grammar", () => {
     expect(found.filter(([, type]) => type === "string.template").length).toBeGreaterThan(1);
   });
 
+  it("highlights char literals as strings, escapes included", () => {
+    expect(tokens(["char:c = 'a';"])).toContainEqual(["'a'", "string"]);
+    expect(tokens([String.raw`char:c = '\'';`])).toContainEqual([String.raw`'\''`, "string"]);
+  });
+
   it("reads a signed exponent and a width suffix as one number", () => {
     for (const literal of ["4.9e-201f64", "2e+10", "1.5e-3f64", "12i32", "3.5flt64", "1_000u64"]) {
       expect(tokens([`x = ${literal};`])).toContainEqual([literal, "number"]);

@@ -59,24 +59,109 @@ fn cache_key(smt2: &str, tier: u8, rlimit: u64) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
-    let mut bindings = BTreeMap::new();
-    let lines: Vec<&str> = stdout.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("(define-fun ") {
-            let name = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('|');
-            if let Some(val_line) = lines.get(i + 1) {
-                let val = val_line.trim().trim_end_matches(')').trim();
-                if !name.is_empty() && !val.is_empty() {
-                    bindings.insert(name.to_owned(), val.to_owned());
-                }
+/// One s-expression: an atom or a parenthesized list.
+#[derive(Debug)]
+enum SExpr {
+    Atom(String),
+    List(Vec<SExpr>),
+}
+
+impl SExpr {
+    fn render(&self) -> String {
+        match self {
+            SExpr::Atom(a) => a.clone(),
+            SExpr::List(items) => {
+                let inner: Vec<String> = items.iter().map(SExpr::render).collect();
+                format!("({})", inner.join(" "))
             }
         }
+    }
+}
+
+/// Parses the first balanced s-expression at `start`, returning it and the
+/// offset just past it. Atoms run to whitespace or a paren; `|quoted|`
+/// symbols keep their bars for the caller to strip.
+fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
+    let mut i = start;
+    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'(' {
+        i += 1;
+        let mut items = Vec::new();
+        loop {
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b')' {
+                return Some((SExpr::List(items), i + 1));
+            }
+            let (item, next) = parse_sexpr(bytes, i)?;
+            items.push(item);
+            i = next;
+        }
+    } else if bytes[i] == b')' {
+        None
+    } else {
+        let s = i;
+        if bytes[i] == b'|' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'|' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else {
+            while i < bytes.len()
+                && !(bytes[i] as char).is_whitespace()
+                && bytes[i] != b'('
+                && bytes[i] != b')'
+            {
+                i += 1;
+            }
+        }
+        Some((
+            SExpr::Atom(String::from_utf8_lossy(&bytes[s..i]).into_owned()),
+            i,
+        ))
+    }
+}
+
+/// Constant bindings from a Z3 model: `(define-fun name () Sort value)`.
+/// Parsed as balanced s-expressions, so `(- 5)` stays whole and definitions
+/// sharing a line are all found — a line-based reader truncated both.
+fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
+    fn collect(expr: &SExpr, bindings: &mut BTreeMap<String, String>) {
+        let SExpr::List(items) = expr else { return };
+        if let [SExpr::Atom(head), SExpr::Atom(name), SExpr::List(args), _sort, value, ..] =
+            items.as_slice()
+        {
+            if head == "define-fun" && args.is_empty() {
+                let name = name.trim_matches('|');
+                if !name.is_empty() {
+                    bindings.insert(name.to_owned(), value.render());
+                }
+                return;
+            }
+        }
+        for item in items {
+            collect(item, bindings);
+        }
+    }
+    let mut bindings = BTreeMap::new();
+    let bytes = stdout.as_bytes();
+    let mut pos = 0;
+    while let Some((expr, next)) = parse_sexpr(bytes, pos) {
+        collect(&expr, &mut bindings);
+        if next <= pos {
+            break;
+        }
+        pos = next;
     }
     bindings
 }
@@ -337,6 +422,18 @@ impl Z3VerifierService {
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let first_verdict = stdout.lines().next().unwrap_or("").trim();
+        // A failed solver run with no verdict is an error, not an
+        // `Unencoded` result. (A run that *did* print a verdict can still
+        // exit nonzero: the appended `(get-model)` errors after `unsat`.)
+        if !output.status.success() && !matches!(first_verdict, "sat" | "unsat" | "unknown") {
+            return Err(NitpickProtoError::OracleExecFailed {
+                detail: format!(
+                    "Z3 failed: {}{}",
+                    String::from_utf8_lossy(&output.stderr),
+                    stdout
+                ),
+            });
+        }
         let (state, state_str, model) = match first_verdict {
             "unsat" => (ProofState::Discharged, "discharged", None),
             "sat" => (ProofState::Open, "open", Some(parse_simple_model(&stdout))),
@@ -348,11 +445,16 @@ impl Z3VerifierService {
         } else {
             String::new()
         };
-        if let Ok(guard) = self.cache.lock() {
-            let _ = guard.execute(
-                "INSERT OR REPLACE INTO smt_cache (cache_key, state, model_text) VALUES (?1, ?2, ?3)",
-                params![key, state_str, model_txt],
-            );
+        // Only settled verdicts are cached. `Budget` (the solver gave up)
+        // and `Unencoded` (no verdict read) are transient: caching them
+        // would serve the same non-answer forever, even with a bigger budget.
+        if matches!(state, ProofState::Discharged | ProofState::Open) {
+            if let Ok(guard) = self.cache.lock() {
+                let _ = guard.execute(
+                    "INSERT OR REPLACE INTO smt_cache (cache_key, state, model_text) VALUES (?1, ?2, ?3)",
+                    params![key, state_str, model_txt],
+                );
+            }
         }
 
         Ok(Z3CheckOutcome {
@@ -473,6 +575,20 @@ impl Z3VerifierPort for Z3VerifierService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_parser_keeps_values_whole() {
+        // Negative numbers are s-expressions, and two definitions share a
+        // line here; the old line reader returned `(- 5` and dropped `y`.
+        let stdout = "sat\n(\n  (define-fun x () Int\n    (- 5))\n  (define-fun y () Int 7) (define-fun z () Bool true)\n)\n";
+        let model = parse_simple_model(stdout);
+        assert_eq!(model.get("x").map(String::as_str), Some("(- 5)"));
+        assert_eq!(model.get("y").map(String::as_str), Some("7"));
+        assert_eq!(model.get("z").map(String::as_str), Some("true"));
+        // Function definitions (with arguments) are not constants.
+        let stdout = "sat\n((define-fun f ((a Int)) Int (+ a 1)))\n";
+        assert!(parse_simple_model(stdout).is_empty());
+    }
 
     #[test]
     fn refuses_ambiguous_verdicts() -> ProtoResult<()> {

@@ -25,21 +25,16 @@ impl NitpickDebugAdapter {
 
 #[async_trait]
 impl DebugAdapterPort for NitpickDebugAdapter {
-    async fn launch_dap_session(&self, cfg: &DapLaunchConfig) -> ProtoResult<String> {
-        let lldb =
-            launcher::discover_lldb_dap().ok_or_else(|| NitpickProtoError::OracleExecFailed {
-                detail: "lldb-dap binary not found".to_owned(),
-            })?;
-        let trap_note = if cfg.break_on_failsafe_trap {
-            ir_map::failsafe_trap_breakpoint_symbol()
-        } else {
-            "none"
-        };
-        Ok(format!(
-            "dap-ready:{} program={} trap_bp={trap_note}",
-            lldb.display(),
-            cfg.program_path
-        ))
+    async fn launch_dap_session(&self, _cfg: &DapLaunchConfig) -> ProtoResult<String> {
+        // There is no DAP session behind this yet: `npkc` emits no debug
+        // information (docs/compiler-handoffs/DWARF-V5-SPEC.md), so source
+        // stepping cannot work. Say so instead of reporting a ready session
+        // that nothing is attached to. `npkdb --trap` is the supported path.
+        let _ = launcher::discover_lldb_dap();
+        let _ = ir_map::failsafe_trap_breakpoint_symbol();
+        Err(NitpickProtoError::OracleExecFailed {
+            detail: "interactive DAP sessions are not implemented yet (the compiler emits no debug information); use `npkdb --trap <file.npk>` for a trap backtrace".to_owned(),
+        })
     }
 
     async fn map_ir_to_npk(&self, ll_path: &str) -> ProtoResult<BTreeMap<u32, (String, u32)>> {
@@ -71,6 +66,15 @@ mod tests {
             .format_npk_value("0x05", "npk::Tryte")
             .await?;
         assert!(val.display_summary.contains("1TTtri"));
+        // Full-width patterns and separators are values, not zero.
+        let wide = repl::format_value("0xFFFF_FFFF_FFFF_FFFF", "uint64");
+        assert!(
+            wide.display_summary.contains("18446744073709551615"),
+            "{}",
+            wide.display_summary
+        );
+        let bad = repl::format_value("0xZZ", "uint64");
+        assert!(bad.display_summary.contains("not a 64-bit hex value"));
         Ok(())
     }
 }

@@ -43,7 +43,7 @@ import {
   searchDocs,
   type AnalyzePayload,
 } from "./apiClient.js";
-import { monaco } from "./nitpickMonaco.js";
+import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
@@ -164,19 +164,29 @@ export function App() {
   const [status, setStatus] = useState("Connecting…");
   const [analysis, setAnalysis] = useState<AnalyzePayload | null>(null);
   const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse | null>(null);
-  const [busy, setBusy] = useState(false);
+  // Busy is tracked per action: a long proof run must not lock Format.
+  const [busyAction, setBusyAction] = useState<"analyze" | "format" | "compare" | null>(null);
   const revision = useRef(0);
   const invalidate = useCallback(() => {
     ++revision.current;
     setAnalysis(null);
     setDiffOpt(null);
-    setBusy(false);
+    setBusyAction(null);
+    publishQuickfixes(null);
     setStatus("Ready");
   }, []);
-  const { active, files, drafts, online, saving, open, save, dialog, setDialog } = useWorkspace(
-    setStatus,
-    invalidate,
-  );
+  const {
+    active,
+    files,
+    drafts,
+    online,
+    saving,
+    open,
+    save,
+    dialog,
+    setDialog,
+    refreshFiles,
+  } = useWorkspace(setStatus, invalidate);
   const [docs, setDocs] = useState<{ hits: DocCard[]; examples: OfflineDocsExample[] }>({
     hits: [],
     examples: [],
@@ -185,13 +195,26 @@ export function App() {
   const [config, setConfig] = useState<NitpickIdeConfigV1 | null>(null);
   const [doctor, setDoctor] = useState<Record<string, DoctorEntry>>();
   const [chat, setChat] = useState<Awaited<ReturnType<typeof fetchChat>>>(null);
-  const [models, setModels] = useState<string[]>([]);
+  const [models, setModels] = useState<string[] | null>(null);
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+  const deciding = useRef(false);
   const path = active?.path ?? "";
   const dirty = !!active && changed(active);
   const isNpk = path.endsWith(".npk");
   const title = path ? `${dirty ? "● " : ""}${path}` : "Editor";
   const proof = analysis?.proofStatus;
-  const show = (id: string) => dock.current?.getPanel(id)?.api.setActive();
+  const show = (id: string) => {
+    const api = dock.current;
+    if (!api) return;
+    const panel = api.getPanel(id);
+    if (panel) return panel.api.setActive();
+    // A closed panel is reopened instead of the action silently vanishing.
+    if (id in titles) {
+      api
+        .addPanel({ id, component: "panel", title: titles[id as keyof typeof titles] })
+        .api.setActive();
+    }
+  };
   const reset = (name = preset) => {
     if (dock.current) layout(dock.current, name, title);
   };
@@ -213,7 +236,9 @@ export function App() {
   const search = useCallback(async (q: string) => {
     const id = ++searchId.current;
     const data = await searchDocs(q);
-    if (id === searchId.current && data) setDocs(data);
+    if (id !== searchId.current) return;
+    if (data) setDocs(data);
+    else setStatus("Docs search failed · showing previous results");
   }, []);
   const refreshChat = useCallback(async () => {
     const data = await fetchChat();
@@ -264,15 +289,25 @@ export function App() {
       if (document.hidden) return;
       void refreshChat();
       void syncContext();
+      void refreshFiles();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [online, refreshChat, search, syncContext]);
+  }, [online, refreshChat, search, syncContext, refreshFiles]);
 
   function jump(line: number, column = 1) {
     show("editor");
     editor.current?.revealLineInCenter(line);
     editor.current?.setPosition({ lineNumber: line, column });
-    editor.current?.focus();
+    // An agent reveal must not yank the keyboard out of a text field; a
+    // button the user just clicked to navigate is fair game.
+    const focusOwner = document.activeElement;
+    const typing =
+      focusOwner instanceof HTMLElement &&
+      (focusOwner.tagName === "INPUT" ||
+        focusOwner.tagName === "TEXTAREA" ||
+        focusOwner.tagName === "SELECT" ||
+        focusOwner.isContentEditable);
+    if (!typing) editor.current?.focus();
   }
 
   // A jump into another file waits here until that file is the open one.
@@ -288,7 +323,7 @@ export function App() {
 
   function goTo(file: string | undefined, line: number, column = 1) {
     if (!file || file === path) return jump(line, column);
-    if (!files.includes(file)) return setStatus(`${file} is not a file in this workspace.`);
+    // The list can lag behind the disk; opening is the real test.
     const target = { path: file, line, column };
     pendingJump.current = target;
     void open(file).then(() =>
@@ -317,21 +352,35 @@ export function App() {
   }
 
   async function analyze(verify: boolean) {
-    if (!active || !isNpk || busy) return;
+    if (!active || !isNpk || busyAction === "analyze") return;
     const id = ++revision.current;
-    setBusy(true);
+    setBusyAction("analyze");
     setAnalysis(null);
     setStatus(verify ? "Checking proof obligations…" : "Analyzing…");
     const { model } = active;
     monaco.editor.setModelMarkers(model, "nitpickd", []);
-    const result = await analyzeCode(path, model.getValue(), verify);
+    // Borrows are per-function: analyze the one around the cursor.
+    const cursorLine = editor.current?.getPosition()?.lineNumber ?? 1;
+    let fnName: string | undefined;
+    for (let line = cursorLine; line >= 1; line--) {
+      const m =
+        /^(?:pub\s+|async\s+|inline\s+|noinline\s+|pure\s+|fixed\s+)*func:([A-Za-z_]\w*)/.exec(
+          model.getLineContent(line).trim(),
+        );
+      if (m?.[1]) {
+        fnName = m[1];
+        break;
+      }
+    }
+    const result = await analyzeCode(path, model.getValue(), verify, fnName);
     if (revision.current !== id) return;
-    setBusy(false);
+    setBusyAction((cur) => (cur === "analyze" ? null : cur));
     if (!result) {
       setStatus("Analysis failed · check nitpickd and workspace configuration");
       return;
     }
     setAnalysis(result);
+    publishQuickfixes(model, result.quickfixes);
     monaco.editor.setModelMarkers(
       model,
       "nitpickd",
@@ -344,7 +393,13 @@ export function App() {
           endColumn: d.range.endCol,
           message: `[${d.code}] ${d.message}`,
           severity:
-            d.severity === "error" ? monaco.MarkerSeverity.Error : monaco.MarkerSeverity.Warning,
+            d.severity === "error"
+              ? monaco.MarkerSeverity.Error
+              : d.severity === "warning"
+                ? monaco.MarkerSeverity.Warning
+                : d.severity === "hint"
+                  ? monaco.MarkerSeverity.Hint
+                  : monaco.MarkerSeverity.Info,
         })),
     );
     setStatus(
@@ -356,12 +411,12 @@ export function App() {
   }
 
   async function format() {
-    if (!active || !isNpk || busy) return;
+    if (!active || !isNpk || busyAction === "format") return;
     const id = ++revision.current;
-    setBusy(true);
+    setBusyAction("format");
     const result = await formatCode(active.model.getValue());
     if (revision.current !== id) return;
-    setBusy(false);
+    setBusyAction((cur) => (cur === "format" ? null : cur));
     if ("error" in result) return setStatus(`Format refused · ${result.error}`);
     if (result.changed) {
       active.model.pushStackElement();
@@ -376,19 +431,19 @@ export function App() {
   }
 
   async function compare() {
-    if (!active || !isNpk || busy) return;
+    if (!active || !isNpk || busyAction === "compare") return;
     if (dirty) return setStatus("Save your draft before comparing builds.");
     if (
       !window.confirm(`Compile and execute ${path} twice on this computer? Run only trusted code.`)
     )
       return;
     const id = ++revision.current;
-    setBusy(true);
+    setBusyAction("compare");
     setDiffOpt(null);
     setStatus("Comparing saved builds…");
     const result = await runDualOpt(path);
     if (revision.current !== id) return;
-    setBusy(false);
+    setBusyAction((cur) => (cur === "compare" ? null : cur));
     if ("error" in result) return setStatus(result.error);
     setDiffOpt(result);
     const arms = [result.legO0.trappedFailsafeError, result.legO2.trappedFailsafeError].filter(
@@ -400,22 +455,34 @@ export function App() {
   }
 
   async function decide(id: string, approve: boolean) {
+    if (deciding.current) return;
     const proposal = chat?.proposals.find((p) => p.proposalId === id);
     const touches = (file: string) => proposal?.request.hunks.some((h) => h.relPath === file);
     if (approve && drafts.some(touches))
       return setStatus("Save or reload the affected drafts before approving.");
-    const start = revision.current;
-    const ok = await decideProposal(id, approve);
-    setStatus(
-      ok
-        ? approve
-          ? "Proposal applied"
-          : "Proposal rejected"
-        : "Proposal failed · check the file and base revision",
-    );
-    if (ok && approve && touches(path) && revision.current === start)
-      await open(path, undefined, true);
-    await refreshChat();
+    deciding.current = true;
+    setBusyProposalId(id);
+    try {
+      const start = revision.current;
+      const ok = await decideProposal(id, approve);
+      const skippedReload = ok && approve && touches(path) && revision.current !== start;
+      setStatus(
+        ok
+          ? approve
+            ? skippedReload
+              ? "Proposal applied · this file changed meanwhile — Reload to see it"
+              : "Proposal applied"
+            : "Proposal rejected"
+          : "Proposal failed · check the file and base revision",
+      );
+      if (ok && approve && touches(path) && revision.current === start)
+        await open(path, undefined, true);
+      if (ok) await refreshFiles();
+      await refreshChat();
+    } finally {
+      deciding.current = false;
+      setBusyProposalId(null);
+    }
   }
 
   function newFile() {
@@ -445,7 +512,7 @@ export function App() {
   const prompt = (
     <Empty>
       {isNpk ? (
-        <button className="npk-btn" disabled={busy} onClick={() => void analyze(false)}>
+        <button className="npk-btn" disabled={busyAction === "analyze"} onClick={() => void analyze(false)}>
           Analyze {path}
         </button>
       ) : (
@@ -453,14 +520,7 @@ export function App() {
       )}
     </Empty>
   );
-  const fixes = analysis?.quickfixes.filter(
-    (f) =>
-      f.code === "NITPICK-LEX-003" ||
-      (f.code === "NITPICK-TYPE-039" &&
-        analysis.diagnostics.some(
-          (d) => d.code === f.code && d.range.startLine === f.edits[0]?.range.startLine,
-        )),
-  );
+  const fixes = analysis?.quickfixes;
   const views: Record<string, ReactNode> = {
     editor: active ? (
       <EditorPanel doc={active} editorRef={editor} cursorRef={cursor} theme={theme} />
@@ -484,6 +544,11 @@ export function App() {
         {analysis.analysisError && (
           <div className="npk-alert npk-alert-err">{analysis.analysisError}</div>
         )}
+        {Object.entries(analysis.sectionErrors ?? {}).map(([section, message]) => (
+          <div key={section} className="npk-alert npk-alert-warn">
+            {section}: {message}
+          </div>
+        ))}
         {analysis.cleanExit && !analysis.diagnostics.length && (
           <span className="npk-text-ok">No compiler diagnostics</span>
         )}
@@ -491,7 +556,6 @@ export function App() {
           <button
             key={i}
             className="npk-link-btn diagnostic"
-            disabled={!!d.relPath && d.relPath !== path && !files.includes(d.relPath)}
             title={d.relPath && d.relPath !== path ? `Open ${d.relPath}` : undefined}
             onClick={() => goTo(d.relPath, d.range.startLine, d.range.startCol)}
           >
@@ -534,7 +598,7 @@ export function App() {
     ) : (
       <Empty>
         {analysis?.analysisError ?? "Verify the current file to see proof obligations."}
-        <button className="npk-btn" disabled={busy || !isNpk} onClick={() => void analyze(true)}>
+        <button className="npk-btn" disabled={busyAction === "analyze" || !isNpk} onClick={() => void analyze(true)}>
           Run Z3
         </button>
       </Empty>
@@ -548,7 +612,7 @@ export function App() {
     ) : (
       <Empty>
         Compare stdout, stderr and exit codes for the saved file.
-        <button className="npk-btn" disabled={busy || !isNpk} onClick={() => void compare()}>
+        <button className="npk-btn" disabled={busyAction === "compare" || !isNpk} onClick={() => void compare()}>
           Run -O0 and -O2
         </button>
       </Empty>
@@ -585,9 +649,12 @@ export function App() {
         messages={chat?.messages ?? []}
         proposals={chat?.proposals ?? []}
         ollamaModels={models}
+        busyProposalId={busyProposalId}
         onSendMessage={async (msg) => {
-          if (await postChat(msg)) await refreshChat();
-          else setStatus("Could not send message");
+          const sent = await postChat(msg);
+          if (sent) await refreshChat();
+          else setStatus("Could not send message · draft kept");
+          return sent;
         }}
         onApproveProposal={(id) => void decide(id, true)}
         onRejectProposal={(id) => void decide(id, false)}
@@ -686,18 +753,18 @@ export function App() {
         <div className="anvil-toolbar-group">
           <button
             className="npk-btn npk-btn-primary"
-            disabled={!isNpk || busy}
+            disabled={!isNpk || busyAction === "analyze"}
             onClick={() => void analyze(false)}
           >
             Analyze
           </button>
-          <button className="npk-btn" disabled={!isNpk || busy} onClick={() => void analyze(true)}>
+          <button className="npk-btn" disabled={!isNpk || busyAction === "analyze"} onClick={() => void analyze(true)}>
             Verify Z3
           </button>
-          <button className="npk-btn" disabled={!isNpk || busy} onClick={() => void format()}>
+          <button className="npk-btn" disabled={!isNpk || busyAction === "format"} onClick={() => void format()}>
             Format
           </button>
-          <button className="npk-btn" disabled={!isNpk || busy} onClick={() => void compare()}>
+          <button className="npk-btn" disabled={!isNpk || busyAction === "compare"} onClick={() => void compare()}>
             -O0/-O2
           </button>
         </div>

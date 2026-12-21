@@ -752,6 +752,9 @@ pub mod domain {
     #[serde(rename_all = "camelCase")]
     pub struct OptLegOutcome {
         pub opt_label: String,
+        /// Process exit status, or `-signal` when the process died by a
+        /// signal (a segfault reports -11), so different crashes never
+        /// compare as identical.
         pub exit_code: i32,
         pub stdout: String,
         pub stderr: String,

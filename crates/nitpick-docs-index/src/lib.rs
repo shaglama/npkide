@@ -139,6 +139,54 @@ impl OfflineDocsIndex {
         self.query_fts(query, limit, true)
     }
 
+    /// The section whose stored `error_codes` list contains this exact code,
+    /// rather than the best full-text hit for it (which may only mention the
+    /// code in passing). The bundle is small, so a scan is fine.
+    fn query_exact_error_code(&self, error_code: &str) -> ProtoResult<Option<DocCard>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| NitpickProtoError::StorageOrIo {
+                detail: "docs index mutex poisoned".to_owned(),
+            })?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT title, source_kind, rel_path, markdown, decisions
+                 FROM docs_fts
+                 WHERE ' ' || error_codes || ' ' LIKE '% ' || ?1 || ' %'
+                 LIMIT 1",
+            )
+            .map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("error-code lookup error: {e}"),
+            })?;
+        let found = stmt
+            .query_row(params![error_code], |row| {
+                let title: String = row.get(0)?;
+                let source_kind: String = row.get(1)?;
+                let rel_path: String = row.get(2)?;
+                let markdown: String = row.get(3)?;
+                let decisions_raw: String = row.get(4)?;
+                let (tutorial_rel_path, spec_rel_path) = if source_kind == "tutorial" {
+                    (Some(rel_path), None)
+                } else {
+                    (None, Some(rel_path))
+                };
+                Ok(DocCard {
+                    title,
+                    tutorial_rel_path,
+                    spec_rel_path,
+                    decision_ids: decisions_raw
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                    markdown_excerpt: markdown.chars().take(600).collect(),
+                    runnable_example_id: None,
+                })
+            })
+            .ok();
+        Ok(found)
+    }
+
     fn query_fts(
         &self,
         raw_query: &str,
@@ -219,6 +267,9 @@ impl DocsIndexPort for OfflineDocsIndex {
     }
 
     async fn doc_for_error_code(&self, error_code: &str) -> ProtoResult<Option<DocCard>> {
+        if let Some(exact) = self.query_exact_error_code(error_code)? {
+            return Ok(Some(exact));
+        }
         let mut hits = self.query_fts(error_code, 1, false)?;
         Ok(hits.pop())
     }
@@ -245,6 +296,10 @@ mod tests {
 
         let err_doc = idx.doc_for_error_code("NITPICK-REACH-002").await?;
         assert!(err_doc.is_some());
+        // The exact-code path (not the full-text fallback) finds it, and a
+        // code no section carries does not exact-match anything.
+        assert!(idx.query_exact_error_code("NITPICK-REACH-002")?.is_some());
+        assert!(idx.query_exact_error_code("NITPICK-NOPE-999")?.is_none());
 
         let d179 = idx.search_docs("D-179", 3).await?;
         assert!(!d179.is_empty());

@@ -16,7 +16,31 @@ export function parseSimpleLiteral(raw: string): bigint | null {
   return null;
 }
 
-export function evalClause(clause: string, val: bigint): boolean | null {
+export function evalClause(
+  clause: string,
+  val: bigint,
+  rulesByName?: ReadonlyMap<string, readonly string[]>,
+  visiting?: ReadonlySet<string>,
+): boolean | null {
+  const ref = /^\s*limit\s*<\s*([A-Za-z_]\w*)\s*>\s*$/.exec(clause);
+  if (ref?.[1]) {
+    const name = ref[1];
+    const inner = rulesByName?.get(name);
+    if (!inner || visiting?.has(name)) return null;
+    const seen = new Set(visiting ?? []);
+    seen.add(name);
+    const checks = inner.map((cl) => evalClause(cl, val, rulesByName, seen));
+    if (checks.includes(false)) return false;
+    return checks.includes(null) ? null : true;
+  }
+  const mod = /^\s*\$\s*%\s*(\S+)\s*(==|!=)\s*(\S+)\s*$/.exec(clause);
+  if (mod?.[1] && mod[3]) {
+    const k = parseSimpleLiteral(mod[1]);
+    const r = parseSimpleLiteral(mod[3]);
+    if (k === null || r === null || k === 0n) return null;
+    const rem = ((val % k) + k) % k;
+    return mod[2] === "==" ? rem === r : rem !== r;
+  }
   const match = /^\s*\$\s*(>=|<=|==|!=|>|<)\s*(\S+)\s*$/.exec(clause);
   if (!match?.[2]) return null;
   const bound = parseSimpleLiteral(match[2]);
@@ -39,9 +63,14 @@ export function evalClause(clause: string, val: bigint): boolean | null {
   }
 }
 
-function evaluate(clauses: readonly string[], value: bigint | null) {
+function evaluate(
+  clauses: readonly string[],
+  value: bigint | null,
+  rulesByName: ReadonlyMap<string, readonly string[]>,
+  selfName: string,
+) {
   if (!clauses.length || value === null) return null;
-  const checks = clauses.map((cl) => evalClause(cl, value));
+  const checks = clauses.map((cl) => evalClause(cl, value, rulesByName, new Set([selfName])));
   if (checks.includes(false)) return false;
   return checks.includes(null) ? null : true;
 }
@@ -49,6 +78,7 @@ function evaluate(clauses: readonly string[], value: bigint | null) {
 export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
   const [sampleInput, setSampleInput] = useState("0i32");
   const sampleVal = parseSimpleLiteral(sampleInput);
+  const rulesByName = new Map(data.rules.map((r) => [r.ruleName, r.clauses]));
 
   return (
     <div className="npk-pane">
@@ -65,6 +95,7 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
           <input
             type="text"
             className="npk-input npk-mono"
+            aria-label="Sample literal to test against the rules"
             value={sampleInput}
             onChange={(e) => setSampleInput(e.target.value)}
             placeholder="e.g. 0i32 or 0FFhexu8"
@@ -81,8 +112,8 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
           <div className="npk-empty">No `Rules&lt;T&gt;` declarations in active file.</div>
         ) : (
           data.rules.map((r) => {
-            const passed = evaluate(r.clauses, sampleVal);
-            const zero = evaluate(r.clauses, 0n);
+            const passed = evaluate(r.clauses, sampleVal, rulesByName, r.ruleName);
+            const zero = evaluate(r.clauses, 0n, rulesByName, r.ruleName);
             return (
               <div key={r.ruleName} className="npk-card">
                 <div className="npk-card-title-row">
@@ -139,7 +170,7 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
 
       {data.recursiveSccs.length > 0 ? (
         <div className="npk-section">
-          <div className="npk-section-label">Recursive Tarjan SCCs</div>
+          <div className="npk-section-label">Recursive call cycles</div>
           {data.recursiveSccs.map((scc, idx) => (
             <div key={idx} className="npk-chip npk-chip-warn">
               {scc.join(" ↔ ")}

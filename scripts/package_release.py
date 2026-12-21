@@ -58,6 +58,32 @@ def read_workspace_version() -> str:
     return str(cargo_toml["workspace"]["package"]["version"])
 
 
+def check_version_consistency(version: str) -> None:
+    """Every place the version is written down must agree, or the release
+    ships an archive whose own README downloads the previous release."""
+    problems: list[str] = []
+    manifests = [REPO_ROOT / "package.json", *REPO_ROOT.glob("apps/*/package.json"),
+                 *REPO_ROOT.glob("packages/*/package.json")]
+    for manifest in manifests:
+        pkg = json.loads(manifest.read_text(encoding="utf-8"))
+        if pkg.get("version") != version:
+            problems.append(f"{manifest.relative_to(REPO_ROOT)}: version {pkg.get('version')!r}")
+        for section in ("dependencies", "devDependencies", "peerDependencies"):
+            for name, spec in pkg.get(section, {}).items():
+                if name.startswith("@nitpick/") and spec != version:
+                    problems.append(
+                        f"{manifest.relative_to(REPO_ROOT)}: {name} pinned to {spec!r}"
+                    )
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    linked = set(re.findall(r"releases/download/([^/]+)/", readme))
+    if linked != {version}:
+        problems.append(f"README.md download links point at {sorted(linked)}, not {version}")
+    if not (REPO_ROOT / "meta" / f"{version}.md").is_file():
+        problems.append(f"meta/{version}.md (this release's notes) is missing")
+    if problems:
+        raise ValueError("version consistency check failed:\n  " + "\n  ".join(problems))
+
+
 def add_bytes_to_tar(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> None:
     info = tarfile.TarInfo(name=arcname)
     info.size = len(data)
@@ -169,10 +195,16 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             skip_dirs={"node_modules", "build", ".git"},
         )
         for rel in (
-            "README.md", "docs/anvil.png", "meta/0.0.2.md", "meta/0.0.3.md", "meta/0.0.4.md", "meta/0.0.5.md",
+            "README.md", "docs/anvil.png",
             "packages/nitpick-vscode/README.md", "packaging/onboarding/06_inverted_mcp_harness.md",
         ):
             add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/{rel}", mode=0o644)
+        # Every release record, discovered rather than listed: a hardcoded
+        # list silently omitted the newest release's own notes.
+        for meta_file in sorted((REPO_ROOT / "meta").glob("*.md")):
+            add_file_to_tar(
+                tf, meta_file, f"{bundle_name}/meta/{meta_file.name}", mode=0o644,
+            )
         notices = npm_notices((
             "react", "react-dom", "scheduler", "dockview", "dockview-react", "dockview-core",
             "monaco-editor", "@vscode/diff", "dompurify", "marked",
@@ -206,6 +238,7 @@ def build_vsix(version: str, out_dir: Path) -> Path:
     ext_id = str(pkg.get("name", "nitpick-vscode"))
     display_name = str(pkg.get("displayName", "Nitpick (Anvil Language Support)"))
     description = str(pkg.get("description", ""))
+    engine = str(pkg.get("engines", {}).get("vscode", "^1.90.0"))
 
     vsix_manifest = f"""<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
@@ -216,7 +249,7 @@ def build_vsix(version: str, out_dir: Path) -> Path:
     <License>extension/LICENSE</License>
     <Categories>Programming Languages,Formatters</Categories>
     <Properties>
-      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.90.0" />
+      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{escape(engine)}" />
     </Properties>
   </Metadata>
   <Installation>
@@ -300,6 +333,12 @@ def main() -> int:
     out_dir = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "release" / f"v{version}")
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?", version):
         parser.error("expected a release version such as 0.0.3")
+    if version != read_workspace_version():
+        parser.error(
+            f"--version {version} does not match the Cargo.toml workspace version "
+            f"{read_workspace_version()}; bump the workspace version instead"
+        )
+    check_version_consistency(version)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Never remove user files from --out-dir. Publish only the four artifacts
     # after all builds and checksums have succeeded.

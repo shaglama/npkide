@@ -20,28 +20,50 @@ pub fn validate_loopback_bind(addr: IpAddr) -> ProtoResult<()> {
     Ok(())
 }
 
-pub fn generate_ephemeral_token_hex() -> String {
+/// A fresh random token. Fails closed: without working entropy there is no
+/// token worth having, and a time-and-pid hash is guessable by any local
+/// user who can read the process list.
+pub fn generate_ephemeral_token_hex() -> ProtoResult<String> {
+    use std::io::Read;
+    let mut entropy = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut entropy))
+        .map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("cannot read /dev/urandom for a session token: {e}"),
+        })?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let pid = std::process::id();
     let mut h = Sha256::new();
+    h.update(entropy);
     h.update(nanos.to_le_bytes());
-    h.update(pid.to_le_bytes());
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let mut entropy = [0u8; 32];
-        let _ = f.read_exact(&mut entropy);
-        h.update(entropy);
-    }
-    hex::encode(h.finalize())
+    h.update(std::process::id().to_le_bytes());
+    Ok(hex::encode(h.finalize()))
 }
 
 pub fn runtime_dir() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("nitpick")
+    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(xdg).join("nitpick");
+    }
+    // The shared temp dir needs a per-user name, or two users' daemons would
+    // fight over the same session files (and the first user's 0700-less
+    // directory would block the second outright).
+    let uid = std::fs::metadata("/proc/self").map_or(0, |m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid()
+    });
+    env::temp_dir().join(format!("nitpick-{uid}"))
+}
+
+/// Constant-time comparison of a presented token against the expected one.
+pub fn verify_token_constant_time(presented: Option<&str>, expected_token: &str) -> bool {
+    let Some(presented) = presented else {
+        return false;
+    };
+    if presented.len() != expected_token.len() {
+        return false;
+    }
+    presented.as_bytes().ct_eq(expected_token.as_bytes()).into()
 }
 
 fn write_private(path: &Path, data: &str) -> ProtoResult<()> {
@@ -88,7 +110,9 @@ pub fn write_session_and_token_files(
         "bearerTokenFile": token_path.display().to_string(),
         "supportedMcpVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25]
     });
-    let session_path = rt.join("ide-session.json");
+    // Per-workspace name first (so two daemons do not overwrite each other),
+    // plus the historical shared name for clients that look there.
+    let session_path = rt.join(format!("ide-session-{short_hash}.json"));
     let body = serde_json::to_string_pretty(&session_json).unwrap_or_default();
     let ws_npk = workspace_root.join(".nitpick");
     fs::create_dir_all(&ws_npk).map_err(|e| NitpickProtoError::StorageOrIo {
@@ -96,6 +120,7 @@ pub fn write_session_and_token_files(
     })?;
     write_private(&ws_npk.join("mcp-endpoint.json"), &body)?;
     write_private(&session_path, &body)?;
+    write_private(&rt.join("ide-session.json"), &body)?;
     Ok((session_path, token_path))
 }
 
@@ -126,19 +151,15 @@ pub fn remove_session_and_token_files(
     if is_ours(session_path) {
         let _ = fs::remove_file(session_path);
     }
+    let shared = runtime_dir().join("ide-session.json");
+    if is_ours(&shared) {
+        let _ = fs::remove_file(&shared);
+    }
 }
 
 pub fn verify_bearer_constant_time(auth_header: Option<&str>, expected_token: &str) -> bool {
-    let Some(raw) = auth_header else {
-        return false;
-    };
-    let Some(presented) = raw.strip_prefix("Bearer ") else {
-        return false;
-    };
-    if presented.len() != expected_token.len() {
-        return false;
-    }
-    presented.as_bytes().ct_eq(expected_token.as_bytes()).into()
+    let presented = auth_header.and_then(|raw| raw.strip_prefix("Bearer "));
+    verify_token_constant_time(presented, expected_token)
 }
 
 pub fn verify_origin_allowed(origin_header: Option<&str>) -> bool {

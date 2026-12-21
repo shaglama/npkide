@@ -1,6 +1,10 @@
 local M = {}
 
 function M.setup(opts)
+  if vim.fn.has("nvim-0.10") ~= 1 then
+    vim.notify("Nitpick needs Neovim 0.10 or newer (vim.fs.root, vim.lsp.start)", vim.log.levels.ERROR)
+    return
+  end
   opts = opts or {}
   vim.api.nvim_create_autocmd("FileType", {
     group = vim.api.nvim_create_augroup("NitpickLanguageServer", { clear = true }),
@@ -39,12 +43,12 @@ end
 
 function M.show_failsafe()
   request("nitpick/failsafePaths", { textDocument = vim.lsp.util.make_text_document_params() }, function(result)
-    return {
-      "**Failsafe source inspection**",
-      "Use Anvil for compiler reachability.",
-      "```",
-      unpack(vim.split(vim.inspect(result), "\n")),
-    }
+    local lines = { "**Failsafe inspection**", "```" }
+    for _, line in ipairs(vim.split(vim.inspect(result), "\n")) do
+      table.insert(lines, line)
+    end
+    table.insert(lines, "```")
+    return lines
   end)
 end
 
@@ -55,7 +59,9 @@ function M.open_docs()
 end
 
 function M.format_buffer()
-  vim.lsp.buf.format({ async = false, name = "nitpickd" })
+  -- Async with a real timeout: the synchronous default (1s) could abandon
+  -- formatting on a larger buffer with nothing to show for it.
+  vim.lsp.buf.format({ async = true, name = "nitpickd", timeout_ms = 10000 })
 end
 
 return M

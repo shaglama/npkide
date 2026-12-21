@@ -101,9 +101,9 @@ impl OutboundHarnessPort for OutboundHarnessService {
     }
 
     async fn list_local_ollama_models(&self) -> ProtoResult<Vec<String>> {
-        let Ok(body) = self.http_get_local("/api/tags").await else {
-            return Ok(Vec::new());
-        };
+        // An unreachable Ollama is an error, not an empty model list: the UI
+        // badge must not claim "0 local" in green when nothing answered.
+        let body = self.http_get_local("/api/tags").await?;
         let Ok(json) = serde_json::from_str::<Value>(&body) else {
             return Ok(Vec::new());
         };

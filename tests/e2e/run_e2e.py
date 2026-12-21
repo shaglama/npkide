@@ -19,16 +19,23 @@ UI_DIST = Path(os.environ.get("ANVIL_DIST", REPO_ROOT / "apps" / "nitpick-ide" /
 HELLO_SRC = REPO_ROOT / "fixtures" / "npk" / "01_hello.npk"
 
 
+UI_TOKEN = ""
+
+
 def http_req(
     url: str,
     method: str = "GET",
     body: dict[str, object] | None = None,
     headers: dict[str, str] | None = None,
+    *,
+    ui_token: bool = True,
 ) -> tuple[int, str]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     hdrs = dict(headers or {})
     if body is not None:
         hdrs.setdefault("Content-Type", "application/json")
+    if ui_token and UI_TOKEN and "/api/workbench/" in url:
+        hdrs.setdefault("x-nitpick-ui-token", UI_TOKEN)
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -38,6 +45,7 @@ def http_req(
 
 
 def main() -> None:
+    global UI_TOKEN
     assert NITPICKD.is_file(), f"missing {NITPICKD}"
     assert (UI_DIST / "index.html").is_file(), f"missing {UI_DIST / 'index.html'}"
 
@@ -85,9 +93,24 @@ def main() -> None:
                 st, _ = http_req(f"{base_url}/api/workbench/files", headers={"Origin": origin})
                 assert st == 403, origin
 
-            # 1. Static UI served
+            # 1. Static UI served, carrying the workbench token
             st, html = http_req(f"{base_url}/")
             assert st == 200 and "<title>Anvil — Nitpick IDE</title>" in html
+            token_match = re.search(r'name="nitpick-ui-token" content="([0-9a-f]{64})"', html)
+            assert token_match, "served page carries no workbench token"
+            UI_TOKEN = token_match.group(1)
+            assert UI_TOKEN != token, "workbench token must differ from the MCP bearer"
+
+            # The API refuses callers without the token — including a caller
+            # presenting the MCP bearer, so an agent cannot act as the UI.
+            st, _ = http_req(f"{base_url}/api/workbench/files", ui_token=False)
+            assert st == 401, st
+            st, _ = http_req(
+                f"{base_url}/api/workbench/files",
+                headers={"x-nitpick-ui-token": token},
+                ui_token=False,
+            )
+            assert st == 401, st
 
             # 2. Doctor, files, offline docs
             st, doc_txt = http_req(f"{base_url}/api/workbench/doctor")
@@ -124,7 +147,12 @@ def main() -> None:
             assert st == 409 and (ws / "draft.npk").read_text() == "// changed elsewhere"
 
             examples = json.loads(docs_txt)["examples"]
-            assert len(examples) == 3
+            bundled = json.loads(
+                (REPO_ROOT / "assets" / "docs-bundle" / "docs_bundle.json").read_text(encoding="utf-8")
+            )
+            assert {e["filename"] for e in examples} == {
+                e["filename"] for e in bundled["examples"]
+            }
             sources = {e["filename"]: e["source"] for e in examples}
             for lesson in (REPO_ROOT / "packaging" / "onboarding").glob("*.npk"):
                 sources[lesson.name] = lesson.read_text(encoding="utf-8")
@@ -134,6 +162,10 @@ def main() -> None:
                 })
                 report = json.loads(response)
                 assert st == 200 and report["cleanExit"], (name, report["diagnostics"], report["analysisError"])
+                if name == "lesson_01.npk":
+                    # README's first-run promise: the Failsafe pane names this arm.
+                    arms = report["failsafe"]["requiredArms"]
+                    assert any(a["errorId"].endswith("EBadInput") for a in arms), arms
 
             # 3. Formatter
             st, fmt_txt = http_req(
@@ -238,20 +270,29 @@ def main() -> None:
             )
             assert st == 200 and len(json.loads(tools_txt)["result"]["tools"]) == 16
 
-            for action in ("check", "fmt_check", "build"):
+            for action in ("check", "fmt_check", "verify", "build"):
                 st, result = http_req(f"{base_url}/mcp", "POST", {
                     "jsonrpc": "2.0", "id": 10, "method": "tools/call",
                     "params": {"name": "nitpick.build.run_gated",
                                "arguments": {"entryRelPath": "hello.npk", "action": action}},
                 }, {"Authorization": f"Bearer {token}"})
                 assert st == 200
+                reply = json.loads(result)
                 if action == "build":
-                    assert "error" in json.loads(result)
+                    # The specific rejection, not just any error envelope.
+                    assert reply["error"]["code"] == -32602, reply
+                    assert "unavailable" in reply["error"]["message"], reply
+                elif action == "verify":
+                    report = reply["result"]["structuredContent"]
+                    assert "elisionSummary" in report, report
                 else:
-                    report = json.loads(result)["result"]["structuredContent"]
-                    assert report["action"] == action and report["exitCode"] in (0, 1)
+                    report = reply["result"]["structuredContent"]
+                    assert report["action"] == action
                     if action == "check":
-                        assert report["exitCode"] == 0
+                        assert report["exitCode"] == 0, report
+                    if action == "fmt_check":
+                        # The golden fixture's hand spacing is not npkfmt-clean.
+                        assert report["exitCode"] == 1 and report["changed"], report
 
             # Post message -> visible in workbench chat API
             st, _ = http_req(
@@ -382,7 +423,7 @@ def main() -> None:
             proc.terminate()
             assert proc.wait(timeout=10) == 0, proc.returncode
             assert not (ws / ".nitpick" / "mcp-endpoint.json").exists()
-            assert not (ws / "nitpick" / "ide-session.json").exists()
+            assert not list((ws / "nitpick").glob("ide-session*.json")), list((ws / "nitpick").iterdir())
             assert not token_file.exists()
             print("Workbench, compiler, Z3, LLVM, MCP, chat and proposal checks passed")
         finally:

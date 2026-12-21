@@ -55,14 +55,18 @@ fn try_scan_numeric(bytes: &[u8], start: usize) -> Option<(usize, SyntaxKind, bo
     // Scan contiguous numeric/suffix chars (allowing ternary 'T' and nonary 'A'..'D' and hex 'A'..'F')
     let mut end = start;
     let mut is_float = false;
+    let mut seen_dot = false;
     while let Some(&b) = bytes.get(end) {
         if b.is_ascii_alphanumeric() || b == b'_' {
             end += 1;
         } else if b == b'.' {
+            // One decimal point at most: `1.2.3f64` lexes as `1.2` followed by
+            // a member access, exactly as the compiler reads it.
             // Do not consume range operators `..` or `...` or method calls `.foo`
             let next = bytes.get(end + 1).copied();
-            if next.is_some_and(|nb| nb.is_ascii_digit()) {
+            if !seen_dot && next.is_some_and(|nb| nb.is_ascii_digit()) {
                 is_float = true;
+                seen_dot = true;
                 end += 1;
             } else {
                 break;
@@ -92,7 +96,7 @@ fn try_scan_numeric(bytes: &[u8], start: usize) -> Option<(usize, SyntaxKind, bo
     Some((end, kind, false))
 }
 
-fn scan_template_string(bytes: &[u8], start: usize) -> usize {
+fn scan_template_string(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut i = start + 1; // skip opening backtick
     let mut brace_stack: Vec<usize> = Vec::new();
     while i < bytes.len() {
@@ -103,7 +107,7 @@ fn scan_template_string(bytes: &[u8], start: usize) -> usize {
         }
         if brace_stack.is_empty() {
             if b == b'`' {
-                return i + 1;
+                return (i + 1, true);
             }
             if b == b'&' && bytes.get(i + 1) == Some(&b'{') {
                 brace_stack.push(1);
@@ -141,23 +145,56 @@ fn scan_template_string(bytes: &[u8], start: usize) -> usize {
             i += 1;
         }
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
-fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+/// Why a quoted literal scan stopped, mirroring the compiler's wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotedEnd {
+    Closed,
+    Newline,
+    Eof,
+}
+
+fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> (usize, QuotedEnd) {
     let mut i = start + 1;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
+            // An escaped newline still ends the line for the compiler, but a
+            // trailing backslash at end of file must not run past the input.
+            if bytes.get(i + 1) == Some(&b'\n') {
+                return (i, QuotedEnd::Newline);
+            }
             i = (i + 2).min(bytes.len());
             continue;
         }
+        if b == b'\n' {
+            // A string or char literal never crosses a newline; stopping here
+            // keeps the rest of the file lexable instead of swallowing it.
+            return (i, QuotedEnd::Newline);
+        }
         if b == quote {
-            return i + 1;
+            return (i + 1, QuotedEnd::Closed);
         }
         i += 1;
     }
-    bytes.len()
+    (bytes.len(), QuotedEnd::Eof)
+}
+
+/// How many characters a closed char literal holds, counting one escape
+/// sequence as one character. `None` for non-char-shaped text.
+fn char_literal_len(text: &str) -> Option<usize> {
+    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut count = 0usize;
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        count += 1;
+        if ch == '\\' {
+            let _ = chars.next();
+        }
+    }
+    Some(count)
 }
 
 fn advance_line_col(text: &str, line: &mut u32, col: &mut u32) {
@@ -185,6 +222,7 @@ pub fn lex(source: &str) -> (Vec<LexToken<'_>>, Vec<CompilerDiagnostic>) {
         let tok_col = col;
         let b = bytes[i];
 
+        let mut literal_diag: Option<(&str, &str)> = None;
         let (end, kind, is_lex_003) = if b.is_ascii_whitespace() {
             let mut e = i + 1;
             while e < bytes.len() && bytes[e].is_ascii_whitespace() {
@@ -209,15 +247,31 @@ pub fn lex(source: &str) -> (Vec<LexToken<'_>>, Vec<CompilerDiagnostic>) {
             }
             (e, SyntaxKind::BlockComment, false)
         } else if b == b'`' {
-            (
-                scan_template_string(bytes, i),
-                SyntaxKind::TemplateString,
-                false,
-            )
+            let (e, closed) = scan_template_string(bytes, i);
+            if !closed {
+                literal_diag = Some(("NITPICK-LEX-006", "unterminated template literal"));
+            }
+            (e, SyntaxKind::TemplateString, false)
         } else if b == b'"' {
-            (scan_quoted(bytes, i, b'"'), SyntaxKind::StringLit, false)
+            let (e, end_kind) = scan_quoted(bytes, i, b'"');
+            literal_diag = match end_kind {
+                QuotedEnd::Closed => None,
+                QuotedEnd::Newline => Some(("NITPICK-LEX-005", "newline in a string literal")),
+                QuotedEnd::Eof => Some(("NITPICK-LEX-005", "unterminated string literal")),
+            };
+            (e, SyntaxKind::StringLit, false)
         } else if b == b'\'' {
-            (scan_quoted(bytes, i, b'\''), SyntaxKind::CharLit, false)
+            let (e, end_kind) = scan_quoted(bytes, i, b'\'');
+            literal_diag = match end_kind {
+                QuotedEnd::Closed => (char_literal_len(&source[i..e]) != Some(1)).then_some((
+                    "NITPICK-LEX-008",
+                    "a character literal holds exactly one character; this one holds more",
+                )),
+                QuotedEnd::Newline | QuotedEnd::Eof => {
+                    Some(("NITPICK-LEX-008", "unterminated character literal"))
+                }
+            };
+            (e, SyntaxKind::CharLit, false)
         } else if b == b'_' && matches!(bytes.get(i + 1), Some(b'?' | b'!' | b'~' | b'^')) {
             // CRITICAL: _?, _!, _~, _^ MUST match BEFORE identifiers!
             let k = match bytes.get(i + 1).copied() {
@@ -351,6 +405,20 @@ pub fn lex(source: &str) -> (Vec<LexToken<'_>>, Vec<CompilerDiagnostic>) {
                 message: format!(
                     "C-style prefix literal `{text}` is forbidden; use Nitpick base suffixes (`hex`, `bin`, `oct`)"
                 ),
+                rel_path: String::new(),
+                range: LineColRange {
+                    start_line: tok_line,
+                    start_col: tok_col,
+                    end_line: line,
+                    end_col: col,
+                },
+            });
+        }
+        if let Some((code, message)) = literal_diag {
+            diagnostics.push(CompilerDiagnostic {
+                code: code.to_owned(),
+                severity: "error".to_owned(),
+                message: message.to_owned(),
                 rel_path: String::new(),
                 range: LineColRange {
                     start_line: tok_line,

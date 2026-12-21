@@ -33,6 +33,18 @@ impl IntInterval {
         format!("[{lo}, {hi}]")
     }
 
+    pub fn intersect(self, other: Self) -> Self {
+        let min = match (self.min, other.min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let max = match (self.max, other.max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self { min, max }
+    }
+
     pub fn subsumed_by(self, sup: Self) -> Result<(), i128> {
         if let Some(sup_lo) = sup.min {
             match self.min {
@@ -69,6 +81,99 @@ pub fn parse_nitpick_int(raw: &str) -> Option<i128> {
         .or_else(|| s.strip_suffix("u8"))
         .unwrap_or(&s);
     stripped.parse::<i128>().ok()
+}
+
+/// The rule a `limit<name>` clause pulls in, if this clause is one.
+fn clause_limit_ref(clause: &str) -> Option<String> {
+    let compact: String = clause.split_whitespace().collect();
+    compact
+        .strip_prefix("limit<")?
+        .strip_suffix('>')
+        .map(str::to_owned)
+}
+
+/// Whether value `v` satisfies one clause. `None` when the clause is not a
+/// form this evaluator understands — callers must not read that as a pass.
+/// `limit<name>` clauses resolve through `clauses_of` with a visited set, so
+/// a rule that (transitively) includes itself cannot loop forever.
+fn eval_clause_value(
+    clause: &str,
+    v: i128,
+    clauses_of: &BTreeMap<String, Vec<String>>,
+    visiting: &mut BTreeSet<String>,
+) -> Option<bool> {
+    let compact: String = clause.split_whitespace().collect();
+    let c = compact.as_str();
+    if let Some(name) = c.strip_prefix("limit<").and_then(|s| s.strip_suffix('>')) {
+        if !visiting.insert(name.to_owned()) {
+            return None;
+        }
+        let inner = clauses_of.get(name)?;
+        let mut all = true;
+        for sub in inner.clone() {
+            match eval_clause_value(&sub, v, clauses_of, visiting) {
+                Some(true) => {}
+                Some(false) => all = false,
+                None => {
+                    visiting.remove(name);
+                    return None;
+                }
+            }
+        }
+        visiting.remove(name);
+        return Some(all);
+    }
+    if let Some(rest) = c.strip_prefix("$%") {
+        let (k, r, negated) = if let Some((k, r)) = rest.split_once("==") {
+            (k, r, false)
+        } else if let Some((k, r)) = rest.split_once("!=") {
+            (k, r, true)
+        } else {
+            return None;
+        };
+        let k = parse_nitpick_int(k)?;
+        let r = parse_nitpick_int(r)?;
+        if k == 0 {
+            return None;
+        }
+        let equal = v.rem_euclid(k) == r;
+        return Some(equal != negated);
+    }
+    // Longest operators first, so `$>=` is not read as `$>`.
+    for op in ["$>=", "$<=", "$==", "$!=", "$>", "$<"] {
+        if let Some(rhs) = c.strip_prefix(op) {
+            let k = parse_nitpick_int(rhs)?;
+            return Some(match op {
+                "$>=" => v >= k,
+                "$<=" => v <= k,
+                "$==" => v == k,
+                "$!=" => v != k,
+                "$>" => v > k,
+                _ => v < k,
+            });
+        }
+    }
+    None
+}
+
+/// Whether `v` satisfies every clause of `rule`; `None` when the rule is
+/// unknown or some clause cannot be evaluated.
+fn eval_rule_value(
+    clauses_of: &BTreeMap<String, Vec<String>>,
+    rule: &str,
+    v: i128,
+) -> Option<bool> {
+    let clauses = clauses_of.get(rule)?.clone();
+    let mut visiting = BTreeSet::from([rule.to_owned()]);
+    let mut all = true;
+    for clause in &clauses {
+        match eval_clause_value(clause, v, clauses_of, &mut visiting) {
+            Some(true) => {}
+            Some(false) => all = false,
+            None => return None,
+        }
+    }
+    Some(all)
 }
 
 pub fn eval_clauses_interval(clauses: &[String]) -> IntInterval {
@@ -173,134 +278,240 @@ fn called_names<'a>(tokens: &[LexToken<'a>]) -> BTreeSet<&'a str> {
     calls
 }
 
-fn extract_rules(
-    root: &nitpick_syntax::SyntaxNode,
-) -> (Vec<RuleAnalysis>, BTreeMap<String, IntInterval>) {
-    let mut rules = Vec::new();
-    let mut intervals = BTreeMap::new();
+/// One parsed `Rules<…>:name = { … }` declaration, before resolution.
+#[derive(Debug)]
+struct RawRule {
+    name: String,
+    target_type: String,
+    clauses: Vec<String>,
+}
 
+fn parse_raw_rules(root: &nitpick_syntax::SyntaxNode) -> Vec<RawRule> {
+    let mut raw = Vec::new();
     for node in root.children() {
         if node.kind() != SyntaxKind::RulesDecl {
             continue;
         }
         let text = node.text().to_string();
-        let target_type = text
-            .find('<')
-            .and_then(|s| {
-                text[s + 1..]
-                    .find('>')
-                    .map(|e| text[s + 1..s + 1 + e].trim().to_owned())
-            })
-            .unwrap_or_else(|| "int32".to_owned());
-        let rule_name = text
-            .find(">:")
-            .map(|p| {
-                text[p + 2..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<String>()
-            })
-            .unwrap_or_else(|| "unknown".to_owned());
-        let body = text
-            .find('{')
-            .and_then(|s| text.rfind('}').map(|e| &text[s + 1..e]))
-            .unwrap_or("");
-        let clauses: Vec<String> = body
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let interval = eval_clauses_interval(&clauses);
-        let includes_vacant_zero = interval.contains(0);
-        intervals.insert(rule_name.clone(), interval);
-        rules.push(RuleAnalysis {
-            rule_name,
+        let toks = code_tokens(&text);
+        // Header by token, so `Rules<int32> : r_spaced` names the same rule
+        // as `Rules<int32>:r_spaced`; searching raw text for `>:` missed it.
+        let mut target_type = "int32".to_owned();
+        let mut rule_name = None;
+        let mut i = 0;
+        while i < toks.len() {
+            if toks[i].kind == SyntaxKind::LAngle && rule_name.is_none() {
+                let mut ty = String::new();
+                let mut j = i + 1;
+                while j < toks.len() && toks[j].kind != SyntaxKind::RAngle {
+                    ty.push_str(toks[j].text);
+                    j += 1;
+                }
+                if !ty.is_empty() {
+                    target_type = ty;
+                }
+                // The name follows the `:` after the closing angle.
+                let mut k = j + 1;
+                if toks.get(k).is_some_and(|t| t.kind == SyntaxKind::Colon) {
+                    k += 1;
+                    if let Some(n) = toks.get(k).filter(|t| is_name(t)) {
+                        rule_name = Some(n.text.to_owned());
+                    }
+                }
+                break;
+            }
+            i += 1;
+        }
+        let Some(rule_name) = rule_name else { continue };
+        // Clauses are the comma-separated spans between the braces, cut at
+        // top-level commas so a comma inside a clause cannot split it.
+        let Some(open) = toks.iter().position(|t| t.kind == SyntaxKind::LBrace) else {
+            continue;
+        };
+        let mut clauses = Vec::new();
+        let mut depth = 0usize;
+        let mut span_start = toks[open].end as usize;
+        for tok in &toks[open + 1..] {
+            match tok.kind {
+                SyntaxKind::LBrace | SyntaxKind::LParen | SyntaxKind::LBracket => depth += 1,
+                SyntaxKind::RBrace if depth == 0 => {
+                    let piece = text[span_start..tok.start as usize].trim();
+                    if !piece.is_empty() {
+                        clauses.push(piece.to_owned());
+                    }
+                    break;
+                }
+                SyntaxKind::RBrace | SyntaxKind::RParen | SyntaxKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                }
+                SyntaxKind::Comma if depth == 0 => {
+                    let piece = text[span_start..tok.start as usize].trim();
+                    if !piece.is_empty() {
+                        clauses.push(piece.to_owned());
+                    }
+                    span_start = tok.end as usize;
+                }
+                _ => {}
+            }
+        }
+        raw.push(RawRule {
+            name: rule_name,
             target_type,
             clauses,
-            includes_vacant_zero,
-            interval_summary: interval.format_summary(),
         });
     }
+    raw
+}
+
+/// Resolves each rule's interval, intersecting the intervals of rules it
+/// pulls in with `limit<…>` clauses. A reference cycle contributes no bounds
+/// beyond the rule's own clauses instead of looping.
+fn resolve_intervals(raw: &[RawRule]) -> BTreeMap<String, IntInterval> {
+    fn resolve(
+        name: &str,
+        by_name: &BTreeMap<String, &RawRule>,
+        memo: &mut BTreeMap<String, IntInterval>,
+        visiting: &mut BTreeSet<String>,
+    ) -> IntInterval {
+        if let Some(iv) = memo.get(name) {
+            return *iv;
+        }
+        let Some(rule) = by_name.get(name) else {
+            return IntInterval {
+                min: None,
+                max: None,
+            };
+        };
+        if !visiting.insert(name.to_owned()) {
+            return eval_clauses_interval(&rule.clauses);
+        }
+        let mut interval = eval_clauses_interval(&rule.clauses);
+        for clause in &rule.clauses {
+            if let Some(other) = clause_limit_ref(clause) {
+                let sub = resolve(&other, by_name, memo, visiting);
+                interval = interval.intersect(sub);
+            }
+        }
+        visiting.remove(name);
+        memo.insert(name.to_owned(), interval);
+        interval
+    }
+    let by_name: BTreeMap<String, &RawRule> = raw.iter().map(|r| (r.name.clone(), r)).collect();
+    let mut memo = BTreeMap::new();
+    for rule in raw {
+        resolve(&rule.name, &by_name, &mut memo, &mut BTreeSet::new());
+    }
+    memo
+}
+
+fn extract_rules(
+    root: &nitpick_syntax::SyntaxNode,
+) -> (Vec<RuleAnalysis>, BTreeMap<String, IntInterval>) {
+    let raw = parse_raw_rules(root);
+    let intervals = resolve_intervals(&raw);
+    let clauses_of: BTreeMap<String, Vec<String>> = raw
+        .iter()
+        .map(|r| (r.name.clone(), r.clauses.clone()))
+        .collect();
+    let rules = raw
+        .into_iter()
+        .map(|rule| {
+            let interval = intervals.get(&rule.name).copied().unwrap_or(IntInterval {
+                min: None,
+                max: None,
+            });
+            // Clause-accurate when every clause can be evaluated (a parity
+            // rule's interval alone would still answer for 0 correctly, but
+            // a `$ != 0` rule's would not); the interval is the fallback.
+            let includes_vacant_zero =
+                eval_rule_value(&clauses_of, &rule.name, 0).unwrap_or_else(|| interval.contains(0));
+            RuleAnalysis {
+                rule_name: rule.name,
+                target_type: rule.target_type,
+                clauses: rule.clauses,
+                includes_vacant_zero,
+                interval_summary: interval.format_summary(),
+            }
+        })
+        .collect();
     (rules, intervals)
 }
 
-fn tarjan_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
-    struct State<'a> {
-        graph: &'a BTreeMap<String, BTreeSet<String>>,
-        index: usize,
-        indices: BTreeMap<String, usize>,
-        lowlink: BTreeMap<String, usize>,
-        stack: Vec<String>,
-        on_stack: BTreeSet<String>,
-        sccs: Vec<Vec<String>>,
-    }
-
-    impl State<'_> {
-        fn strongconnect(&mut self, v: &str) {
-            self.indices.insert(v.to_owned(), self.index);
-            self.lowlink.insert(v.to_owned(), self.index);
-            self.index += 1;
-            self.stack.push(v.to_owned());
-            self.on_stack.insert(v.to_owned());
-
-            if let Some(neighbors) = self.graph.get(v) {
-                let list: Vec<String> = neighbors.iter().cloned().collect();
-                for w in list {
-                    if !self.indices.contains_key(&w) {
-                        self.strongconnect(&w);
-                        let lw = self.lowlink.get(&w).copied().unwrap_or(usize::MAX);
-                        let lv = self.lowlink.get(v).copied().unwrap_or(usize::MAX);
-                        self.lowlink.insert(v.to_owned(), lv.min(lw));
-                    } else if self.on_stack.contains(&w) {
-                        let iw = self.indices.get(&w).copied().unwrap_or(usize::MAX);
-                        let lv = self.lowlink.get(v).copied().unwrap_or(usize::MAX);
-                        self.lowlink.insert(v.to_owned(), lv.min(iw));
-                    }
+/// Strongly connected components of the call graph that recurse (more than
+/// one member, or a self-loop). Iterative Kosaraju: a generated file with a
+/// very long call chain must not overflow the stack the way a recursive
+/// Tarjan walk did.
+fn recursive_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+    // Pass 1: finishing order by iterative DFS.
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut finish: Vec<&str> = Vec::new();
+    for root in graph.keys() {
+        if !visited.insert(root.as_str()) {
+            continue;
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(root.as_str(), 0)];
+        while let Some(&(v, next)) = stack.last() {
+            let neighbors: Vec<&str> = graph
+                .get(v)
+                .map(|ns| ns.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            if next < neighbors.len() {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
                 }
-            }
-
-            if self.lowlink.get(v) == self.indices.get(v) {
-                let mut scc = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack.remove(&w);
-                    let done = w == v;
-                    scc.push(w);
-                    if done {
-                        break;
-                    }
+                let w = neighbors[next];
+                if visited.insert(w) {
+                    stack.push((w, 0));
                 }
-                let is_self_rec =
-                    scc.len() == 1 && self.graph.get(&scc[0]).is_some_and(|n| n.contains(&scc[0]));
-                if scc.len() > 1 || is_self_rec {
-                    scc.sort();
-                    self.sccs.push(scc);
-                }
+            } else {
+                finish.push(v);
+                stack.pop();
             }
         }
     }
-
-    let mut st = State {
-        graph,
-        index: 0,
-        indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
-        stack: Vec::new(),
-        on_stack: BTreeSet::new(),
-        sccs: Vec::new(),
-    };
-    let nodes: Vec<String> = graph.keys().cloned().collect();
-    for v in nodes {
-        if !st.indices.contains_key(&v) {
-            st.strongconnect(&v);
+    // Reverse graph.
+    let mut reversed: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (v, ns) in graph {
+        reversed.entry(v.as_str()).or_default();
+        for w in ns {
+            reversed.entry(w.as_str()).or_default().push(v.as_str());
         }
     }
-    st.sccs
+    // Pass 2: components in reverse finishing order.
+    let mut assigned: BTreeSet<&str> = BTreeSet::new();
+    let mut sccs = Vec::new();
+    for root in finish.iter().rev().copied() {
+        if !assigned.insert(root) {
+            continue;
+        }
+        let mut component = vec![root.to_owned()];
+        let mut stack = vec![root];
+        while let Some(v) = stack.pop() {
+            if let Some(ns) = reversed.get(v) {
+                for &w in ns {
+                    if assigned.insert(w) {
+                        component.push(w.to_owned());
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+        let is_self_rec = component.len() == 1
+            && graph
+                .get(&component[0])
+                .is_some_and(|n| n.contains(&component[0]));
+        if component.len() > 1 || is_self_rec {
+            component.sort();
+            sccs.push(component);
+        }
+    }
+    sccs
 }
 
 #[derive(Debug, Default)]
 pub struct LimitRuleAnalyzer {
     known_intervals: BTreeMap<String, IntInterval>,
+    known_clauses: BTreeMap<String, Vec<String>>,
 }
 
 impl LimitRuleAnalyzer {
@@ -309,23 +520,26 @@ impl LimitRuleAnalyzer {
     }
 
     pub fn from_source(source: &str) -> Self {
-        let (_, known_intervals) = extract_rules(&parse_syntax_tree(source));
-        Self { known_intervals }
+        let raw = parse_raw_rules(&parse_syntax_tree(source));
+        let known_intervals = resolve_intervals(&raw);
+        let known_clauses = raw.into_iter().map(|r| (r.name, r.clauses)).collect();
+        Self {
+            known_intervals,
+            known_clauses,
+        }
     }
 
+    /// Whether each literal satisfies *every* clause of the rule — parity
+    /// and `limit<…>` clauses included, not just the interval hull. An
+    /// unknown rule, an unparsable literal, or a clause this evaluator does
+    /// not understand reports `false`: never a silent pass.
     pub fn evaluate_samples(&self, rule_name: &str, literals: &[String]) -> Vec<(String, bool)> {
-        let interval = self
-            .known_intervals
-            .get(rule_name)
-            .copied()
-            .unwrap_or(IntInterval {
-                min: None,
-                max: None,
-            });
         literals
             .iter()
             .map(|lit| {
-                let ok = parse_nitpick_int(lit).is_some_and(|v| interval.contains(v));
+                let ok = parse_nitpick_int(lit)
+                    .and_then(|v| eval_rule_value(&self.known_clauses, rule_name, v))
+                    .unwrap_or(false);
                 (lit.clone(), ok)
             })
             .collect()
@@ -342,7 +556,14 @@ impl LimitRulePort for LimitRuleAnalyzer {
         let source = &cst.lossless_text;
         let lines = LineIndex::new(source);
         let root = parse_syntax_tree(source);
-        let (rules, intervals) = extract_rules(&root);
+        let (rules, _intervals) = extract_rules(&root);
+        // Vacant-zero is clause-accurate, as computed for the rule list:
+        // a `$ != 0i32` rule's interval hull contains 0 but the rule does not.
+        let excludes_zero: BTreeSet<&str> = rules
+            .iter()
+            .filter(|r| !r.includes_vacant_zero)
+            .map(|r| r.rule_name.as_str())
+            .collect();
 
         let mut vacant_zero_struct_violations = Vec::new();
         let mut limit_fields: BTreeSet<String> = BTreeSet::new();
@@ -381,7 +602,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
                     };
                     let rule_name = w[2].text;
                     limit_fields.insert(field.text.to_owned());
-                    if intervals.get(rule_name).is_some_and(|iv| !iv.contains(0)) {
+                    if excludes_zero.contains(rule_name) {
                         vacant_zero_struct_violations.push(CompilerDiagnostic {
                             code: "NITPICK-TYPE-077".to_owned(),
                             severity: "error".to_owned(),
@@ -501,7 +722,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
             vacant_zero_struct_violations,
             address_taken_violations,
             unbounded_or_missing_decreases,
-            recursive_sccs: tarjan_sccs(&call_graph),
+            recursive_sccs: recursive_sccs(&call_graph),
         })
     }
 
@@ -637,6 +858,54 @@ mod tests {
         assert_eq!(rep.vacant_zero_struct_violations[0].range.start_line, 2);
         assert_eq!(rep.address_taken_violations.len(), 1);
         assert_eq!(rep.address_taken_violations[0].range.start_line, 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limit_refs_intersect_and_all_clauses_are_evaluated() -> ProtoResult<()> {
+        let src = "Rules<int32>:r_positive = { $ > 0i32 };\nRules<int32> : r_small = { limit<r_positive>, $ < 100i32 };\nRules<int32>:EvenIdx = { $ % 2i32 == 0i32 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        let rep = analyzer
+            .analyze_rules(&SyntaxEngine::new().parse_cst(src), &empty_bundle())
+            .await?;
+        let names: Vec<&str> = rep.rules.iter().map(|r| r.rule_name.as_str()).collect();
+        assert_eq!(names, ["r_positive", "r_small", "EvenIdx"], "{rep:?}");
+        // The `limit<r_positive>` clause contributes its lower bound.
+        assert_eq!(rep.rules[1].interval_summary, "[1, 99]", "{rep:?}");
+        let samples = |rule: &str, lits: &[&str]| -> Vec<bool> {
+            analyzer
+                .evaluate_samples(
+                    rule,
+                    &lits.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                )
+                .into_iter()
+                .map(|(_, ok)| ok)
+                .collect()
+        };
+        assert_eq!(
+            samples("r_small", &["-5i32", "0i32", "50i32", "100i32"]),
+            [false, false, true, false]
+        );
+        assert_eq!(samples("EvenIdx", &["3i32", "4i32"]), [false, true]);
+        // A misspelled rule passes nothing.
+        assert_eq!(samples("r_smal", &["1i32"]), [false]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_call_chains_do_not_overflow() -> ProtoResult<()> {
+        let mut src = String::new();
+        for i in 0..3_000 {
+            src.push_str(&format!(
+                "func:f{i} = int32(int32:n) {{ pass f{}(n); }};\n",
+                i + 1
+            ));
+        }
+        src.push_str("func:f3000 = int32(int32:n) { pass n; };\n");
+        let rep = LimitRuleAnalyzer::from_source(&src)
+            .analyze_rules(&SyntaxEngine::new().parse_cst(&src), &empty_bundle())
+            .await?;
+        assert!(rep.recursive_sccs.is_empty());
         Ok(())
     }
 

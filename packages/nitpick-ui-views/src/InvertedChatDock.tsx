@@ -44,10 +44,14 @@ export interface UiDiffProposal {
 export interface InvertedChatDockProps {
   readonly messages: readonly UiChatMessage[];
   readonly proposals: readonly UiDiffProposal[];
-  readonly ollamaModels: readonly string[];
-  readonly onSendMessage?: (markdown: string) => void;
+  /** Local Ollama models, or `null` when Ollama has not answered. */
+  readonly ollamaModels: readonly string[] | null;
+  /** Resolves `false` when the send failed, so the draft can be kept. */
+  readonly onSendMessage?: (markdown: string) => Promise<boolean> | boolean | void;
   readonly onApproveProposal?: (proposalId: string) => void;
   readonly onRejectProposal?: (proposalId: string) => void;
+  /** Proposal whose decision is in flight; its buttons are disabled. */
+  readonly busyProposalId?: string | null;
 }
 
 export function InvertedChatDock({
@@ -57,17 +61,23 @@ export function InvertedChatDock({
   onSendMessage,
   onApproveProposal,
   onRejectProposal,
+  busyProposalId,
 }: InvertedChatDockProps) {
   const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
   const pending = proposals.filter((p) => p.status === "pending_user_approval");
 
   return (
     <div className="npk-pane npk-chat-dock">
       <div className="npk-pane-header">
         <span className="npk-pane-title">Inverted MCP AI Chat & Gated Diffs</span>
-        <span className="npk-badge npk-badge-ok">
-          Ollama: {ollamaModels.length > 0 ? ollamaModels.length : 0} local
-        </span>
+        {ollamaModels === null ? (
+          <span className="npk-badge npk-badge-muted">Ollama: unknown</span>
+        ) : ollamaModels.length > 0 ? (
+          <span className="npk-badge npk-badge-ok">Ollama: {ollamaModels.length} local</span>
+        ) : (
+          <span className="npk-badge npk-badge-warn">Ollama: 0 local</span>
+        )}
       </div>
 
       <div className="npk-sub">
@@ -96,6 +106,7 @@ export function InvertedChatDock({
                 <button
                   type="button"
                   className="npk-btn npk-btn-primary"
+                  disabled={busyProposalId === p.proposalId}
                   onClick={() => onApproveProposal?.(p.proposalId)}
                 >
                   Accept &amp; Apply
@@ -103,6 +114,7 @@ export function InvertedChatDock({
                 <button
                   type="button"
                   className="npk-btn"
+                  disabled={busyProposalId === p.proposalId}
                   onClick={() => onRejectProposal?.(p.proposalId)}
                 >
                   Reject
@@ -139,19 +151,26 @@ export function InvertedChatDock({
         onSubmit={(e) => {
           e.preventDefault();
           const trimmed = draft.trim();
-          if (trimmed.length === 0) return;
-          onSendMessage?.(trimmed);
-          setDraft("");
+          if (trimmed.length === 0 || sending) return;
+          setSending(true);
+          // The draft is cleared only after the send succeeds; a failed
+          // send used to destroy the typed message.
+          void Promise.resolve(onSendMessage?.(trimmed))
+            .then((sent) => {
+              if (sent !== false) setDraft("");
+            })
+            .finally(() => setSending(false));
         }}
       >
         <input
           type="text"
           className="npk-input"
+          aria-label="Message connected agents"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           placeholder="Message connected agents (@agy, @codex, @muse)..."
         />
-        <button type="submit" className="npk-btn npk-btn-primary">
+        <button type="submit" className="npk-btn npk-btn-primary" disabled={sending}>
           Send
         </button>
       </form>

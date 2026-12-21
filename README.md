@@ -2,18 +2,18 @@
 
 Anvil is a local editor for the [Nitpick programming language](https://github.com/alternative-intelligence-cp/nitpick). Write a `.npk` program, inspect the errors that can reach its `failsafe` handler, and check compiler-generated obligations with Z3. The same Rust daemon, `nitpickd`, serves the browser workbench and provides a language server for VS Code and Neovim.
 
-[Download 0.0.5](https://github.com/shaglama/npkide/releases/tag/0.0.5) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.0.5](meta/0.0.5.md)
+[Download 0.0.6](https://github.com/shaglama/npkide/releases/tag/0.0.6) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.0.6](meta/0.0.6.md)
 
 ![Anvil showing hello.npk, the compiler diagnostics panel and the reachable failsafe errors](docs/anvil.png)
 
 ## Quick start on Linux
 
-The prebuilt archive targets **Linux x86-64 with glibc 2.39 or newer**. Download the [Linux archive](https://github.com/shaglama/npkide/releases/download/0.0.5/npkide-0.0.5-linux-x86_64.tar.gz) and [SHA-256 checksums](https://github.com/shaglama/npkide/releases/download/0.0.5/SHA256SUMS.txt) into the same directory. Run these commands there.
+The prebuilt archive targets **Linux x86-64 with glibc 2.39 or newer**. Download the [Linux archive](https://github.com/shaglama/npkide/releases/download/0.0.6/npkide-0.0.6-linux-x86_64.tar.gz) and [SHA-256 checksums](https://github.com/shaglama/npkide/releases/download/0.0.6/SHA256SUMS.txt) into the same directory. Run these commands there.
 
 ```sh
-grep '  npkide-0.0.5-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum --check -
-tar -xzf npkide-0.0.5-linux-x86_64.tar.gz
-cd npkide-0.0.5-linux-x86_64
+grep '  npkide-0.0.6-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum --check -
+tar -xzf npkide-0.0.6-linux-x86_64.tar.gz
+cd npkide-0.0.6-linux-x86_64
 mkdir -p demo
 cp share/nitpick-ide/onboarding/lesson_01.npk demo/
 ./bin/anvil --workspace "$PWD/demo" --port 4317
@@ -21,7 +21,7 @@ cp share/nitpick-ide/onboarding/lesson_01.npk demo/
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317). The first lesson shows how to handle an error returned by a function. With `npkc` installed, click **Analyze** and look for `lesson_01.EBadInput` in **Failsafe**. Use **Docs** to search for `D-179` or load another example. Stop the daemon with Ctrl+C, which also removes its endpoint and token files. If the port is busy, use `--port 0` and open the address printed in the terminal.
 
-**Use a trusted local workspace.** Anvil binds to IPv4 loopback. The workbench API can write files and run native code, and does not require an MCP token. Keep the port private and avoid running it on an untrusted shared host. The compiler and programs run with your account's permissions.
+**Use a trusted local workspace.** Anvil binds to IPv4 loopback. The workbench API can write files and run native code, so every call needs a per-start token that only the page Anvil serves carries. A website open in your browser and a connected MCP agent therefore cannot write files or approve diffs; an MCP client approving its own proposal is refused. Other software running on this computer can still fetch that page and read the token, so keep the port private and avoid running Anvil on an untrusted shared host. The compiler and programs run with your account's permissions.
 
 ### Toolchain
 
@@ -52,9 +52,9 @@ Z3 4.16 is the tested solver. Older solvers that do not know the `lp.dio` option
 ## Working in Anvil
 
 - **Edit and save.** Switch between `.npk`, `.toml` and `.md` files without losing drafts. Ctrl/Cmd+S saves. Ctrl/Cmd+Shift+S saves a copy under a new name. If a file changed on disk, use **Save as** to preserve your draft or **Reload** to read the disk version. When renaming a Nitpick file, update its `mod:` declaration to match the new filename.
-- **Inspect a program.** **Analyze** checks the active buffer in a temporary workspace. Save changes in other modules first. Click a diagnostic to jump to its source. A diagnostic in another workspace file, including one in a subfolder, opens that file at the reported line. Formatting and suggested edits are undoable. Review generated `failsafe` branches and choose appropriate exit codes before saving.
+- **Inspect a program.** **Analyze** checks the active buffer in a temporary workspace. Save changes in other modules first. Click a diagnostic to jump to its source. A diagnostic in another workspace file, including one in a subfolder, opens that file at the reported line. Formatting and suggested edits are undoable; Shift+Alt+F formats in the editor and Ctrl+. offers the same fixes there. The **Borrows** pane follows the function around the cursor, and the file list picks up files created outside Anvil. Review generated `failsafe` branches and choose appropriate exit codes before saving.
 - **Verify obligations.** **Verify Z3** runs the compiler and solver on demand. Review open obligations separately from discharged ones. The results apply to the current input and solver limits. Editing or switching files clears previous results.
-- **Compare builds.** Save first. After confirmation, Anvil builds and executes the program at `-O0` and `-O2`, then compares output and exit status and displays an LLVM IR diff. The pane says which of the two differ and shows what each run wrote to standard error. When an exit status is the `exit` of exactly one failsafe arm, and no other `exit` in the file uses that status, the pane names that arm. Several errors that share one `exit` are listed together. A status that another function also exits with, or that only the `*` arm uses, stays unnamed. Both runs can have side effects.
+- **Compare builds.** Save first. After confirmation, Anvil builds and executes the program at `-O0` and `-O2`, then compares output and exit status and displays an LLVM IR diff. The pane says which of the two differ and shows what each run wrote to standard error. A run killed by a signal reports `-signal`, so two different crashes never compare as matching. When an exit status is the `exit` of exactly one failsafe arm, and no other `exit` in the file uses that status, the pane names that arm. Several errors that share one `exit` are listed together. A status that another function also exits with, or that only the `*` arm uses, stays unnamed. Both runs can have side effects.
 - **Search the docs.** **Docs** searches the offline bundle and shows each stored section. A section longer than 4,000 characters was cut at that limit when the bundle was built, and the pane says so. Hover in VS Code or Neovim still shows a short excerpt.
 - **Review proposals.** Connect an external client using the [MCP walkthrough](packaging/onboarding/06_inverted_mcp_harness.md). **Chat & Diffs** shows the default thread with the time of each message and lets you review proposed edits. A connected client can ask which file and line you are looking at, and can point the editor at a location. Anvil does not generate replies itself.
 
@@ -71,24 +71,24 @@ Both integrations start `nitpickd --lsp` over stdio. Make the extracted `bin` di
 | Completion | Keywords plus the names the current file declares. |
 | Hover | Your own declaration first. The offline documentation card for language keywords and diagnostic codes otherwise. |
 | Formatting | The same formatter as `npkfmt`, with the project's formatter settings. |
-| Lexical diagnostics | Immediate, with quick fixes for unsupported numeric prefixes. |
+| Lexical diagnostics | Immediate, including unterminated literals, with quick fixes for unsupported numeric prefixes, compound `Result` guards, `?!` precedence and discarded call results. Every quick fix is tested by applying it. |
 | Document symbols | The outline of the current file. |
 
-Compiler diagnostics need a folder: a single loose file, or a folder that is `/` or your home directory, gets the other features only. They refresh on open and on save, never while you type. Use Anvil for Z3 verification, reachability from the compiler and build comparison.
+Compiler diagnostics need a folder: a single loose file, or a folder that is `/` or your home directory, gets the other features only. They refresh on open and on save, never while you type. **Inspect Failsafe Source** uses the compiler's latest finished run for the file; before one exists it says so instead of reporting full coverage. Use Anvil for Z3 verification and build comparison.
 
 ### VS Code
 
-Install the [VSIX](https://github.com/shaglama/npkide/releases/download/0.0.5/nitpick-vscode-0.0.5.vsix) in VS Code 1.90 or later.
+Install the [VSIX](https://github.com/shaglama/npkide/releases/download/0.0.6/nitpick-vscode-0.0.6.vsix) in VS Code 1.90 or later.
 
 ```sh
-code --install-extension nitpick-vscode-0.0.5.vsix
+code --install-extension nitpick-vscode-0.0.6.vsix
 ```
 
 Set `nitpick.serverPath` if needed, open a `.npk` file and try **Nitpick: Inspect Failsafe Source** from the command palette. Set `nitpick.compilerDiagnostics` to `false` to keep the compiler out of the editor. If the server cannot start, the extension says so and offers the setting. **Nitpick: Restart Language Server** picks up a new path without reloading the window. See the [extension guide](packages/nitpick-vscode/README.md).
 
 ### Neovim
 
-Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.0.5/neovim-nitpick-0.0.5.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/`. In Neovim 0.11 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe` or `:NitpickFormat`. To override the default command, add this to `init.lua`.
+Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.0.6/neovim-nitpick-0.0.6.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/`. In Neovim 0.10 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe` or `:NitpickFormat`. To override the default command, add this to `init.lua`.
 
 ```lua
 require("nitpick").setup({
@@ -103,7 +103,7 @@ require("nitpick").setup({
 
 From the extracted archive, run `./bin/npkfmt --check --diff demo/lesson_01.npk` to preview formatting. The check exits with 0 for clean input, 1 for a proposed change or 2 for an error. Omit both flags to write the file in place. Use `--stdin` for pipelines.
 
-The formatter tidies and does not rewrite. It fixes indentation, the spacing around operators, commas and brackets, trailing spaces and runs of blank lines. It keeps your line breaks, comments, columns you aligned by hand and anything between `// npkfmt: off` and `// npkfmt: on`. Before writing, it checks that the program's tokens are unchanged and refuses the file otherwise. Run over the 4,593 `.npk` files in the Nitpick compiler repository, it leaves 4,053 untouched and refuses none.
+The formatter tidies and does not rewrite. It fixes indentation, the spacing around operators, commas and brackets, trailing spaces and runs of blank lines. It keeps your line breaks, comments, columns you aligned by hand and anything between `// npkfmt: off` and `// npkfmt: on`. Before writing, it checks that the program's tokens are unchanged and refuses the file otherwise. Run over the 4,563 `.npk` files in the Nitpick compiler repository, it leaves 4,025 untouched and refuses none.
 
 ### npkdb
 
@@ -150,7 +150,7 @@ python3 tests/e2e/stdio.py
 npm run test:browser
 ```
 
-With Neovim installed, run `nvim --headless -u NONE -i NONE -n -l tests/e2e/neovim.lua`. The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. The live tests exercise implemented operations. `npm test` includes a check that runs the editor's Nitpick grammar through Monaco's own tokenizer. Tests that need `npkc`, Z3, LLVM or LLDB skip themselves when the tool is missing, so run `nitpickd --doctor` first to know what a green run covered.
+With Neovim installed, run `nvim --headless -u NONE -i NONE -n -l tests/e2e/neovim.lua`. The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. The live tests exercise implemented operations. `npm test` includes a check that runs the editor's Nitpick grammar through Monaco's own tokenizer. Some Rust tests, and the compiler-diagnostics block in `stdio.py`, skip — and print that they skipped — when `npkc`, Z3, LLVM or LLDB is missing. `run_e2e.py` and the browser suite need the full toolchain and fail loudly without it, so run `nitpickd --doctor` first to know what a green run covered.
 
 ### Package a release
 
@@ -159,7 +159,7 @@ Build the UI and extension with `npm run build`, then run the following on Linux
 ```sh
 cargo build --locked --workspace --release
 python3 scripts/package_release.py
-(cd release/v0.0.5 && sha256sum --check SHA256SUMS.txt)
+(cd release/v0.0.6 && sha256sum --check SHA256SUMS.txt)
 ```
 
 To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`. Rebuild the Rust binaries after changing the bundle.

@@ -25,6 +25,24 @@ pub fn discover_runtime() -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
+/// The `exit_code` one leg reports. A normal exit keeps its status; death by
+/// signal `S` becomes `-S`, so an -O0 segfault and an -O2 abort do not both
+/// collapse to the same value and compare as identical — that difference is
+/// exactly what the dual-leg comparison exists to catch.
+fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return -signal;
+        }
+    }
+    -1
+}
+
 pub fn compare_leg_outcomes(
     leg_o0: OptLegOutcome,
     leg_o2: OptLegOutcome,
@@ -124,21 +142,13 @@ impl DiffOptRunnerService {
             });
         }
         let ll_path = work_dir.join("out.ll");
-        let emit = Command::new(npkc)
-            .arg(entry_path)
-            .arg("-o")
-            .arg(&ll_path)
-            .output()
-            .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("failed to run npkc: {e}"),
-            })?;
-        if !emit.status.success() {
-            let stderr = String::from_utf8_lossy(&emit.stderr);
-            return Err(NitpickProtoError::OracleExecFailed {
-                detail: format!("npkc failed: {stderr}"),
-            });
-        }
+        // Through `run_tool` like every other tool here, so a hung compiler
+        // times out instead of hanging the comparison forever.
+        run_tool(
+            "npkc",
+            Command::new(npkc).arg(entry_path).arg("-o").arg(&ll_path),
+        )
+        .await?;
         Ok(ll_path)
     }
 
@@ -185,7 +195,7 @@ impl DiffOptRunnerService {
         Ok((
             OptLegOutcome {
                 opt_label: label.to_owned(),
-                exit_code: output.status.code().unwrap_or(-1),
+                exit_code: exit_code_of(&output.status),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 trapped_failsafe_error: None,
@@ -299,6 +309,36 @@ mod tests {
             let failed = said(run_tool("llc -O0", &mut sh).await);
             assert!(failed.contains("llc -O0 failed"), "{failed}");
             assert!(failed.contains("bad input: line 3"), "{failed}");
+        }
+    }
+
+    #[test]
+    fn different_crash_signals_do_not_compare_identical() {
+        if cfg!(unix) {
+            let segv = std::process::Command::new("sh")
+                .args(["-c", "kill -SEGV $$"])
+                .status();
+            let abrt = std::process::Command::new("sh")
+                .args(["-c", "kill -ABRT $$"])
+                .status();
+            if let (Ok(segv), Ok(abrt)) = (segv, abrt) {
+                assert_eq!(exit_code_of(&segv), -11);
+                assert_eq!(exit_code_of(&abrt), -6);
+                let leg = |code: i32| OptLegOutcome {
+                    opt_label: "-O0".to_owned(),
+                    exit_code: code,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    trapped_failsafe_error: None,
+                };
+                let r = compare_leg_outcomes(
+                    leg(exit_code_of(&segv)),
+                    leg(exit_code_of(&abrt)),
+                    "",
+                    "",
+                );
+                assert!(!r.identical_behavior);
+            }
         }
     }
 

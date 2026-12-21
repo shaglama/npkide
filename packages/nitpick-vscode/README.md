@@ -20,4 +20,4 @@ With a folder open and `npkc` on `PATH` (or named in `NPKC`), the file is compil
 | `nitpick.serverPath` | `nitpickd` | Path to the daemon. |
 | `nitpick.compilerDiagnostics` | `true` | Compile on open and save and show the compiler's diagnostics. |
 
-For compiler reachability, Z3 verification and build comparison, open the project in [Anvil](https://github.com/shaglama/npkide#quick-start-on-linux).
+**Nitpick: Inspect Failsafe Source** reports reachability from the compiler's latest finished run for the file; before one exists it says so. For Z3 verification and build comparison, open the project in [Anvil](https://github.com/shaglama/npkide#quick-start-on-linux).

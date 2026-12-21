@@ -3,12 +3,19 @@ use rowan::{GreenNode, GreenNodeBuilder};
 use crate::lexer::LexToken;
 use crate::syntax_kind::SyntaxKind;
 
+/// Deepest block/`else if` nesting the parser will recurse into. Beyond it,
+/// braces are still consumed losslessly but as flat tokens, so opening a
+/// pathological file degrades the tree instead of overflowing the stack and
+/// taking the language server down with it.
+const MAX_NESTING_DEPTH: usize = 128;
+
 /// Infallible lossless parser: every token is emitted in exact input order into a Rowan GreenNode.
 pub fn parse_to_green_node(tokens: &[LexToken<'_>]) -> GreenNode {
     let mut p = Parser {
         tokens,
         pos: 0,
         builder: GreenNodeBuilder::new(),
+        depth: 0,
     };
     p.parse_source_file();
     p.builder.finish()
@@ -18,6 +25,7 @@ struct Parser<'a> {
     tokens: &'a [LexToken<'a>],
     pos: usize,
     builder: GreenNodeBuilder<'static>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -224,8 +232,35 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
+    /// Consumes a `{ … }` span as flat tokens with an explicit counter.
+    /// Used past `MAX_NESTING_DEPTH`, where recursing would overflow.
+    fn bump_balanced_braces(&mut self) {
+        let mut depth: usize = 0;
+        while !self.at_end() {
+            let Some(tok) = self.current() else { break };
+            if tok.kind == SyntaxKind::LBrace {
+                depth += 1;
+                self.bump();
+            } else if tok.kind == SyntaxKind::RBrace {
+                self.bump();
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            } else {
+                self.bump();
+            }
+        }
+    }
+
     fn parse_block(&mut self) {
         self.builder.start_node(SyntaxKind::Block.into());
+        if self.depth >= MAX_NESTING_DEPTH {
+            self.bump_balanced_braces();
+            self.builder.finish_node();
+            return;
+        }
+        self.depth += 1;
         if self.current().is_some_and(|t| t.kind == SyntaxKind::LBrace) {
             self.bump();
         }
@@ -252,6 +287,7 @@ impl<'a> Parser<'a> {
                 self.parse_stmt();
             }
         }
+        self.depth -= 1;
         self.builder.finish_node();
     }
 
@@ -342,6 +378,31 @@ impl<'a> Parser<'a> {
 
     fn parse_if_stmt(&mut self) {
         self.builder.start_node(SyntaxKind::IfStmt.into());
+        if self.depth >= MAX_NESTING_DEPTH {
+            // A bottomless `else if` chain: bump through this `if` header and
+            // its block flatly, then stop. Any trailing `else` is re-read by
+            // the enclosing block as ordinary tokens; lossless either way.
+            let mut paren_depth: usize = 0;
+            while !self.at_end() {
+                let Some(tok) = self.current() else { break };
+                if tok.kind == SyntaxKind::LBrace && paren_depth == 0 {
+                    self.bump_balanced_braces();
+                    break;
+                }
+                if tok.kind == SyntaxKind::LParen {
+                    paren_depth += 1;
+                } else if tok.kind == SyntaxKind::RParen {
+                    paren_depth = paren_depth.saturating_sub(1);
+                } else if tok.kind == SyntaxKind::Semi && paren_depth == 0 {
+                    self.bump();
+                    break;
+                }
+                self.bump();
+            }
+            self.builder.finish_node();
+            return;
+        }
+        self.depth += 1;
         let mut paren_depth: usize = 0;
         while !self.at_end() {
             let Some(tok) = self.current() else {
@@ -379,6 +440,7 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
+        self.depth -= 1;
         self.builder.finish_node();
     }
 

@@ -27,9 +27,42 @@ fn compiler_deadline() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Collects a drain thread's bytes, giving up after `grace` so a pipe held
+/// open by a surviving grandchild cannot stall the caller forever. The
+/// thread itself is leaked in that case; it ends when the pipe finally does.
+fn join_bounded(handle: std::thread::JoinHandle<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join().unwrap_or_default());
+    });
+    rx.recv_timeout(grace).unwrap_or_default()
+}
+
+/// Kills the child's whole process group. The child leads its own group
+/// (see below), so its pid is the group id. Goes through `/bin/kill` because
+/// the workspace forbids `unsafe`, which a direct `killpg` would need.
+#[cfg(unix)]
+fn kill_process_group(child: &mut std::process::Child) {
+    let pgid = child.id();
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Runs a command to completion or kills it at the deadline. `None` means it
 /// was killed. Output is drained on threads so a full pipe cannot stall the child.
 fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Result<Option<Output>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group, so the deadline can kill grandchildren too:
+        // with only the direct child dead, a grandchild inheriting the
+        // output pipe kept the drain threads blocked past the deadline.
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -62,14 +95,16 @@ fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Resu
             break Some(status);
         }
         if started.elapsed() >= deadline {
+            #[cfg(unix)]
+            kill_process_group(&mut child);
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let stdout = join_bounded(stdout, Duration::from_secs(2));
+    let stderr = join_bounded(stderr, Duration::from_secs(2));
     Ok(status.map(|status| Output {
         status,
         stdout,
@@ -539,6 +574,14 @@ mod tests {
         hung.args(["-c", "exec sleep 30"]);
         let started = Instant::now();
         assert!(run_with_deadline(&mut hung, Duration::from_millis(150))?.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // A grandchild that keeps the output pipe after its parent dies must
+        // not keep the caller waiting either.
+        let mut forking = Command::new("sh");
+        forking.args(["-c", "sleep 30 & wait"]);
+        let started = Instant::now();
+        assert!(run_with_deadline(&mut forking, Duration::from_millis(150))?.is_none());
         assert!(started.elapsed() < Duration::from_secs(10));
         Ok(())
     }

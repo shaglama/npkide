@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nitpick_proto::domain::{
     BindingLifecycle, BorrowClaim, BorrowSwimlaneModel, CompilerDiagnostic, LineColRange,
@@ -45,6 +45,67 @@ fn assigned_name<'a>(before_call: &[LexToken<'a>]) -> Option<&'a str> {
         .rev()
         .find(|t| t.kind == SyntaxKind::Ident)
         .map(|t| t.text)
+}
+
+/// The local a line declares: `(name, type text, is_fixed)` for
+/// `wild int8->:p = …`, `List<int32>:xs;`, `fixed int32:n = …`. The type may
+/// span several tokens; reading only its first token missed compound types
+/// entirely. `None` for lines that are not declarations.
+fn declared_binding<'a>(nt: &[LexToken<'a>]) -> Option<(&'a str, String, bool)> {
+    const NOT_A_DECL: &[&str] = &[
+        "if", "while", "when", "for", "loop", "pick", "pass", "fail", "return", "exit", "defer",
+        "func", "mod", "struct", "enum", "error", "trait", "impl", "extern", "use", "else",
+    ];
+    let mut start = 0;
+    let mut is_fixed = false;
+    while let Some(tok) = nt.get(start) {
+        match tok.text {
+            "fixed" => is_fixed = true,
+            "wild" | "wildx" => {}
+            _ => break,
+        }
+        start += 1;
+    }
+    let first = nt.get(start)?;
+    if NOT_A_DECL.contains(&first.text)
+        || !matches!(first.kind, SyntaxKind::Ident | SyntaxKind::Keyword)
+    {
+        return None;
+    }
+    // First top-level `:` ends the type; an `=` first means assignment.
+    let mut depth: i32 = 0;
+    let mut colon = None;
+    for (i, tok) in nt.iter().enumerate().skip(start) {
+        match tok.kind {
+            SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace => depth += 1,
+            SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace => depth -= 1,
+            SyntaxKind::Eq if depth == 0 => return None,
+            SyntaxKind::Colon if depth == 0 => {
+                colon = Some(i);
+                break;
+            }
+            SyntaxKind::Semi if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    let colon = colon?;
+    if colon == start {
+        return None;
+    }
+    let (name, after) = match (nt.get(colon + 1), nt.get(colon + 2)) {
+        (Some(n), after) if n.kind == SyntaxKind::Ident => (n, after),
+        (Some(d), Some(n)) if d.kind == SyntaxKind::DiscardOp && n.kind == SyntaxKind::Ident => {
+            (n, nt.get(colon + 3))
+        }
+        _ => return None,
+    };
+    match after {
+        None => {}
+        Some(t) if matches!(t.kind, SyntaxKind::Eq | SyntaxKind::Semi) => {}
+        _ => return None,
+    }
+    let type_name: String = nt[start..colon].iter().map(|t| t.text).collect();
+    Some((name.text, type_name, is_fixed))
 }
 
 /// The first name in a call's arguments: `p` in `dalloc(p =>! wild int8->)`.
@@ -99,8 +160,10 @@ impl BorrowModelPort for BorrowAnalyzer {
         let mut claims: Vec<BorrowClaim> = Vec::new();
         let mut bindings_map: BTreeMap<String, BindingLifecycle> = BTreeMap::new();
         let mut escape_violations: Vec<CompilerDiagnostic> = Vec::new();
-        let mut wild_allocs: Vec<(String, u32)> = Vec::new();
-        let mut wild_frees: BTreeSet<String> = BTreeSet::new();
+        // Outstanding `wild` allocations per binding, as a stack of lines:
+        // a free pairs with the most recent allocation, so allocating into
+        // the same name twice and freeing once leaves the first one leaked.
+        let mut wild_outstanding: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut wildx_states: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut wildx_violations: Vec<CompilerDiagnostic> = Vec::new();
 
@@ -111,46 +174,36 @@ impl BorrowModelPort for BorrowAnalyzer {
             let mut brace_depth: usize = 0;
             let mut block_end_line =
                 base_line + u32::try_from(fn_text.lines().count()).unwrap_or(1);
+            // Open claims by binding (for `$$m` conflicts) and every open
+            // claim with the brace depth of its block, so a claim ends where
+            // its block ends instead of living to the end of the function.
             let mut open_mut_claims: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+            let mut open_claims: Vec<(usize, usize)> = Vec::new();
             let mut claim_counter: u32 = 1;
 
             for (idx, line_raw) in fn_text.lines().enumerate() {
                 let line_no = base_line + u32::try_from(idx).unwrap_or(0);
                 let line = line_raw.trim();
-                if line.contains('{') {
-                    brace_depth += line.matches('{').count();
-                }
 
                 // Track local declarations & fixed/owning metadata
                 let (tokens, _) = lex(line);
                 let nt: Vec<_> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
 
-                let mut is_fixed = false;
-                let mut start_idx = 0;
-                if nt.first().is_some_and(|t| t.text == "fixed") {
-                    is_fixed = true;
-                    start_idx = 1;
-                }
-                if let (Some(ty), Some(colon), Some(name)) = (
-                    nt.get(start_idx),
-                    nt.get(start_idx + 1),
-                    nt.get(start_idx + 2),
-                ) {
-                    if colon.kind == SyntaxKind::Colon
-                        && name.kind == SyntaxKind::Ident
-                        && !matches!(ty.text, "func" | "mod" | "struct" | "enum" | "error")
-                    {
-                        bindings_map.entry(name.text.to_owned()).or_insert_with(|| {
-                            BindingLifecycle {
-                                name: name.text.to_owned(),
-                                type_name: ty.text.to_owned(),
-                                is_owning: is_owning_type(ty.text),
-                                is_fixed,
-                                init_line: Some(line_no),
-                                moved_at_line: None,
-                            }
+                // Braces are counted from tokens: a `"}"` string or a `// }`
+                // comment must not close the block early.
+                brace_depth += nt.iter().filter(|t| t.kind == SyntaxKind::LBrace).count();
+
+                if let Some((name, type_name, is_fixed)) = declared_binding(&nt) {
+                    bindings_map
+                        .entry(name.to_owned())
+                        .or_insert_with(|| BindingLifecycle {
+                            name: name.to_owned(),
+                            is_owning: is_owning_type(&type_name),
+                            type_name,
+                            is_fixed,
+                            init_line: Some(line_no),
+                            moved_at_line: None,
                         });
-                    }
                 }
 
                 // Track move(...) sites
@@ -163,8 +216,12 @@ impl BorrowModelPort for BorrowAnalyzer {
                 }
 
                 // Track lexical borrows: `$$m x`, `$$i x`, `@x`
-                let is_call_arg_line =
-                    line.contains('(') && line.contains(')') && !line.contains("= $$");
+                let is_call_arg_line = nt.iter().any(|t| t.kind == SyntaxKind::LParen)
+                    && nt.iter().any(|t| t.kind == SyntaxKind::RParen)
+                    && !nt.windows(2).any(|w| {
+                        w[0].kind == SyntaxKind::Eq
+                            && matches!(w[1].kind, SyntaxKind::BorrowMut | SyntaxKind::BorrowImm)
+                    });
                 for i in 0..nt.len() {
                     let sigil = match nt[i].kind {
                         SyntaxKind::BorrowMut => Some("$$m"),
@@ -185,6 +242,9 @@ impl BorrowModelPort for BorrowAnalyzer {
                                 open_mut_claims
                                     .insert(target.text.to_owned(), (claims.len(), line_no));
                             }
+                            if !is_call_arg_line {
+                                open_claims.push((claims.len(), brace_depth));
+                            }
                             claims.push(BorrowClaim {
                                 claim_id: id,
                                 binding: target.text.to_owned(),
@@ -193,8 +253,11 @@ impl BorrowModelPort for BorrowAnalyzer {
                                 lexical_end_line: end_line,
                                 conflicts_with: Vec::new(),
                             });
-                            // Detect escaping borrow on `pass` / `return` / `fail`
-                            if line.starts_with("pass ") || line.starts_with("return ") {
+                            // Detect escaping borrow on `pass` / `return`
+                            if nt
+                                .first()
+                                .is_some_and(|t| matches!(t.text, "pass" | "return"))
+                            {
                                 escape_violations.push(CompilerDiagnostic {
                                     code: "BORROW-011".to_owned(),
                                     severity: "error".to_owned(),
@@ -218,9 +281,9 @@ impl BorrowModelPort for BorrowAnalyzer {
                 // Detect BORROW-013: direct read/write of binding while exclusive `$$m` claim is open
                 for (borrowed, (claim_idx, open_line)) in &open_mut_claims {
                     if line_no > *open_line
-                        && !line.contains("<-")
+                        && !nt.iter().any(|t| t.kind == SyntaxKind::DerefOp)
                         && nt.iter().any(|t| t.text == borrowed.as_str())
-                        && line.contains('=')
+                        && nt.iter().any(|t| t.kind == SyntaxKind::Eq)
                     {
                         if let Some(c) = claims.get_mut(*claim_idx) {
                             let conflict_tag = format!("line:{line_no}");
@@ -245,108 +308,112 @@ impl BorrowModelPort for BorrowAnalyzer {
                     }
                 }
 
-                // Track `wild` allocations vs frees. Calls are matched by
-                // token, so `dalloc(p)` is not an `alloc(` and `a.alloc()` is a
-                // method of something else.
+                // Track `wild` allocations vs frees and the `wildx` one-way
+                // W^X state machine. Calls are matched by token, so
+                // `dalloc(p)` is not an `alloc(` and `a.alloc()` is a method
+                // of something else; mentions inside strings never register.
+                let line_range = |line_no: u32| LineColRange {
+                    start_line: line_no,
+                    start_col: 1,
+                    end_line: line_no,
+                    end_col: u32::try_from(line.len() + 1).unwrap_or(1),
+                };
                 for call in plain_calls(&nt) {
                     match nt[call].text {
                         "alloc" | "aalloc" | "calloc" | "ralloc" => {
                             if let Some(var) = assigned_name(&nt[..call]) {
-                                wild_allocs.push((var.to_owned(), line_no));
+                                wild_outstanding
+                                    .entry(var.to_owned())
+                                    .or_default()
+                                    .push(line_no);
                             }
                         }
                         "dalloc" => {
                             if let Some(var) = first_name_after(&nt[call + 2..]) {
-                                wild_frees.insert(var.to_owned());
+                                if let Some(stack) = wild_outstanding.get_mut(var) {
+                                    stack.pop();
+                                }
+                            }
+                        }
+                        "wildx_alloc" => {
+                            if let Some(var) = assigned_name(&nt[..call]) {
+                                wildx_states.insert(var.to_owned(), "ALLOCATED_RW");
+                            }
+                        }
+                        "wildx_seal" | "wildx_write" | "wildx_call" | "wildx_free" => {
+                            let Some(var) = first_name_after(&nt[call + 2..]) else {
+                                continue;
+                            };
+                            let state = wildx_states.get(var).copied();
+                            let violation = match (nt[call].text, state) {
+                                (_, Some("FREED")) => Some((
+                                    "NITPICK-WILDX-003",
+                                    format!("use-after-free on `wildx` buffer `{var}`"),
+                                )),
+                                ("wildx_write", Some("SEALED_RX")) => Some((
+                                    "NITPICK-WILDX-001",
+                                    format!("write-after-seal on `wildx` buffer `{var}`"),
+                                )),
+                                ("wildx_call", Some("ALLOCATED_RW")) => Some((
+                                    "NITPICK-WILDX-002",
+                                    format!("call-before-seal on `wildx` buffer `{var}`"),
+                                )),
+                                _ => None,
+                            };
+                            if let Some((code, message)) = violation {
+                                wildx_violations.push(CompilerDiagnostic {
+                                    code: code.to_owned(),
+                                    severity: "error".to_owned(),
+                                    message,
+                                    rel_path: rel_path.to_owned(),
+                                    range: line_range(line_no),
+                                });
+                            }
+                            // A freed buffer stays freed; later calls are
+                            // violations, not state changes.
+                            if state != Some("FREED") {
+                                match nt[call].text {
+                                    "wildx_seal" => {
+                                        wildx_states.insert(var.to_owned(), "SEALED_RX");
+                                    }
+                                    "wildx_free" => {
+                                        wildx_states.insert(var.to_owned(), "FREED");
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
 
-                // Track `wildx` one-way W^X state machine
-                if line.contains("wildx_alloc(") {
-                    if let Some(lhs) = line.split('=').next() {
-                        let var = lhs.split(':').next_back().unwrap_or("wx").trim().to_owned();
-                        wildx_states.insert(var, "ALLOCATED_RW");
-                    }
-                }
-                if line.contains("wildx_seal(") {
-                    if let Some(after) = line.split("wildx_seal(").nth(1) {
-                        let var = after
-                            .split([')', ','])
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        wildx_states.insert(var, "SEALED_RX");
-                    }
-                }
-                if line.contains("wildx_write(") {
-                    if let Some(after) = line.split("wildx_write(").nth(1) {
-                        let var = after.split([')', ',']).next().unwrap_or("").trim();
-                        if wildx_states.get(var) == Some(&"SEALED_RX") {
-                            wildx_violations.push(CompilerDiagnostic {
-                                code: "NITPICK-WILDX-001".to_owned(),
-                                severity: "error".to_owned(),
-                                message: format!("write-after-seal on `wildx` buffer `{var}`"),
-                                rel_path: rel_path.to_owned(),
-                                range: LineColRange {
-                                    start_line: line_no,
-                                    start_col: 1,
-                                    end_line: line_no,
-                                    end_col: u32::try_from(line.len() + 1).unwrap_or(1),
-                                },
-                            });
-                        }
-                    }
-                }
-                if line.contains("wildx_call(") {
-                    if let Some(after) = line.split("wildx_call(").nth(1) {
-                        let var = after.split([')', ',']).next().unwrap_or("").trim();
-                        if wildx_states.get(var) == Some(&"ALLOCATED_RW") {
-                            wildx_violations.push(CompilerDiagnostic {
-                                code: "NITPICK-WILDX-002".to_owned(),
-                                severity: "error".to_owned(),
-                                message: format!("call-before-seal on `wildx` buffer `{var}`"),
-                                rel_path: rel_path.to_owned(),
-                                range: LineColRange {
-                                    start_line: line_no,
-                                    start_col: 1,
-                                    end_line: line_no,
-                                    end_col: u32::try_from(line.len() + 1).unwrap_or(1),
-                                },
-                            });
-                        }
-                    }
-                }
-                if line.contains("wildx_free(") {
-                    if let Some(after) = line.split("wildx_free(").nth(1) {
-                        let var = after
-                            .split([')', ','])
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        wildx_states.insert(var, "FREED");
-                    }
-                }
-
-                if line.contains('}') {
-                    let closes = line.matches('}').count();
+                let closes = nt.iter().filter(|t| t.kind == SyntaxKind::RBrace).count();
+                if closes > 0 {
                     brace_depth = brace_depth.saturating_sub(closes);
                     if brace_depth == 0 {
                         block_end_line = line_no;
                     }
+                    // Claims opened in a block that just closed end here,
+                    // and stop conflicting with later statements.
+                    let mut still_open = Vec::new();
+                    for (claim_idx, claim_depth) in open_claims.drain(..) {
+                        if claim_depth > brace_depth {
+                            if let Some(claim) = claims.get_mut(claim_idx) {
+                                claim.lexical_end_line = line_no;
+                            }
+                            open_mut_claims.retain(|_, (idx, _)| *idx != claim_idx);
+                        } else {
+                            still_open.push((claim_idx, claim_depth));
+                        }
+                    }
+                    open_claims = still_open;
                 }
             }
         }
 
-        let wild_unpaired_alloc_lines: Vec<u32> = wild_allocs
-            .into_iter()
-            .filter(|(name, _)| !wild_frees.contains(name))
-            .map(|(_, line)| line)
-            .collect();
+        let mut wild_unpaired_alloc_lines: Vec<u32> =
+            wild_outstanding.into_values().flatten().collect();
+        wild_unpaired_alloc_lines.sort_unstable();
 
         Ok(BorrowSwimlaneModel {
             fn_name: fn_name.to_owned(),
@@ -439,6 +506,86 @@ mod tests {
         assert!(model(none)?.wild_unpaired_alloc_lines.is_empty());
         let leak = "func:main = int32() {\n    wild int8->:p = alloc(64i64);\n    pass 0i32;\n};\n";
         assert_eq!(model(leak)?.wild_unpaired_alloc_lines, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn braces_in_strings_do_not_close_blocks_and_claims_end_with_their_block() -> ProtoResult<()> {
+        let model = |src: &str| {
+            BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+                &empty_bundle(),
+                "a.npk",
+                "main",
+            )
+        };
+        // The `"}"` on line 3 must not end the function block early: the
+        // `$$m` claim from line 2 ends on a line at or after its own line,
+        // never before it (the old raw-text counting produced end < start).
+        let src = "func:main = int32() {\n    int32->:w = $$m buf;\n    string:s = \"}\";\n    discard(s);\n    pass 0i32;\n};\n";
+        let m = model(src)?;
+        assert_eq!(m.claims.len(), 1, "{m:?}");
+        assert!(
+            m.claims[0].lexical_end_line >= m.claims[0].decl_line,
+            "{m:?}"
+        );
+        assert_eq!(m.claims[0].lexical_end_line, 6, "{m:?}");
+        // Claim opened inside the `if` block ends at its `}` (line 5), and
+        // the conflicting write after the block is not flagged.
+        let src = "func:main = int32() {\n    if (true) {\n        int32->:w = $$m buf;\n        discard(w);\n    }\n    buf = next();\n    pass 0i32;\n};\n";
+        let m = model(src)?;
+        assert_eq!(m.claims.len(), 1, "{m:?}");
+        assert_eq!(m.claims[0].lexical_end_line, 5, "{m:?}");
+        assert!(
+            m.escape_violations.iter().all(|d| d.code != "BORROW-013"),
+            "{m:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compound_types_and_double_alloc_are_tracked() -> ProtoResult<()> {
+        let model = |src: &str| {
+            BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+                &empty_bundle(),
+                "a.npk",
+                "main",
+            )
+        };
+        let src = "func:main = int32() {\n    wild int8->:p = alloc(8i64);\n    List<int32>:xs = make();\n    p = alloc(9i64);\n    dalloc(p);\n    pass 0i32;\n};\n";
+        let m = model(src)?;
+        assert!(
+            m.bindings
+                .iter()
+                .any(|b| b.name == "p" && b.type_name == "int8->"),
+            "{m:?}"
+        );
+        assert!(
+            m.bindings
+                .iter()
+                .any(|b| b.name == "xs" && b.type_name == "List<int32>" && b.is_owning),
+            "{m:?}"
+        );
+        // Two allocations, one free: the first allocation leaks.
+        assert_eq!(m.wild_unpaired_alloc_lines, vec![2], "{m:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn wildx_use_after_free_is_flagged() -> ProtoResult<()> {
+        let src = "func:main = int32() {\n    wildx int8->:code = wildx_alloc(64);\n    wildx_free(code);\n    wildx_write(code, 0);\n    string:s = \"wildx_write(code, 0)\";\n    pass 0i32;\n};\n";
+        let m = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+            &empty_bundle(),
+            "wx.npk",
+            "main",
+        )?;
+        assert_eq!(
+            m.wildx_violations
+                .iter()
+                .filter(|d| d.code == "NITPICK-WILDX-003")
+                .count(),
+            1,
+            "exactly the real call, not the string mention: {m:?}"
+        );
         Ok(())
     }
 

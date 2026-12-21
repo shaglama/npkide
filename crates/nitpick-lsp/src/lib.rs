@@ -31,7 +31,9 @@ use nitpick_proto::ports::{
     BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, SyntaxEnginePort,
     WorkspaceManifestPort,
 };
-use nitpick_syntax::{LineIndex, SyntaxEngine, KEYWORDS};
+use nitpick_syntax::{
+    declared_func_name, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind, KEYWORDS,
+};
 use serde_json::{json, Value};
 
 use crate::symbols::{declarations, resolve, Declaration};
@@ -125,6 +127,24 @@ fn offset_at(text: &str, params: &Value) -> usize {
     text.len()
 }
 
+/// The function whose declaration contains the request's position, if the
+/// request carries one and it falls inside a function.
+fn enclosing_fn_name(text: &str, params: &Value) -> Option<String> {
+    params.pointer("/position/line")?;
+    let offset = offset_at(text, params);
+    let root = parse_syntax_tree(text);
+    for node in root.children() {
+        if node.kind() != SyntaxKind::FuncDecl {
+            continue;
+        }
+        let range = node.text_range();
+        if usize::from(range.start()) <= offset && offset <= usize::from(range.end()) {
+            return declared_func_name(&node.text().to_string());
+        }
+    }
+    None
+}
+
 fn uri_of(params: &Value) -> &str {
     params
         .pointer("/textDocument/uri")
@@ -192,29 +212,48 @@ fn definitions(state: &LspState, params: &Value) -> Vec<(String, String, Declara
 }
 
 /// Visits the workspace's `.npk` files, skipping build and tool folders, until
-/// `budget` files have been seen.
+/// `budget` entries have been seen. Iterative, depth-capped, and symlinks are
+/// never followed: a cyclic link inside the workspace used to recurse until
+/// the single-threaded server died, and the old budget only counted files.
 fn scan_workspace(dir: &Path, budget: &mut usize, visit: &mut dyn FnMut(&Path)) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    entries.sort();
-    for path in entries {
-        if *budget == 0 {
-            return;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if path.is_dir() {
-            if !matches!(
-                name,
-                ".git" | "target" | "build" | "node_modules" | ".nitpick"
-            ) {
-                scan_workspace(&path, budget, visit);
+    const MAX_DEPTH: usize = 24;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<(PathBuf, std::fs::FileType)> = entries
+            .filter_map(|e| {
+                let e = e.ok()?;
+                Some((e.path(), e.file_type().ok()?))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // Push subdirectories in reverse so files are visited in sorted order.
+        let mut subdirs = Vec::new();
+        for (path, kind) in entries {
+            if *budget == 0 {
+                return;
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("npk") {
             *budget -= 1;
-            visit(&path);
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if depth < MAX_DEPTH
+                    && !matches!(
+                        name,
+                        ".git" | "target" | "build" | "node_modules" | ".nitpick"
+                    )
+                {
+                    subdirs.push((path, depth + 1));
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("npk") {
+                visit(&path);
+            }
         }
+        stack.extend(subdirs.into_iter().rev());
     }
 }
 
@@ -424,7 +463,6 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(|v| serde_json::from_value::<Range>(v.clone()).ok());
             let actions: Vec<CodeActionOrCommand> = fixes
                 .into_iter()
-                .filter(|f| f.code == "NITPICK-LEX-003")
                 .filter_map(|f| {
                     let edits: Vec<_> = f
                         .edits
@@ -464,11 +502,22 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            match FailsafeGraphAnalyzer::with_source(uri, text)
-                .compute_failsafe_dag(&empty_bundle(), None)
-            {
-                Ok(dag) => Ok(serde_json::to_value(dag).unwrap_or_default()),
-                Err(e) => Err((-32000, e.to_string())),
+            // Reachability comes from the compiler's last run for this file.
+            // Answering from an empty bundle reported every file as fully
+            // covered, so say plainly when no run has finished yet.
+            match state.workspace.bundle_for(uri) {
+                Some(bundle) => {
+                    match FailsafeGraphAnalyzer::with_source(uri, text)
+                        .compute_failsafe_dag(&bundle, None)
+                    {
+                        Ok(dag) => Ok(serde_json::to_value(dag).unwrap_or_default()),
+                        Err(e) => Err((-32000, e.to_string())),
+                    }
+                }
+                None => Err((
+                    -32000,
+                    "no compiler results for this file yet: open its folder as the workspace and save it, with `npkc` available".to_owned(),
+                )),
             }
         }
         LSP_BORROW_RANGES => {
@@ -478,10 +527,19 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            // An explicit `fnName` wins; then the function around the cursor;
+            // only then the historical default.
+            let fn_name = req
+                .params
+                .get("fnName")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| enclosing_fn_name(text, &req.params))
+                .unwrap_or_else(|| "main".to_owned());
             match BorrowAnalyzer::with_source(text).compute_borrow_swimlanes(
                 &empty_bundle(),
                 uri,
-                "main",
+                &fn_name,
             ) {
                 Ok(model) => Ok(serde_json::to_value(model).unwrap_or_default()),
                 Err(e) => Err((-32000, e.to_string())),
@@ -807,7 +865,16 @@ mod tests {
                 json!({ "textDocument": { "uri": "file:///ws/a.npk" } }),
             ),
         );
-        assert!(fs_resp.error.is_none());
+        // No compiler run has finished for this file, so the failsafe
+        // endpoint must say so instead of reporting an empty (fully covered)
+        // DAG computed from an empty bundle.
+        assert!(
+            fs_resp
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("no compiler results")),
+            "{fs_resp:?}"
+        );
 
         let doc_resp = handle_request_sync(
             &state,

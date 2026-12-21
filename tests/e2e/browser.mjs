@@ -40,12 +40,16 @@ try {
   page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(12000);
   const errors = [];
+  // One intentional stale save below logs a 409; allow it only during that
+  // step so an unexpected conflict anywhere else still fails the run.
+  let expectConflict = false;
   page.on("pageerror", (error) => {
     errors.push(error.message);
     console.error(error);
   });
   page.on("console", (msg) => {
-    if (msg.type() === "error" && !msg.text().includes("409 (Conflict)")) errors.push(msg.text());
+    if (msg.type() === "error" && !(expectConflict && msg.text().includes("409 (Conflict)")))
+      errors.push(msg.text());
   });
   await page.goto(url);
   const file = page.getByLabel("Workspace file");
@@ -58,6 +62,12 @@ try {
       (v) => document.querySelector(".monaco-editor .view-lines")?.textContent?.includes(v),
       value,
     );
+  // Choose the file explicitly; which one opens first is not under test.
+  await page.waitForFunction(
+    () =>
+      (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
+  );
+  await file.selectOption("divz_literal.npk");
   await waitForText("divz_literal");
   assert.equal(await file.inputValue(), "divz_literal.npk");
   await button("Verify Z3").click();
@@ -94,8 +104,11 @@ try {
   await button("Format").click();
   await status.filter({ hasText: /Formatted|Already formatted/ }).waitFor();
   await writeFile(hello, "mod:external;\n");
+  expectConflict = true;
   await button("Save").click();
   await status.filter({ hasText: "changed on disk" }).waitFor();
+  await page.waitForTimeout(300);
+  expectConflict = false;
   assert.equal(await readFile(hello, "utf8"), "mod:external;\n");
   assert.match(await text(), /retained/);
   await button("Save as").click();
@@ -131,6 +144,11 @@ try {
   assert.ok(await page.locator("header").evaluate((el) => el.scrollWidth <= el.clientWidth));
   assert.deepEqual(errors, []);
   await page.reload();
+  await page.waitForFunction(
+    () =>
+      (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
+  );
+  await file.selectOption("backup.npk");
   await waitForText("retained");
   assert.equal(await file.inputValue(), "backup.npk");
   assert.equal(await page.getByLabel("Layout", { exact: true }).inputValue(), "learner");

@@ -1,6 +1,6 @@
 {
   "name": "@nitpick/ui-views",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "Shared framework-agnostic React 19 safety, verification, docs, settings, and inverted-MCP chat views (WP-38..WP-45, WP-48)",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -13,8 +13,8 @@
     }
   },
   "dependencies": {
-    "@nitpick/protocol": "0.0.5",
-    "@nitpick/ui-mocks": "0.0.5",
+    "@nitpick/protocol": "0.0.6",
+    "@nitpick/ui-mocks": "0.0.6",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

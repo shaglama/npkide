@@ -17,9 +17,35 @@ import type {
   UiDiffProposal,
 } from "@nitpick/ui-views";
 
+/**
+ * The daemon injects a per-start workbench token into the served page.
+ * Every `/api/workbench/*` call must present it; the MCP bearer token is a
+ * different secret, so a connected agent cannot act as the UI.
+ */
+function uiToken(): string {
+  return (
+    document
+      .querySelector<HTMLMetaElement>('meta[name="nitpick-ui-token"]')
+      ?.content?.trim() ?? ""
+  );
+}
+
+/** `fetch` with the workbench token and a deadline, so one hung request
+ *  cannot wedge the toolbar until the next keystroke. */
+export async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = 30_000,
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("x-nitpick-ui-token", uiToken());
+  return fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) });
+}
+
 export interface AnalyzePayload {
   readonly cleanExit: boolean;
   readonly analysisError?: string | null;
+  readonly sectionErrors?: Readonly<Record<string, string>>;
   readonly armEdits: readonly TextEditHunk[];
   readonly diagnostics: readonly CompilerDiagnostic[];
   readonly quickfixes: readonly {
@@ -36,7 +62,7 @@ export interface AnalyzePayload {
 
 export async function fetchDoctor(): Promise<Record<string, DoctorEntry> | null> {
   try {
-    const res = await fetch("/api/workbench/doctor");
+    const res = await apiFetch("/api/workbench/doctor");
     if (!res.ok) return null;
     return (await res.json()) as Record<string, DoctorEntry>;
   } catch {
@@ -49,7 +75,7 @@ export async function fetchFiles(): Promise<{
   files: string[];
 } | null> {
   try {
-    const res = await fetch("/api/workbench/files");
+    const res = await apiFetch("/api/workbench/files");
     if (!res.ok) return null;
     return (await res.json()) as { workspaceRoot: string; files: string[] };
   } catch {
@@ -61,7 +87,7 @@ export async function fetchFile(
   relPath: string,
 ): Promise<{ content: string; sha256: string } | null> {
   try {
-    const res = await fetch(`/api/workbench/file?relPath=${encodeURIComponent(relPath)}`);
+    const res = await apiFetch(`/api/workbench/file?relPath=${encodeURIComponent(relPath)}`);
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -75,7 +101,7 @@ export async function saveFile(
   expectedBaseSha256: string,
 ): Promise<{ sha256: string } | { error: string }> {
   try {
-    const res = await fetch("/api/workbench/file", {
+    const res = await apiFetch("/api/workbench/file", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
@@ -91,7 +117,7 @@ export async function formatCode(
   content: string,
 ): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
   try {
-    const res = await fetch("/api/workbench/format", {
+    const res = await apiFetch("/api/workbench/format", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content }),
@@ -110,13 +136,25 @@ export async function analyzeCode(
   relPath: string,
   content: string,
   runObligations = false,
+  fnName?: string,
 ): Promise<AnalyzePayload | null> {
   try {
-    const res = await fetch("/api/workbench/analyze", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, runObligations, includeSemanticTokens: false }),
-    });
+    const res = await apiFetch(
+      "/api/workbench/analyze",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          relPath,
+          content,
+          runObligations,
+          includeSemanticTokens: false,
+          ...(fnName ? { fnName } : {}),
+        }),
+      },
+      // Compiler runs cap at 120s server-side; Z3 batches add their own.
+      runObligations ? 900_000 : 300_000,
+    );
     if (!res.ok) return null;
     return (await res.json()) as AnalyzePayload;
   } catch {
@@ -129,7 +167,7 @@ export async function searchDocs(query: string): Promise<{
   examples: OfflineDocsExample[];
 } | null> {
   try {
-    const res = await fetch(`/api/workbench/docs?q=${encodeURIComponent(query)}&full=1`);
+    const res = await apiFetch(`/api/workbench/docs?q=${encodeURIComponent(query)}&full=1`);
     if (!res.ok) return null;
     return (await res.json()) as { hits: DocCard[]; examples: OfflineDocsExample[] };
   } catch {
@@ -141,11 +179,16 @@ export async function runDualOpt(
   relPath: string,
 ): Promise<DualOptDiffResponse | { error: string }> {
   try {
-    const res = await fetch("/api/workbench/diffopt", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath }),
-    });
+    const res = await apiFetch(
+      "/api/workbench/diffopt",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ relPath }),
+      },
+      // Two full builds plus two program runs.
+      900_000,
+    );
     if (!res.ok) return { error: (await res.json()).error ?? "Could not run comparison" };
     return (await res.json()) as DualOptDiffResponse;
   } catch {
@@ -158,7 +201,7 @@ export async function fetchChat(threadId = "default"): Promise<{
   proposals: UiDiffProposal[];
 } | null> {
   try {
-    const res = await fetch(`/api/workbench/chat?threadId=${encodeURIComponent(threadId)}`);
+    const res = await apiFetch(`/api/workbench/chat?threadId=${encodeURIComponent(threadId)}`);
     if (!res.ok) return null;
     return (await res.json()) as {
       messages: UiChatMessage[];
@@ -171,7 +214,7 @@ export async function fetchChat(threadId = "default"): Promise<{
 
 export async function postChat(markdown: string, threadId = "default"): Promise<boolean> {
   try {
-    const res = await fetch("/api/workbench/chat", {
+    const res = await apiFetch("/api/workbench/chat", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ threadId, markdown }),
@@ -185,7 +228,7 @@ export async function postChat(markdown: string, threadId = "default"): Promise<
 export async function decideProposal(proposalId: string, approve: boolean): Promise<boolean> {
   try {
     const action = approve ? "approve" : "reject";
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/workbench/proposals/${encodeURIComponent(proposalId)}/${action}`,
       {
         method: "POST",
@@ -201,7 +244,7 @@ export async function decideProposal(proposalId: string, approve: boolean): Prom
 
 export async function fetchConfig(): Promise<NitpickIdeConfigV1 | null> {
   try {
-    const res = await fetch("/api/workbench/config");
+    const res = await apiFetch("/api/workbench/config");
     if (!res.ok) return null;
     return (await res.json()) as NitpickIdeConfigV1;
   } catch {
@@ -211,7 +254,7 @@ export async function fetchConfig(): Promise<NitpickIdeConfigV1 | null> {
 
 export async function patchConfig(tomlPatch: string): Promise<NitpickIdeConfigV1 | null> {
   try {
-    const res = await fetch("/api/workbench/config", {
+    const res = await apiFetch("/api/workbench/config", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ toml_patch: tomlPatch }),
@@ -223,14 +266,15 @@ export async function patchConfig(tomlPatch: string): Promise<NitpickIdeConfigV1
   }
 }
 
-export async function fetchOllamaModels(): Promise<string[]> {
+/** Local Ollama models, or `null` when Ollama (or nitpickd) is unreachable. */
+export async function fetchOllamaModels(): Promise<string[] | null> {
   try {
-    const res = await fetch("/api/workbench/ollama");
-    if (!res.ok) return [];
+    const res = await apiFetch("/api/workbench/ollama");
+    if (!res.ok) return null;
     const data = (await res.json()) as { models: string[] };
     return data.models;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -253,7 +297,7 @@ export interface RevealRequest {
 
 export async function reportView(view: ViewReport): Promise<boolean> {
   try {
-    const res = await fetch("/api/workbench/context", {
+    const res = await apiFetch("/api/workbench/context", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(view),
@@ -266,7 +310,7 @@ export async function reportView(view: ViewReport): Promise<boolean> {
 
 export async function fetchReveal(): Promise<RevealRequest | null | undefined> {
   try {
-    const res = await fetch("/api/workbench/context");
+    const res = await apiFetch("/api/workbench/context");
     if (!res.ok) return undefined;
     return ((await res.json()) as { reveal: RevealRequest | null }).reveal;
   } catch {

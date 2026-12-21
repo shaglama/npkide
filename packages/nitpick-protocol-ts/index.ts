@@ -542,14 +542,9 @@ export type NitpickPaneKind =
   | "locks"
   | "docs";
 
-export type GatedBuildAction =
-  | "check"
-  | "build"
-  | "test"
-  | "verify"
-  | "nikos"
-  | "dual_opt_diff"
-  | "fmt_check";
+/** Actions `nitpick.build.run_gated` actually accepts; keep in step with
+ *  the server dispatch in `crates/nitpick-mcp/src/tools.rs`. */
+export type GatedBuildAction = "check" | "verify" | "fmt_check";
 
 // ============================================================================
 // 6. Pure Zero-Dependency Runtime Guards (Used Across UI & Extension Hosts)

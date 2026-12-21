@@ -15,6 +15,7 @@ workspace = true
 nitpick-proto = { workspace = true }
 nitpick-syntax = { path = "../nitpick-syntax" }
 rowan = { workspace = true }
+similar = { workspace = true }
 
 [dev-dependencies]
 nitpick-testkit = { workspace = true }

@@ -1,9 +1,8 @@
-import type { NikosReportResponse, ProofState, ProofStatusResponse } from "@nitpick/protocol";
+import type { ProofState, ProofStatusResponse } from "@nitpick/protocol";
 import { useState } from "react";
 
 export interface Z3CockpitPaneProps {
   readonly data: ProofStatusResponse;
-  readonly nikos?: NikosReportResponse;
   readonly onRunObligations?: () => void;
   readonly onJumpToLine?: (line: number) => void;
 }
@@ -21,7 +20,7 @@ function badgeClass(state: ProofState): string {
   }
 }
 
-export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z3CockpitPaneProps) {
+export function Z3CockpitPane({ data, onRunObligations, onJumpToLine }: Z3CockpitPaneProps) {
   const [kindFilter, setKindFilter] = useState("all");
   const { total, discharged, open, budget } = data.elisionSummary;
   const pct = total > 0 ? Math.round((discharged / total) * 100) : 0;
@@ -35,7 +34,11 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
       <div className="npk-pane-header">
         <div>
           <span className="npk-pane-title">Z3 proof obligations</span>
-          <span className="npk-badge npk-badge-ok">{pct}% discharged</span>
+          <span
+            className={`npk-badge ${total === 0 ? "npk-badge-muted" : pct === 100 ? "npk-badge-ok" : "npk-badge-warn"}`}
+          >
+            {pct}% discharged
+          </span>
         </div>
         {onRunObligations ? (
           <button type="button" className="npk-btn npk-btn-primary" onClick={onRunObligations}>
@@ -44,7 +47,14 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
         ) : null}
       </div>
 
-      <div className="npk-progress-wrap">
+      <div
+        className="npk-progress-wrap"
+        role="progressbar"
+        aria-label="Obligations discharged"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+      >
         <div className="npk-progress-bar" style={{ width: `${pct}%` }} />
       </div>
       <div className="npk-kpi-row">
@@ -117,24 +127,6 @@ export function Z3CockpitPane({ data, nikos, onRunObligations, onJumpToLine }: Z
           )}
         </tbody>
       </table>
-
-      {nikos ? (
-        <div className="npk-section">
-          <div className="npk-section-label">
-            NIKOS v2.4.0 SARIF ({nikos.domain}) · !dbg:{" "}
-            {nikos.debugInfoPresent ? "present" : "absent"}
-          </div>
-          {nikos.findings.length === 0 ? (
-            <div className="npk-empty">Zero NIKOS findings loaded.</div>
-          ) : (
-            nikos.findings.map((f, idx) => (
-              <div key={`${f.code}-${idx}`} className="npk-sub">
-                <span className="npk-badge npk-badge-warn">{f.code}</span> {f.message}
-              </div>
-            ))
-          )}
-        </div>
-      ) : null}
     </div>
   );
 }

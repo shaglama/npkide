@@ -223,12 +223,25 @@ pub async fn dispatch_tool_call(
                 .chat
                 .list_threads()
                 .map_err(|e| (-32000, e.to_string()))?;
-            json!({ "activeThreadId": threads.first().cloned().unwrap_or_else(|| "default".to_owned()), "threads": threads })
+            // The workbench shows the `default` thread; there is no other
+            // notion of an active thread, so do not invent one from sort order.
+            let active = if threads.is_empty() || threads.iter().any(|t| t == "default") {
+                json!("default")
+            } else {
+                Value::Null
+            };
+            json!({ "activeThreadId": active, "threads": threads })
         }
         "ide.chat.read_thread" => {
             let tid = args.get("threadId").and_then(Value::as_str);
             let after = args.get("afterSeq").and_then(Value::as_u64).unwrap_or(0);
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            // Clamped before the store casts to SQLite's signed LIMIT, where
+            // a huge u64 became -1 (unlimited) and returned the whole thread.
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 500) as usize;
             let msgs = state
                 .chat
                 .read_thread(tid, after, limit)
@@ -247,6 +260,13 @@ pub async fn dispatch_tool_call(
                 chunk_index: s.get("chunkIndex").and_then(Value::as_u64).unwrap_or(0) as u32,
                 is_final: s.get("final").and_then(Value::as_bool).unwrap_or(true),
             });
+            let markdown = args
+                .get("markdown")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "`markdown` is required".to_owned()))?;
+            if stream.is_none() && markdown.trim().is_empty() {
+                return Err((-32602, "`markdown` must not be empty".to_owned()));
+            }
             let req = McpChatPostMessageRequest {
                 thread_id: args
                     .get("threadId")
@@ -258,11 +278,7 @@ pub async fn dispatch_tool_call(
                     .unwrap_or("External Agent")
                     .to_owned(),
                 role,
-                markdown: args
-                    .get("markdown")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                markdown: markdown.to_owned(),
                 correlation_id: args
                     .get("correlationId")
                     .and_then(Value::as_str)
@@ -292,7 +308,11 @@ pub async fn dispatch_tool_call(
                         .collect()
                 })
                 .unwrap_or_default();
-            let timeout_sec = args.get("timeoutSec").and_then(Value::as_u64).unwrap_or(50) as u32;
+            let timeout_sec = args
+                .get("timeoutSec")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 600) as u32;
             let resp = state
                 .chat
                 .await_user_reply(tid, prompt, &choices, timeout_sec)
@@ -426,12 +446,18 @@ pub async fn dispatch_tool_call(
                 .read_buffer(entry, true)
                 .map(|(c, _, _)| c)
                 .map_err(|e| (-32602, e.to_string()))?;
+            let root = state.wb.workspace_root().display().to_string();
+            let cfg = state
+                .manifest
+                .load_ide_config(&root)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
             let oracle = nitpick_oracle::NpkcOracle::new(entry);
             let bundle = oracle
                 .run_npkc_analysis(&ShadowWorkspaceSnapshot {
-                    workspace_root: state.wb.workspace_root().display().to_string(),
+                    workspace_root: root,
                     unsaved_buffers: state.wb.unsaved_buffers(),
-                    extra_picky_no_wildx: false,
+                    extra_picky_no_wildx: cfg.toolchain.extra_picky_no_wildx,
                 })
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;

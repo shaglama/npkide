@@ -202,6 +202,7 @@ export const NITPICK_MONARCH = {
       [/!!!|\?!/, "operator.trap"],
       [/=>!|=>|\?\||<-|->/, "operator"],
       [/`/, "string.template", "@templateString"],
+      [/'(\\.|[^'\\])'/, "string"],
       [/"([^"\\]|\\.)*"/, "string"],
       [
         /[A-Za-z_][A-Za-z0-9_]*/,

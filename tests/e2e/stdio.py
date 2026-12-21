@@ -134,16 +134,29 @@ def lsp_workspace(root: Path) -> None:
                     return msg["result"]
 
         def compiler_says(code: str | None) -> None:
-            """Reads until the compiler's report for main.npk has, or lacks, `code`."""
+            """Reads until the compiler's report for main.npk has, or lacks, `code`.
+
+            For `code is None` two fresh publishes are required: a save first
+            republishes lexical diagnostics (no `npkc` entries yet), so the
+            first empty batch does not prove the compiler has reported.
+            """
+            start = sum(1 for p in published if p["uri"] == uri)
             while True:
-                found = [
-                    d["code"] for p in published if p["uri"] == uri
-                    for d in p["diagnostics"] if d["source"] == "npkc"
-                ]
-                done = code in found if code else published and not found
-                if done:
-                    return
-                published.clear()
+                mine = [p for p in published if p["uri"] == uri]
+                if code is not None:
+                    if any(
+                        d["code"] == code
+                        for p in mine
+                        for d in p["diagnostics"]
+                        if d["source"] == "npkc"
+                    ):
+                        return
+                else:
+                    fresh = mine[start:]
+                    if len(fresh) >= 2 and not any(
+                        d["source"] == "npkc" for d in fresh[-1]["diagnostics"]
+                    ):
+                        return
                 msg = read_frame(server.stdout)
                 assert msg is not None, "language server closed its output"
                 if msg.get("method") == "textDocument/publishDiagnostics":
@@ -171,9 +184,10 @@ def lsp_workspace(root: Path) -> None:
             send("textDocument/didChange", {
                 "textDocument": {**doc, "version": 2}, "contentChanges": [{"text": fixed}],
             })
-            published.clear()
             send("textDocument/didSave", {"textDocument": doc})
             compiler_says(None)
+        else:
+            print("SKIP: npkc not found — compiler diagnostics on open/save were NOT exercised")
         send("shutdown", {}, 9)
         reply(9)
         send("exit", {})
@@ -233,6 +247,19 @@ def mcp(root: Path) -> None:
                 capture_output=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root)}, timeout=5,
             )
             assert wrong.returncode == 1 and "different workspace" in wrong.stderr
+            # A dead daemon must produce a reply carrying the request's id,
+            # not silence: hard-kill leaves the session files in place.
+            server.kill()
+            server.wait(timeout=5)
+            dead = subprocess.run(
+                [BIN / "nitpick-mcp-stdio", "--workspace", root],
+                input=json.dumps(request("tools/list", {}, 7)) + "\n",
+                text=True, stdout=subprocess.PIPE,
+                env={**os.environ, "XDG_RUNTIME_DIR": str(root)},
+                check=True, timeout=15,
+            )
+            reply = json.loads(dead.stdout.splitlines()[0])
+            assert reply["id"] == 7 and reply["error"]["code"] == -32000, reply
         finally:
             server.terminate()
 

@@ -75,6 +75,10 @@ fn main() -> ExitCode {
                 eprintln!("`{hex_val}` is not a hexadecimal value");
                 return ExitCode::from(2);
             }
+            if digits.chars().filter(|c| *c != '_').count() > 16 {
+                eprintln!("`{hex_val}` is wider than 64 bits");
+                return ExitCode::from(2);
+            }
             let v = repl::format_value(hex_val, ty);
             println!("{}", v.display_summary);
             ExitCode::SUCCESS

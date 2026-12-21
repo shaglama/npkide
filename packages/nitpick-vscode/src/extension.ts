@@ -48,44 +48,70 @@ async function stopServer(): Promise<void> {
   }
 }
 
+// Restarts run one at a time: a settings change during a manual restart
+// used to start a second client and leak the first.
+let restartChain: Promise<void> = Promise.resolve();
+function restartServer(): Promise<void> {
+  const run = restartChain.then(async () => {
+    await stopServer();
+    await startServer();
+  });
+  restartChain = run.catch(() => undefined);
+  return run;
+}
+
 export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel("Nitpick Failsafe");
   // Commands are registered first so they exist even when the server is missing.
   context.subscriptions.push(
     output,
     vscode.commands.registerCommand("nitpick.format", async () => {
-      if (vscode.window.activeTextEditor?.document.languageId === "nitpick") {
-        await vscode.commands.executeCommand("editor.action.formatDocument");
+      if (vscode.window.activeTextEditor?.document.languageId !== "nitpick") {
+        await vscode.window.showInformationMessage(
+          "Nitpick: Format applies to the active Nitpick (.npk) editor.",
+        );
+        return;
       }
+      await vscode.commands.executeCommand("editor.action.formatDocument");
     }),
     vscode.commands.registerCommand("nitpick.showFailsafe", async () => {
       const document = vscode.window.activeTextEditor?.document;
-      if (document?.languageId !== "nitpick") return;
+      if (document?.languageId !== "nitpick") {
+        await vscode.window.showInformationMessage(
+          "Nitpick: Inspect Failsafe Source applies to the active Nitpick (.npk) editor.",
+        );
+        return;
+      }
       if (!client) {
         await vscode.window.showWarningMessage(
           "The Nitpick language server is not running. Check nitpick.serverPath.",
         );
         return;
       }
-      const result = await client.sendRequest("nitpick/failsafePaths", {
-        textDocument: { uri: document.uri.toString() },
-      });
-      output.clear();
-      output.appendLine("Source inspection only. Use Anvil for compiler reachability.");
-      output.appendLine(JSON.stringify(result, null, 2));
-      output.show(true);
+      try {
+        const result = await client.sendRequest("nitpick/failsafePaths", {
+          textDocument: { uri: document.uri.toString() },
+        });
+        output.clear();
+        output.appendLine(JSON.stringify(result, null, 2));
+        output.show(true);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        output.clear();
+        output.appendLine(`Failsafe inspection failed: ${detail}`);
+        output.show(true);
+        await vscode.window.showWarningMessage(`Nitpick: failsafe inspection failed — ${detail}`);
+      }
     }),
     vscode.commands.registerCommand("nitpick.restartServer", async () => {
-      await stopServer();
-      await startServer();
+      await restartServer();
     }),
     vscode.workspace.onDidChangeConfiguration(async (event) => {
       if (
         event.affectsConfiguration("nitpick.serverPath") ||
         event.affectsConfiguration("nitpick.compilerDiagnostics")
       ) {
-        await stopServer();
-        await startServer();
+        await restartServer();
       }
     }),
   );

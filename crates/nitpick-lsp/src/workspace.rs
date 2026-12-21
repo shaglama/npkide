@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lsp_server::{Message, Notification};
 use nitpick_oracle::{discover_npkc, NpkcOracle};
-use nitpick_proto::domain::{CompilerDiagnostic, ShadowWorkspaceSnapshot};
+use nitpick_proto::domain::{CompilerDiagnostic, NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
 use serde_json::{json, Value};
 
 /// Where notifications to the client go: the server's channel in production,
@@ -126,6 +126,9 @@ pub struct Published {
     /// The newest run started for each entry file; older runs are discarded.
     newest_run: BTreeMap<String, u64>,
     next_run: u64,
+    /// The last finished compiler bundle per entry file, for requests that
+    /// need more than diagnostics (failsafe reachability names its arms).
+    bundles: BTreeMap<String, NpkcAnalysisBundle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -179,6 +182,13 @@ impl SharedWorkspace {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The entry file's last finished compiler bundle, if a run has
+    /// completed for it. `None` means requests needing compiler results
+    /// must say so instead of answering from an empty bundle.
+    pub fn bundle_for(&self, uri: &str) -> Option<NpkcAnalysisBundle> {
+        self.lock().bundles.get(uri).cloned()
+    }
+
     /// Records a document's new text (or its closing) and publishes its diagnostics.
     pub fn document_changed(
         &self,
@@ -195,6 +205,7 @@ impl SharedWorkspace {
             None => {
                 state.texts.remove(uri);
                 state.versions.remove(uri);
+                state.bundles.remove(uri);
                 // A closed entry file takes what its run reported with it.
                 state.newest_run.remove(uri);
                 let stale = state.reported_by.remove(uri).unwrap_or_default();
@@ -256,6 +267,7 @@ impl SharedWorkspace {
             let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             match outcome {
                 Ok(bundle) => {
+                    state.bundles.insert(uri.clone(), bundle.clone());
                     for diag in &bundle.diagnostics {
                         let file = diagnostic_file(&root, &entry_rel, &diag.rel_path);
                         let target = file
@@ -275,6 +287,7 @@ impl SharedWorkspace {
                 // The compiler stopped without a diagnostic it could place
                 // (a crash, a timeout): say so at the top of the file.
                 Err(e) => {
+                    state.bundles.remove(&uri);
                     fresh.entry(uri.clone()).or_default().push(json!({
                         "source": "npkc", "code": "nitpickd", "severity": 2,
                         "message": format!("the compiler run did not finish: {e}"),

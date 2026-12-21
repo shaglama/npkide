@@ -88,101 +88,299 @@ fn convert_prefixed_literal(text: &str) -> Option<String> {
     ))
 }
 
-fn detect_taint_quickfixes(source: &str) -> Vec<CodeFix> {
-    let mut fixes = Vec::new();
-    for (idx, line_text) in source.lines().enumerate() {
-        let trimmed = line_text.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix("if (")
-            .and_then(|s| s.split(')').next())
-        {
-            if inner.contains(".is_error") && inner.contains("&&") && inner.contains(".value") {
-                let parts: Vec<&str> = inner.splitn(2, "&&").collect();
-                if let (Some(guard), Some(cond)) = (parts.first(), parts.get(1)) {
-                    let line_no = u32::try_from(idx + 1).unwrap_or(1);
-                    let end_col = u32::try_from(line_text.len() + 1).unwrap_or(1);
-                    let indent_len = line_text.len().saturating_sub(line_text.trim_start().len());
-                    let indent = &line_text[..indent_len];
-                    let replacement = format!(
-                        "{indent}if ({}) {{\n{indent}    if ({}) {{",
-                        guard.trim(),
-                        cond.trim()
-                    );
-                    fixes.push(CodeFix {
-                        code: "NITPICK-TAINT-001".to_owned(),
-                        title: "Split compound Result guard into taint-safe nested `if`".to_owned(),
-                        edits: vec![TextEditHunk {
-                            range: LineColRange {
-                                start_line: line_no,
-                                start_col: 1,
-                                end_line: line_no,
-                                end_col,
-                            },
-                            new_text: replacement,
-                        }],
-                    });
-                }
+/// Non-trivia tokens in source order; quickfixes reason about these only, so
+/// strings, chars, templates and comments are never rewritten by accident.
+fn code_tokens<'a>(tokens: &'a [LexToken<'a>]) -> Vec<&'a LexToken<'a>> {
+    tokens.iter().filter(|t| !t.kind.is_trivia()).collect()
+}
+
+/// Index of the bracket matching `code[open_idx]`, counting only the given pair.
+fn matching_bracket(
+    code: &[&LexToken<'_>],
+    open_idx: usize,
+    open: SyntaxKind,
+    close: SyntaxKind,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, tok) in code.iter().enumerate().skip(open_idx) {
+        if tok.kind == open {
+            depth += 1;
+        } else if tok.kind == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
             }
         }
+    }
+    None
+}
+
+/// Index of the opening bracket matching `code[close_idx]`.
+fn matching_open(
+    code: &[&LexToken<'_>],
+    close_idx: usize,
+    open: SyntaxKind,
+    close: SyntaxKind,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=close_idx).rev() {
+        let tok = code.get(i)?;
+        if tok.kind == close {
+            depth += 1;
+        } else if tok.kind == open {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn range_of(source: &str, start_byte: usize, end_byte: usize) -> LineColRange {
+    let (start_line, start_col) = byte_to_line_col(source, start_byte);
+    let (end_line, end_col) = byte_to_line_col(source, end_byte);
+    LineColRange {
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+    }
+}
+
+/// Whether `code[lo..hi]` contains `.name` as two adjacent tokens.
+fn has_field_access(code: &[&LexToken<'_>], lo: usize, hi: usize, name: &str) -> bool {
+    (lo..hi.saturating_sub(1)).any(|i| {
+        code.get(i).is_some_and(|t| t.kind == SyntaxKind::Dot)
+            && code.get(i + 1).is_some_and(|t| t.text == name)
+    })
+}
+
+fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix> {
+    let code = code_tokens(tokens);
+    let mut fixes = Vec::new();
+    for i in 0..code.len() {
+        let if_tok = code[i];
+        if if_tok.kind != SyntaxKind::Keyword || if_tok.text != "if" {
+            continue;
+        }
+        // Refuse unless `if` opens its line: the replacement rebuilds that line.
+        if i > 0 && code[i - 1].line == if_tok.line {
+            continue;
+        }
+        if !code
+            .get(i + 1)
+            .is_some_and(|t| t.kind == SyntaxKind::LParen)
+        {
+            continue;
+        }
+        let Some(rparen_idx) =
+            matching_bracket(&code, i + 1, SyntaxKind::LParen, SyntaxKind::RParen)
+        else {
+            continue;
+        };
+        // First `&&` at the condition's own nesting level.
+        let mut amp_idx = None;
+        let mut depth = 0usize;
+        for (j, tok) in code.iter().enumerate().take(rparen_idx).skip(i + 2) {
+            match tok.kind {
+                SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace => depth += 1,
+                SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace => {
+                    depth = depth.saturating_sub(1)
+                }
+                SyntaxKind::AmpAmp if depth == 0 && amp_idx.is_none() => amp_idx = Some(j),
+                _ => {}
+            }
+        }
+        let Some(amp_idx) = amp_idx else { continue };
+        if !has_field_access(&code, i + 2, amp_idx, "is_error")
+            || !has_field_access(&code, amp_idx + 1, rparen_idx, "value")
+        {
+            continue;
+        }
+        let Some(lbrace_idx) = (rparen_idx + 1 < code.len()
+            && code[rparen_idx + 1].kind == SyntaxKind::LBrace)
+            .then_some(rparen_idx + 1)
+        else {
+            continue;
+        };
+        let lbrace = code[lbrace_idx];
+        // Refuse a same-line body: anything after `{` on its line would be lost
+        // or orphaned by nesting the header.
+        if code
+            .get(lbrace_idx + 1)
+            .is_some_and(|t| t.line == lbrace.line)
+        {
+            continue;
+        }
+        let Some(rbrace_idx) =
+            matching_bracket(&code, lbrace_idx, SyntaxKind::LBrace, SyntaxKind::RBrace)
+        else {
+            continue;
+        };
+        // Refuse `else`: nesting would rebind it to the guard alone.
+        if code
+            .get(rbrace_idx + 1)
+            .is_some_and(|t| t.kind == SyntaxKind::Keyword && t.text == "else")
+        {
+            continue;
+        }
+        let guard = source
+            .get(code[i + 1].end as usize..code[amp_idx].start as usize)
+            .unwrap_or("")
+            .trim();
+        let cond = source
+            .get(code[amp_idx].end as usize..code[rparen_idx].start as usize)
+            .unwrap_or("")
+            .trim();
+        // Multi-line conditions are left to a human; joining lines could
+        // move comments or change what a line comment covers.
+        if guard.contains('\n') || cond.contains('\n') || guard.is_empty() || cond.is_empty() {
+            continue;
+        }
+        let line_start = source[..if_tok.start as usize]
+            .rfind('\n')
+            .map_or(0, |p| p + 1);
+        let indent = &source[line_start..if_tok.start as usize];
+        if !indent.trim().is_empty() {
+            continue;
+        }
+        let rbrace = code[rbrace_idx];
+        fixes.push(CodeFix {
+            code: "NITPICK-TAINT-001".to_owned(),
+            title: "Split compound Result guard into taint-safe nested `if`".to_owned(),
+            edits: vec![
+                TextEditHunk {
+                    range: range_of(source, line_start, lbrace.end as usize),
+                    new_text: format!("{indent}if ({guard}) {{\n{indent}    if ({cond}) {{"),
+                },
+                // The extra closing brace for the new inner `if`, inserted
+                // just before the original block's closing brace.
+                TextEditHunk {
+                    range: range_of(source, rbrace.start as usize, rbrace.start as usize),
+                    new_text: format!("    }}\n{indent}"),
+                },
+            ],
+        });
     }
     fixes
 }
 
-fn detect_precedence_quickfixes(source: &str) -> Vec<CodeFix> {
+/// Start index of the postfix operand ending at `code[end - 1]`: a primary
+/// (name, literal, parenthesized or indexed expression) plus any `.field`,
+/// `->field`, call and index suffixes. `None` when no such operand ends there.
+fn postfix_operand_start(code: &[&LexToken<'_>], end: usize) -> Option<usize> {
+    fn primary_end(code: &[&LexToken<'_>], end: usize) -> Option<usize> {
+        let tok = code.get(end.checked_sub(1)?)?;
+        match tok.kind {
+            SyntaxKind::Ident
+            | SyntaxKind::IntLit
+            | SyntaxKind::FloatLit
+            | SyntaxKind::StringLit
+            | SyntaxKind::CharLit
+            | SyntaxKind::TemplateString => Some(end - 1),
+            SyntaxKind::RParen => {
+                matching_open(code, end - 1, SyntaxKind::LParen, SyntaxKind::RParen)
+            }
+            SyntaxKind::RBracket => {
+                matching_open(code, end - 1, SyntaxKind::LBracket, SyntaxKind::RBracket)
+            }
+            _ => None,
+        }
+    }
+    let mut start = primary_end(code, end)?;
+    loop {
+        // A leading `(` or `[` is a call/index suffix when a callee or base
+        // precedes it (`read_val(…)`, `a[i]`); include that base. When none
+        // precedes, it is a parenthesized operand and already complete.
+        if matches!(code[start].kind, SyntaxKind::LParen | SyntaxKind::LBracket) {
+            match primary_end(code, start) {
+                Some(prev) => {
+                    start = prev;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        // `.field` / `->field` chains extend to their base expression.
+        if start >= 1 && matches!(code[start - 1].kind, SyntaxKind::Dot | SyntaxKind::FatPtr) {
+            match primary_end(code, start - 1) {
+                Some(prev) => {
+                    start = prev;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        break;
+    }
+    Some(start)
+}
+
+fn detect_precedence_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix> {
+    let code = code_tokens(tokens);
     let mut fixes = Vec::new();
-    for (idx, line_text) in source.lines().enumerate() {
-        let Some(trap_pos) = line_text.find("?!") else {
+    for i in 0..code.len() {
+        if code[i].kind != SyntaxKind::TrapUnwrap {
+            continue;
+        }
+        // Error name after `?!`: an identifier path (`E9`, `mod.E9`).
+        let Some(mut err_end) = code
+            .get(i + 1)
+            .filter(|t| t.kind == SyntaxKind::Ident)
+            .map(|_| i + 1)
+        else {
             continue;
         };
-        let after_trap = &line_text[trap_pos + 2..];
-        let rhs_end = after_trap.find(';').unwrap_or(after_trap.len());
-        let rhs = &after_trap[..rhs_end];
-        let has_arith_after_err =
-            rhs.contains('+') || rhs.contains('-') || rhs.contains('*') || rhs.contains('/');
-        if !has_arith_after_err {
+        while code
+            .get(err_end + 1)
+            .is_some_and(|t| t.kind == SyntaxKind::Dot)
+            && code
+                .get(err_end + 2)
+                .is_some_and(|t| t.kind == SyntaxKind::Ident)
+        {
+            err_end += 2;
+        }
+        // Arithmetic straight after the error name is the trap form. An
+        // already-parenthesized `(expr ?! E9) + …` has `)` here instead.
+        if !code.get(err_end + 1).is_some_and(|t| {
+            matches!(
+                t.kind,
+                SyntaxKind::Plus
+                    | SyntaxKind::Minus
+                    | SyntaxKind::Star
+                    | SyntaxKind::Slash
+                    | SyntaxKind::Percent
+            )
+        }) {
             continue;
         }
-        // Skip already parenthesized `(expr ?! Err) + rhs`
-        let before_trap = &line_text[..trap_pos];
-        if before_trap.contains('(') && rhs.contains(')') {
+        let Some(operand_start) = postfix_operand_start(&code, i) else {
             continue;
-        }
-        let op_start = if let Some(eq_pos) = before_trap.rfind('=') {
-            eq_pos + 1
-        } else {
-            0
         };
-        let expr_lhs = before_trap[op_start..].trim();
-        let after_parts: Vec<&str> = rhs.splitn(2, ['+', '-', '*', '/']).collect();
-        if let (Some(err_name), Some(rest)) = (after_parts.first(), after_parts.get(1)) {
-            let op_char = rhs
-                .chars()
-                .find(|c| matches!(c, '+' | '-' | '*' | '/'))
-                .unwrap_or('+');
-            let line_no = u32::try_from(idx + 1).unwrap_or(1);
-            let start_col = u32::try_from(op_start + 1).unwrap_or(1);
-            let end_col = u32::try_from(trap_pos + 2 + rhs_end + 1).unwrap_or(1);
-            fixes.push(CodeFix {
-                code: "NITPICK-PREC-001".to_owned(),
-                title: "Parenthesize `?!` before arithmetic operator".to_owned(),
-                edits: vec![TextEditHunk {
-                    range: LineColRange {
-                        start_line: line_no,
-                        start_col,
-                        end_line: line_no,
-                        end_col,
-                    },
-                    new_text: format!(
-                        " ({expr_lhs} ?! {}) {op_char} {}",
-                        err_name.trim(),
-                        rest.trim()
-                    ),
-                }],
-            });
-        }
+        let open_at = code[operand_start].start as usize;
+        let close_at = code[err_end].end as usize;
+        fixes.push(CodeFix {
+            code: "NITPICK-PREC-001".to_owned(),
+            title: "Parenthesize `?!` before arithmetic operator".to_owned(),
+            edits: vec![
+                TextEditHunk {
+                    range: range_of(source, open_at, open_at),
+                    new_text: "(".to_owned(),
+                },
+                TextEditHunk {
+                    range: range_of(source, close_at, close_at),
+                    new_text: ")".to_owned(),
+                },
+            ],
+        });
     }
     fixes
 }
+
+/// Statement heads that already dispose of a result, or are not calls at all.
+/// Compared as whole names: `exit_handler();` is an ordinary call.
+const NON_BARE_CALLS: &[&str] = &["discard", "drop", "exit", "pass", "fail", "relay", "return"];
 
 fn detect_bare_call_quickfixes(source: &str, root: &SyntaxNode) -> Vec<CodeFix> {
     let mut fixes = Vec::new();
@@ -191,48 +389,53 @@ fn detect_bare_call_quickfixes(source: &str, root: &SyntaxNode) -> Vec<CodeFix> 
             continue;
         }
         let text = node.text().to_string();
+        let (stmt_tokens, _) = lex(&text);
+        let code = code_tokens(&stmt_tokens);
+        // The whole statement must be one call: `path(args);`
+        let Some(first) = code.first() else { continue };
+        if first.kind != SyntaxKind::Ident {
+            continue;
+        }
+        let mut callee_end = 0usize;
+        while code
+            .get(callee_end + 1)
+            .is_some_and(|t| t.kind == SyntaxKind::Dot)
+            && code
+                .get(callee_end + 2)
+                .is_some_and(|t| t.kind == SyntaxKind::Ident)
+        {
+            callee_end += 2;
+        }
+        if NON_BARE_CALLS.contains(&code[callee_end].text) && callee_end == 0 {
+            continue;
+        }
+        let Some(lparen_idx) = (callee_end + 1 < code.len()
+            && code[callee_end + 1].kind == SyntaxKind::LParen)
+            .then_some(callee_end + 1)
+        else {
+            continue;
+        };
+        let Some(rparen_idx) =
+            matching_bracket(&code, lparen_idx, SyntaxKind::LParen, SyntaxKind::RParen)
+        else {
+            continue;
+        };
+        // Only `;` may follow the call's closing paren.
+        if !(code.len() == rparen_idx + 2 && code[rparen_idx + 1].kind == SyntaxKind::Semi) {
+            continue;
+        }
         let trimmed = text.trim();
         let Some(body) = trimmed.strip_suffix(';') else {
             continue;
         };
-        let Some(paren_idx) = body.find('(') else {
-            continue;
-        };
-        if !body.ends_with(')') {
-            continue;
-        }
-        let callee = body[..paren_idx].trim();
-        if callee.is_empty()
-            || callee.starts_with("drop ")
-            || callee.starts_with("discard")
-            || callee.starts_with("exit")
-            || callee.starts_with("pass")
-            || callee.starts_with("fail")
-            || callee.starts_with("relay")
-            || callee.starts_with("_?")
-            || callee.starts_with("_!")
-            || callee.starts_with("_~")
-            || callee.starts_with("_^")
-            || callee.contains('=')
-            || callee.contains(' ')
-        {
-            continue;
-        }
         let leading_ws = text.len().saturating_sub(text.trim_start().len());
         let start_byte = usize::from(node.text_range().start()).saturating_add(leading_ws);
         let end_byte = usize::from(node.text_range().end());
-        let (start_line, start_col) = byte_to_line_col(source, start_byte);
-        let (end_line, end_col) = byte_to_line_col(source, end_byte);
         fixes.push(CodeFix {
             code: "NITPICK-TYPE-039".to_owned(),
             title: format!("Discard unused call result: `discard({body});`"),
             edits: vec![TextEditHunk {
-                range: LineColRange {
-                    start_line,
-                    start_col,
-                    end_line,
-                    end_col,
-                },
+                range: range_of(source, start_byte, end_byte),
                 new_text: format!("discard({body});"),
             }],
         });
@@ -288,7 +491,10 @@ impl SyntaxEnginePort for SyntaxEngine {
             if tok.kind.is_trivia() {
                 continue;
             }
-            let len = u32::try_from(tok.text.chars().count()).unwrap_or(0);
+            // Columns are UTF-16 code units (see the lexer), so lengths are too;
+            // counting chars would shorten astral-plane tokens by one per char.
+            let len =
+                u32::try_from(tok.text.chars().map(char::len_utf16).sum::<usize>()).unwrap_or(0);
             let line_zero = tok.line.saturating_sub(1);
             let col_zero = tok.col.saturating_sub(1);
             let mut modifiers: Vec<String> = Vec::new();
@@ -371,8 +577,8 @@ impl SyntaxEnginePort for SyntaxEngine {
             }
         }
 
-        fixes.extend(detect_taint_quickfixes(source));
-        fixes.extend(detect_precedence_quickfixes(source));
+        fixes.extend(detect_taint_quickfixes(source, &tokens));
+        fixes.extend(detect_precedence_quickfixes(source, &tokens));
 
         let root = SyntaxNode::new_root(parse_to_green_node(&tokens));
         fixes.extend(detect_bare_call_quickfixes(source, &root));
@@ -480,6 +686,184 @@ mod tests {
         let bare_src = "func:main = int32() {\n    helper();\n};";
         let bare_fixes = engine.syntax_quickfixes(&engine.parse_cst(bare_src));
         assert!(bare_fixes.iter().any(|f| f.code == "NITPICK-TYPE-039"));
+    }
+
+    /// Applies a fix's edits the way an editor would (last edit first), so a
+    /// test can assert on the code a user would actually end up with.
+    fn apply_fix(source: &str, fix: &CodeFix) -> String {
+        fn offset(source: &str, line: u32, col: u32) -> usize {
+            let mut cur_line = 1u32;
+            let mut cur_col = 1u32;
+            for (byte, ch) in source.char_indices() {
+                if cur_line == line && cur_col == col {
+                    return byte;
+                }
+                if ch == '\n' {
+                    if cur_line == line {
+                        return byte;
+                    }
+                    cur_line += 1;
+                    cur_col = 1;
+                } else {
+                    cur_col += ch.len_utf16() as u32;
+                }
+            }
+            source.len()
+        }
+        let mut edits: Vec<(usize, usize, &str)> = fix
+            .edits
+            .iter()
+            .map(|e| {
+                (
+                    offset(source, e.range.start_line, e.range.start_col),
+                    offset(source, e.range.end_line, e.range.end_col),
+                    e.new_text.as_str(),
+                )
+            })
+            .collect();
+        edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut out = source.to_owned();
+        for (start, end, text) in edits {
+            out.replace_range(start..end, text);
+        }
+        out
+    }
+
+    fn only_fix(engine: &SyntaxEngine, src: &str, code: &str) -> CodeFix {
+        let fixes = engine.syntax_quickfixes(&engine.parse_cst(src));
+        let found: Vec<&CodeFix> = fixes.iter().filter(|f| f.code == code).collect();
+        assert_eq!(found.len(), 1, "expected one {code} fix in {src:?}");
+        (*found[0]).clone()
+    }
+
+    #[test]
+    fn taint_fix_applied_keeps_body_and_balances_braces() {
+        let engine = SyntaxEngine::new();
+        let src = "if (!r.is_error && r.value > 0i32) {\n    exit 0i32;\n}";
+        let fix = only_fix(&engine, src, "NITPICK-TAINT-001");
+        assert_eq!(
+            apply_fix(src, &fix),
+            "if (!r.is_error) {\n    if (r.value > 0i32) {\n    exit 0i32;\n    }\n}"
+        );
+        // Same-line bodies and `else` are refused, never mangled.
+        for refused in [
+            "if (!r.is_error && r.value > 0i32) { exit 0i32; }",
+            "if (!r.is_error && r.value > 0i32) {\n    exit 0i32;\n} else {\n    exit 1i32;\n}",
+        ] {
+            let fixes = engine.syntax_quickfixes(&engine.parse_cst(refused));
+            assert!(
+                fixes.iter().all(|f| f.code != "NITPICK-TAINT-001"),
+                "taint fix must refuse {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn precedence_fix_applied_parenthesizes_only_the_trap() {
+        let engine = SyntaxEngine::new();
+        let src = "int32:v = read_val(5i32) ?! E9 + 1i32;";
+        let fix = only_fix(&engine, src, "NITPICK-PREC-001");
+        assert_eq!(
+            apply_fix(src, &fix),
+            "int32:v = (read_val(5i32) ?! E9) + 1i32;"
+        );
+        // `pass` stays outside the parentheses.
+        let src = "pass read_val(5i32) ?! E9 + 1i32;";
+        let fix = only_fix(&engine, src, "NITPICK-PREC-001");
+        assert_eq!(apply_fix(src, &fix), "pass (read_val(5i32) ?! E9) + 1i32;");
+        // Already parenthesized, and `?!` inside a string: no fix at all.
+        for quiet in [
+            "int32:v = (read_val(5i32) ?! E9) + 1i32;",
+            "string:s = \"warn ?! E9 + now\";",
+            "// read_val(5i32) ?! E9 + 1i32 in a comment\nint32:v = 1i32;",
+        ] {
+            let fixes = engine.syntax_quickfixes(&engine.parse_cst(quiet));
+            assert!(
+                fixes.iter().all(|f| f.code != "NITPICK-PREC-001"),
+                "precedence fix must stay quiet for {quiet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_call_fix_uses_whole_callee_names() {
+        let engine = SyntaxEngine::new();
+        let src = "func:main = int32() {\n    exit_handler();\n    helper();\n};";
+        let fixes = engine.syntax_quickfixes(&engine.parse_cst(src));
+        let bare: Vec<&CodeFix> = fixes
+            .iter()
+            .filter(|f| f.code == "NITPICK-TYPE-039")
+            .collect();
+        assert_eq!(bare.len(), 2, "both plain calls get a fix: {fixes:?}");
+        assert_eq!(
+            apply_fix(src, bare[0]),
+            "func:main = int32() {\n    discard(exit_handler());\n    helper();\n};"
+        );
+        // Statements that already dispose of their result get nothing.
+        let src = "func:main = int32() {\n    drop(take());\n    discard(helper());\n    return Result{value: 0i32};\n};";
+        let fixes = engine.syntax_quickfixes(&engine.parse_cst(src));
+        assert!(
+            fixes.iter().all(|f| f.code != "NITPICK-TYPE-039"),
+            "no bare-call fix expected: {fixes:?}"
+        );
+    }
+
+    #[test]
+    fn unterminated_literals_stop_at_the_newline_with_a_diagnostic() {
+        let (tokens, diags) = lex("string:s = \"oops;\nint32:y = 1i32;");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "NITPICK-LEX-005");
+        // The declaration after the broken string still lexes.
+        assert!(tokens.iter().any(|t| t.text == "y"));
+        assert!(tokens.iter().any(|t| t.text == "1i32"));
+
+        let (_, diags) = lex("string:s = \"oops");
+        assert_eq!(diags[0].code, "NITPICK-LEX-005");
+        let (_, diags) = lex("char:c = 'a");
+        assert_eq!(diags[0].code, "NITPICK-LEX-008");
+        let (_, diags) = lex("char:c = 'ab';");
+        assert_eq!(diags[0].code, "NITPICK-LEX-008");
+        let (_, diags) = lex("string:s = `oops;");
+        assert_eq!(diags[0].code, "NITPICK-LEX-006");
+        // Well-formed literals stay quiet.
+        let (_, diags) = lex("string:s = \"ok\"; char:c = 'a'; string:t = `x`;");
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn second_decimal_point_starts_a_new_token() {
+        let (tokens, _) = lex("1.2.3f64");
+        let texts: Vec<&str> = tokens
+            .iter()
+            .filter(|t| !t.kind.is_trivia())
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(texts, ["1.2", ".", "3f64"]);
+    }
+
+    #[test]
+    fn deeply_nested_input_parses_without_overflowing() {
+        let engine = SyntaxEngine::new();
+        let mut src = String::from("func:main = int32() {\n");
+        for _ in 0..5_000 {
+            src.push_str("if (true) {\n");
+        }
+        src.push_str("exit 0i32;\n");
+        for _ in 0..5_000 {
+            src.push_str("}\n");
+        }
+        src.push_str("};\n");
+        let cst = engine.parse_cst(&src);
+        assert_eq!(cst.lossless_text, src, "deep parse must stay lossless");
+
+        // A bottomless `else if` chain takes the other recursion path.
+        let mut src = String::from("func:main = int32() {\nif (true) {\n}\n");
+        for _ in 0..5_000 {
+            src.push_str("else if (true) {\n}\n");
+        }
+        src.push_str("};\n");
+        let cst = engine.parse_cst(&src);
+        assert_eq!(cst.lossless_text, src);
     }
 
     #[test]

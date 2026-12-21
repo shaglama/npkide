@@ -27,6 +27,29 @@ fn classify_error_id(error_id: &str) -> FailsafeArmCategory {
 /// Whether a statement divides by something that could be zero. A division
 /// by a non-zero literal cannot trap, and a `/` inside a string or comment is
 /// not a division.
+/// The digit run of an integer literal: everything before a base marker
+/// (`hex`/`bin`/`oct`/`tri`), or the leading decimal run otherwise. Reading
+/// only a decimal prefix would call `0FFhexu8` zero.
+fn literal_digits(literal: &str) -> &str {
+    for marker in ["hex", "bin", "oct", "tri"] {
+        if let Some(pos) = literal.find(marker) {
+            return &literal[..pos];
+        }
+    }
+    let end = literal
+        .find(|c: char| !(c.is_ascii_digit() || c == '_'))
+        .unwrap_or(literal.len());
+    &literal[..end]
+}
+
+/// Whether an integer literal's value is known to be nonzero. In every base
+/// the language writes, zero is written with `0` digits alone.
+fn literal_is_nonzero(literal: &str) -> bool {
+    literal_digits(literal)
+        .chars()
+        .any(|c| c != '0' && c != '_')
+}
+
 fn has_risky_division(statement: &str) -> bool {
     let (tokens, _) = lex(statement);
     let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
@@ -34,14 +57,8 @@ fn has_risky_division(statement: &str) -> bool {
         tok.kind == SyntaxKind::Slash
             && i > 0
             && code.get(i + 1).is_none_or(|divisor| {
-                let digits: String = divisor
-                    .text
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '_')
-                    .filter(char::is_ascii_digit)
-                    .collect();
                 let nonzero_literal =
-                    matches!(divisor.kind, SyntaxKind::IntLit) && digits.chars().any(|c| c != '0');
+                    matches!(divisor.kind, SyntaxKind::IntLit) && literal_is_nonzero(divisor.text);
                 !nonzero_literal
             })
     })
@@ -74,10 +91,11 @@ fn decimal_status(literal: &str) -> Option<u8> {
         return None;
     }
     let suffix: String = rest.collect();
-    if suffix.starts_with("hex")
-        || suffix.starts_with("bin")
-        || suffix.starts_with("oct")
-        || suffix.starts_with("tri")
+    // A base marker anywhere after the digit prefix (`0FFhexu8` leaves the
+    // suffix `FFhexu8`) means this is not a decimal literal.
+    if ["hex", "bin", "oct", "tri"]
+        .iter()
+        .any(|marker| suffix.contains(marker))
     {
         return None;
     }
@@ -333,15 +351,19 @@ impl FailsafeGraphAnalyzer {
                         }
                     }
                 }
+                // A trap above the `defer` cannot bypass it: the defer has
+                // not been registered yet when that line runs.
                 if let (Some(dl), Some((tl, expr))) = (defer_line, trap_site) {
-                    defer_hazards.push(DeferHazard {
-                        fn_name,
-                        uri: self.source_uri.clone(),
-                        defer_line: dl,
-                        trap_line: tl,
-                        trap_expr: expr,
-                        warning: "defer block is bypassed if this expression traps straight to `failsafe`".to_owned(),
-                    });
+                    if tl > dl {
+                        defer_hazards.push(DeferHazard {
+                            fn_name,
+                            uri: self.source_uri.clone(),
+                            defer_line: dl,
+                            trap_line: tl,
+                            trap_expr: expr,
+                            warning: "defer block is bypassed if this expression traps straight to `failsafe`".to_owned(),
+                        });
+                    }
                 }
             }
         }
@@ -618,6 +640,43 @@ mod tests {
         let arm = dag.required_arms.iter().find(|arm| arm.error_id == "E9");
         assert_eq!(arm.and_then(|arm| arm.exit_code), Some(9));
         Ok(())
+    }
+
+    #[test]
+    fn base_suffixed_exit_literal_is_not_status_zero() {
+        // `0FFhexu8` is 255 written in hex, not a decimal literal: the arm
+        // stays unnamed rather than claiming status 0.
+        let src = "func:failsafe = int32(Error:e) {\n    pick (e) {\n        (E9) { exit 0FFhexu8; },\n        (*) { exit 1i32; }\n    }\n};\n";
+        assert_eq!(failsafe_arm_for_exit(src, 0), None);
+        assert_eq!(decimal_status("0FFhexu8"), None);
+        assert_eq!(decimal_status("0binu8"), None);
+        assert_eq!(decimal_status("9i32"), Some(9));
+        assert_eq!(decimal_status("300i32"), Some(44));
+        // A hex divisor is read by value, not by its decimal prefix.
+        assert!(!has_risky_division("int32:q = b / 0FFhexu8;"));
+        assert!(has_risky_division("int32:q = b / 0hexu8;"));
+        assert!(has_risky_division("int32:q = b / 0i32;"));
+        assert!(!has_risky_division("int32:q = b / 10binu8;"));
+    }
+
+    #[test]
+    fn trap_before_the_defer_is_not_a_defer_hazard() {
+        let src = "func:run = int32() {\n    int32:x = read_it() ?! E9;\n    defer { close_fd(); }\n    pass x;\n};\n";
+        let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/run.npk", src);
+        let dag = analyzer
+            .compute_failsafe_dag(
+                &NpkcAnalysisBundle {
+                    clean_exit: true,
+                    diagnostics: Vec::new(),
+                    reach_arms: vec!["Unreachable".to_owned()],
+                    raw_escape_refs: String::new(),
+                    smt_rows: Vec::new(),
+                    emitted_ll_path: None,
+                },
+                None,
+            )
+            .ok();
+        assert!(dag.is_some_and(|d| d.defer_hazards.is_empty()));
     }
 
     #[test]

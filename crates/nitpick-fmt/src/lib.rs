@@ -1138,28 +1138,59 @@ impl FormatterPort for NitpickFormatter {
         if !full.changed {
             return Ok(Vec::new());
         }
+        // Edits come from a line diff in *original* coordinates. Indexing the
+        // formatted text by original line numbers misaligns as soon as
+        // formatting splits or joins a line above the range (`}}` becoming
+        // two lines), which used to drop text at the range's end.
         let orig_lines: Vec<&str> = cst.lossless_text.lines().collect();
         let new_lines: Vec<&str> = full.formatted_text.lines().collect();
         let start = range.start_line.saturating_sub(1) as usize;
-        let end = (range.end_line as usize)
-            .min(orig_lines.len())
-            .min(new_lines.len());
+        let end = (range.end_line as usize).min(orig_lines.len());
         if start >= end {
             return Ok(Vec::new());
         }
-        let replacement = new_lines[start..end].join("\n");
-        let end_col = orig_lines
-            .get(end.saturating_sub(1))
-            .map_or(1, |l| u32::try_from(l.len() + 1).unwrap_or(1));
-        Ok(vec![TextEditHunk {
-            range: LineColRange {
-                start_line: u32::try_from(start + 1).unwrap_or(1),
-                start_col: 1,
-                end_line: u32::try_from(end).unwrap_or(1),
-                end_col,
-            },
-            new_text: replacement,
-        }])
+        let diff = similar::TextDiff::from_lines(&cst.lossless_text, &full.formatted_text);
+        let mut edits = Vec::new();
+        for op in diff.ops() {
+            if op.tag() == similar::DiffTag::Equal {
+                continue;
+            }
+            let old = op.old_range();
+            let new = op.new_range();
+            // Keep hunks that overlap the requested original lines; a pure
+            // insertion counts when its anchor line is inside the range.
+            let touches = old.start < end && (old.end > start || old.start == old.end);
+            if !touches {
+                continue;
+            }
+            let replacement = new_lines.get(new.start..new.end).unwrap_or(&[]).join("\n");
+            let (end_line, end_col) = if old.end > old.start {
+                (
+                    u32::try_from(old.end).unwrap_or(1),
+                    orig_lines
+                        .get(old.end.saturating_sub(1))
+                        .map_or(1, |l| u32::try_from(l.len() + 1).unwrap_or(1)),
+                )
+            } else {
+                // Insertion before original line `old.start + 1`.
+                (u32::try_from(old.start + 1).unwrap_or(1), 1)
+            };
+            let new_text = if old.end == old.start && !replacement.is_empty() {
+                format!("{replacement}\n")
+            } else {
+                replacement
+            };
+            edits.push(TextEditHunk {
+                range: LineColRange {
+                    start_line: u32::try_from(old.start + 1).unwrap_or(1),
+                    start_col: 1,
+                    end_line,
+                    end_col,
+                },
+                new_text,
+            });
+        }
+        Ok(edits)
     }
 }
 
@@ -1175,6 +1206,79 @@ mod tests {
             max_width: 100,
             indent_spaces: 4,
         }
+    }
+
+    fn apply_edits(source: &str, edits: &[TextEditHunk]) -> String {
+        fn offset(source: &str, line: u32, col: u32) -> usize {
+            let mut start = 0usize;
+            for (n, l) in source.split('\n').enumerate() {
+                if n + 1 == line as usize {
+                    return start + (col as usize - 1).min(l.len());
+                }
+                start += l.len() + 1;
+            }
+            source.len()
+        }
+        let mut spans: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                (
+                    offset(source, e.range.start_line, e.range.start_col),
+                    offset(source, e.range.end_line, e.range.end_col),
+                    e.new_text.as_str(),
+                )
+            })
+            .collect();
+        spans.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out = source.to_owned();
+        for (s, e, t) in spans {
+            out.replace_range(s..e, t);
+        }
+        out
+    }
+
+    #[test]
+    fn format_range_survives_line_splits_above_the_range() -> ProtoResult<()> {
+        use nitpick_proto::ports::{FormatterPort, SyntaxEnginePort};
+        let fmt = NitpickFormatter::new();
+        let cfg = default_cfg();
+        // Line 4 formats into three lines; indexing formatted lines by the
+        // original numbering used to truncate the closing braces away.
+        let src = "mod:t;\nfunc:main = int32() {\n    if (true) {\n        exit 0i32; }};\n";
+        let engine = nitpick_syntax::SyntaxEngine::new();
+        let cst = engine.parse_cst(src);
+        let edits = fmt.format_range(
+            &cst,
+            LineColRange {
+                start_line: 4,
+                start_col: 1,
+                end_line: 4,
+                end_col: 30,
+            },
+            &cfg,
+        )?;
+        assert_eq!(
+            apply_edits(src, &edits),
+            fmt.format_source(src, &cfg)?.formatted_text,
+            "range edits must reproduce the full format on the touched lines"
+        );
+        // A range the formatter leaves alone gets no edits, even though
+        // lines below it change count.
+        let edits = fmt.format_range(
+            &cst,
+            LineColRange {
+                start_line: 1,
+                start_col: 1,
+                end_line: 2,
+                end_col: 30,
+            },
+            &cfg,
+        )?;
+        assert!(
+            edits.is_empty(),
+            "untouched range must stay empty: {edits:?}"
+        );
+        Ok(())
     }
 
     #[test]

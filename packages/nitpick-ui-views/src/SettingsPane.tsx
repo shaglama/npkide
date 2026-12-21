@@ -51,7 +51,7 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
             </tr>
             <tr>
               <td>Analysis and verification</td>
-              <td>Manual</td>
+              <td className="npk-mono">{config.verify.trigger}</td>
             </tr>
             <tr>
               <td>Tier-1 Z3 rlimit</td>
@@ -59,7 +59,7 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
             </tr>
             <tr>
               <td>MCP diff approval</td>
-              <td>Required</td>
+              <td>{config.mcp_server.require_diff_approval ? "Required" : "Not required"}</td>
             </tr>
           </tbody>
         </table>

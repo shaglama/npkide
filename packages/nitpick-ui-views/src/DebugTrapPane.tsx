@@ -28,10 +28,16 @@ export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
-        <span className="npk-pane-title">npkdb Trap Inspector & Base/Ternary Lens</span>
+        <span className="npk-pane-title">Base &amp; Ternary Lens (reference)</span>
         <span className={`npk-badge ${lldbDapAvailable ? "npk-badge-ok" : "npk-badge-warn"}`}>
-          lldb-dap-20: {lldbDapAvailable ? "READY" : "MISSING"}
+          lldb-dap-20: {lldbDapAvailable ? "found" : "not found"}
         </span>
+      </div>
+
+      <div className="npk-sub">
+        This pane is a reference card, not a live debugger: the compiler emits no debug
+        information yet, so there is no interactive session behind it. For a trap
+        backtrace today, run <code>npkdb --trap &lt;file.npk&gt;</code> in a terminal.
       </div>
 
       <div className="npk-section">
@@ -52,6 +58,7 @@ export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
         <input
           type="text"
           className="npk-input npk-mono"
+          aria-label="Decimal integer to convert"
           value={decInput}
           onChange={(e) => setDecInput(e.target.value)}
           placeholder="Enter decimal integer (e.g. 5 or -6 or 255)"

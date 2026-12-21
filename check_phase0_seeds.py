@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_phase0_seeds.py — Mechanical 4-Way Contract Parity Checker for Nitpick IDE Phase-0 Seeds.
+"""check_phase0_seeds.py — Mechanical 3-Way Contract Parity Checker for Nitpick IDE Phase-0 Seeds.
 
 Model: Neon (2026-12-20)
 Run with:
@@ -14,13 +14,15 @@ Verifies:
      parse under `json` and enforce zero-collision npm workspaces (`packages/*`, `apps/*`) plus strict TS flags.
   3. Structural hygiene on `crates/nitpick-proto/src/lib.rs` and `packages/nitpick-protocol-ts/index.ts`:
      balanced delimiters outside comments/strings, zero `todo!`/`unimplemented!`/`.unwrap()`, and zero `any` in TS.
-  4. 100% 4-Way Symbol & Wire-String Parity across:
+  4. Symbol & Wire-String Parity across:
      - `crates/nitpick-proto/src/lib.rs`
      - `packages/nitpick-protocol-ts/index.ts`
      - `../nitpick-ide-protocols.schema.json` (or `./schemas/nitpick-ide-protocols.schema.json`)
-     - `../01-LSP-MCP-AND-HARNESS-WIRE-PROTOCOLS.md` (when located alongside parent blueprint)
+     (The sibling blueprint markdown is not read; parity is Rust <-> TypeScript <-> JSON Schema.)
      Checking all 16 Port Traits, 12 `nitpick/*` LSP methods, 16 MCP tools, 6 MCP resources,
-     5 MCP prompts, 22 `SmtObligationKind` strings, and 22 `SystemFailsafeError` strings.
+     5 MCP prompts, 22 `SmtObligationKind` strings, 22 `SystemFailsafeError` strings, and the
+     `nitpick.build.run_gated` action set against the server's dispatch in
+     `crates/nitpick-mcp/src/tools.rs`.
 """
 from __future__ import annotations
 
@@ -219,6 +221,26 @@ def main() -> int:
             assert f'"{wire_str}"' in rs_text, f"Missing {group_name} {wire_str!r} in Rust lib.rs"
             assert f'"{wire_str}"' in ts_text, f"Missing {group_name} {wire_str!r} in TypeScript index.ts"
 
+    # Both directions for tools and LSP methods: an extra wire string on
+    # either side is drift too, not just a missing one.
+    wire_re = r'"(ide\.[a-z0-9._]+|nitpick\.[a-z0-9._]+|nitpick/[A-Za-z]+)"'
+    rs_wires = set(re.findall(wire_re, rs_text))
+    ts_wires = set(re.findall(wire_re, ts_text))
+    expected_wires = EXPECTED_16_MCP_TOOLS | EXPECTED_12_LSP_METHODS
+    assert rs_wires == expected_wires, f"Rust wire strings drifted: {rs_wires ^ expected_wires}"
+    assert ts_wires == expected_wires, f"TypeScript wire strings drifted: {ts_wires ^ expected_wires}"
+
+    # The gated-build actions the TS types advertise must be exactly the ones
+    # the server dispatch accepts (this drifted once: TS promised 7, server took 3).
+    gated_decl = re.search(r"export type GatedBuildAction =([^;]+);", ts_text)
+    assert gated_decl, "GatedBuildAction type not found in index.ts"
+    ts_actions = set(re.findall(r'"([a-z_]+)"', gated_decl.group(1)))
+    tools_rs = (SEED_ROOT / "crates" / "nitpick-mcp" / "src" / "tools.rs").read_text(encoding="utf-8")
+    dispatch = re.search(r"!matches!\(\s*action,\s*([^)]+)\)", tools_rs)
+    assert dispatch, "run_gated action gate not found in tools.rs"
+    rs_actions = set(re.findall(r'"([a-z_]+)"', dispatch.group(1)))
+    assert ts_actions == rs_actions, f"GatedBuildAction drifted: TS {ts_actions} vs Rust {rs_actions}"
+
     # 5. Cross-check against JSON Schema (`nitpick-ide-protocols.schema.json`) if available
     schema_candidates = [
         SEED_ROOT / "schemas" / "nitpick-ide-protocols.schema.json",
@@ -238,8 +260,12 @@ def main() -> int:
         assert f'#[serde(rename = "{kind}")]' in rs_text, f"Rust SmtObligationKind missing serde rename {kind!r}"
         assert f'"{kind}"' in ts_text, f"TypeScript SMT_OBLIGATION_KINDS missing {kind!r}"
 
+    # Scoped to the enum body, so a passing comment cannot satisfy the check.
+    enum_body = re.search(r"pub enum SystemFailsafeError \{(.*?)\n    \}", rs_text, re.S)
+    assert enum_body, "SystemFailsafeError enum not found in lib.rs"
+    rs_variants = set(re.findall(r"^\s*([A-Za-z0-9_]+),?\s*$", enum_body.group(1), re.M))
+    assert rs_variants == sys_errors, f"SystemFailsafeError variants drifted: {rs_variants ^ sys_errors}"
     for err in sys_errors:
-        assert re.search(rf"\b{re.escape(err)}\b", rs_text), f"Rust SystemFailsafeError missing {err!r}"
         assert f'"{err}"' in ts_text, f"TypeScript SYSTEM_FAILSAFE_ERRORS missing {err!r}"
 
     print(

@@ -54,6 +54,27 @@ fn staged_file(target: &Path, content: &str) -> ProtoResult<tempfile::NamedTempF
     Ok(tmp)
 }
 
+/// An unguessable proposal id. Sequential ids let any local caller find a
+/// pending proposal by counting (`prop_1`, `prop_2`, …).
+fn new_proposal_id(counter: u64) -> String {
+    use std::io::Read;
+    let mut entropy = [0u8; 16];
+    let have_entropy = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut entropy))
+        .is_ok();
+    let mut h = Sha256::new();
+    if have_entropy {
+        h.update(entropy);
+    }
+    h.update(counter.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.update(nanos.to_le_bytes());
+    format!("prop_{}", &hex::encode(h.finalize())[..24])
+}
+
 pub fn sha256_hex(content: &str) -> String {
     let mut h = Sha256::new();
     h.update(content.as_bytes());
@@ -344,10 +365,32 @@ impl WorkbenchStateStore {
                 return Err(storage("proposal contains no changes"));
             }
             let staged = staged_file(&target, &patched)?;
-            writes.push((target, hunk.rel_path.clone(), staged));
+            writes.push((target, hunk.rel_path.clone(), current, staged));
         }
-        for (target, rel, file) in writes {
-            file.persist(target).map_err(storage)?;
+        // Publish one file at a time, but keep every original: if a later
+        // persist fails, earlier files are restored and the proposal is
+        // marked Conflict instead of sitting half-applied in Pending, where
+        // a retry could only fail on the already-changed base hashes.
+        let mut persisted: Vec<(PathBuf, String)> = Vec::new();
+        for (target, rel, original, file) in writes {
+            if let Err(err) = file.persist(&target) {
+                let mut restored = 0usize;
+                for (done_target, done_original) in &persisted {
+                    if let Ok(back) = staged_file(done_target, done_original) {
+                        if back.persist(done_target).is_ok() {
+                            restored += 1;
+                        }
+                    }
+                }
+                if let Some(prop) = guard.proposals.get_mut(proposal_id) {
+                    prop.status = DiffProposalStatus::Conflict;
+                }
+                return Err(storage(format!(
+                    "applying the proposal failed partway ({err}); restored {restored} of {} already-written file(s)",
+                    persisted.len()
+                )));
+            }
+            persisted.push((target, original));
             guard.unsaved_buffers.remove(&rel);
         }
         if let Some(prop) = guard.proposals.get_mut(proposal_id) {
@@ -424,7 +467,7 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
                 return Err(storage("missing unified diff hunks"));
             }
         }
-        let id = format!("prop_{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        let id = new_proposal_id(self.next_id.fetch_add(1, Ordering::SeqCst));
         let mut guard = self
             .inner
             .lock()
@@ -493,6 +536,67 @@ mod tests {
         for rel in ["link/a.npk", "a//b", "a/./b", ".git/config", "../a", "/a"] {
             assert!(store.save_file(rel, "invalid", None).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_ids_are_unguessable() {
+        let a = new_proposal_id(1);
+        let b = new_proposal_id(2);
+        assert_ne!(a, b);
+        assert_ne!(a, "prop_1");
+        assert!(a.starts_with("prop_") && a.len() > 20, "{a}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_staging_failure_writes_nothing() -> ProtoResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let a = dir.path().join("a.npk");
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).map_err(storage)?;
+        let b = sub.join("b.npk");
+        let original_a = "mod:a;\nint32:x = 1i32;\n";
+        let original_b = "mod:b;\nint32:y = 1i32;\n";
+        fs::write(&a, original_a).map_err(storage)?;
+        fs::write(&b, original_b).map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        let bump = |rel: &str, orig: &str, diff: &str| DiffHunkInput {
+            rel_path: rel.to_owned(),
+            expected_base_sha256: sha256_hex(orig),
+            unified_diff: diff.to_owned(),
+        };
+        let id = store
+            .propose_diff(&McpChatProposeDiffRequest {
+                thread_id: Some("default".to_owned()),
+                agent_badge: "Codex".to_owned(),
+                title: "Bump both".to_owned(),
+                rationale_markdown: "Test".to_owned(),
+                hunks: vec![
+                    bump(
+                        "a.npk",
+                        original_a,
+                        "@@ -2,1 +2,1 @@\n-int32:x = 1i32;\n+int32:x = 2i32;\n",
+                    ),
+                    bump(
+                        "sub/b.npk",
+                        original_b,
+                        "@@ -2,1 +2,1 @@\n-int32:y = 1i32;\n+int32:y = 2i32;\n",
+                    ),
+                ],
+            })
+            .await?;
+        // `sub/` becomes unwritable, so staging the second file fails:
+        // the first file must stay exactly as it was.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).map_err(storage)?;
+        let outcome = store.approve_and_apply_diff(&id);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).map_err(storage)?;
+        assert!(outcome.is_err());
+        assert_eq!(fs::read_to_string(&a).map_err(storage)?, original_a);
+        assert_eq!(fs::read_to_string(&b).map_err(storage)?, original_b);
         Ok(())
     }
 

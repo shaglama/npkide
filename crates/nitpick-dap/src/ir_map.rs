@@ -2,6 +2,10 @@ use std::collections::BTreeMap;
 
 /// Stage-2A pre-DWARF mapper: maps emitted LLVM IR `define ... @<fn>` lines back to labels
 /// and identifies the `npk_failsafe` trap-entry symbol for automatic first-chance breakpoints.
+///
+/// Keys are IR line numbers. The second tuple element is the `.npk` source
+/// line, which is `0` (unknown) until the compiler emits debug information:
+/// reporting the IR line there again only looked like a source location.
 pub fn map_ll_functions(ll_text: &str) -> BTreeMap<u32, (String, u32)> {
     let mut map = BTreeMap::new();
     for (idx, line) in ll_text.lines().enumerate() {
@@ -15,7 +19,7 @@ pub fn map_ll_functions(ll_text: &str) -> BTreeMap<u32, (String, u32)> {
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                     .collect();
                 let line_no = u32::try_from(idx + 1).unwrap_or(1);
-                map.insert(line_no, (fn_name, line_no));
+                map.insert(line_no, (fn_name, 0));
             }
         }
     }

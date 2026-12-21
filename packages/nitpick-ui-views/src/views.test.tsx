@@ -5,7 +5,6 @@ import {
   MOCK_FAILSAFE_PATHS,
   MOCK_IDE_CONFIG,
   MOCK_LIMIT_INFERENCE,
-  MOCK_NIKOS_REPORT,
   MOCK_PACKAGE_GRAPH,
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
@@ -34,9 +33,9 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
     expect(renderToStaticMarkup(<LimitStudioPane data={MOCK_LIMIT_INFERENCE} />)).toContain(
       "VACANT-ZERO",
     );
-    expect(
-      renderToStaticMarkup(<Z3CockpitPane data={MOCK_PROOF_STATUS} nikos={MOCK_NIKOS_REPORT} />),
-    ).toContain("% discharged");
+    expect(renderToStaticMarkup(<Z3CockpitPane data={MOCK_PROOF_STATUS} />)).toContain(
+      "% discharged",
+    );
     expect(
       renderToStaticMarkup(
         <DiffOptLocksPane diffOpt={MOCK_DUAL_OPT_DIFF} packageGraph={MOCK_PACKAGE_GRAPH} />,
@@ -125,6 +124,11 @@ describe("Limit scratchpad", () => {
     expect(evalClause("$ <= 9007199254740992u64", 9007199254740993n)).toBe(false);
     expect(evalClause("$ == 0FFhexu8", 255n)).toBe(true);
     expect(evalClause("$ < maxValue", 3n)).toBeNull();
-    expect(evalClause("$ % 2 == 0", 3n)).toBeNull();
+    expect(evalClause("$ % 2 == 0", 3n)).toBe(false);
+    expect(evalClause("$ % 2i32 == 0i32", 4n)).toBe(true);
+    expect(
+      evalClause("limit<r_pos>", 5n, new Map([["r_pos", ["$ > 0i32"]]])),
+    ).toBe(true);
+    expect(evalClause("limit<r_pos>", 5n)).toBeNull();
   });
 });

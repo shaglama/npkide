@@ -31,7 +31,7 @@ fn print_client_config(client: &str) {
     println!("{cmd}");
 }
 
-async fn forward_post(endpoint: &str, token: &str, body: &str) -> Result<String, String> {
+async fn forward_post(endpoint: &str, token: &str, body: &str) -> Result<(u16, String), String> {
     let host_port = endpoint
         .strip_prefix("http://")
         .and_then(|url| url.strip_suffix("/mcp"))
@@ -56,7 +56,16 @@ async fn forward_post(endpoint: &str, token: &str, body: &str) -> Result<String,
         .await
         .map_err(|e| e.to_string())?;
     let raw = String::from_utf8_lossy(&resp);
-    Ok(raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned())
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("malformed HTTP response from nitpickd")?;
+    Ok((
+        status,
+        raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned(),
+    ))
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -157,18 +166,31 @@ async fn main() -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match forward_post(endpoint, &token, &line).await {
-            Ok(body) => body,
-            Err(err) => json!({
+        // Every request gets a reply carrying its own id — including when
+        // the daemon answers with an HTTP error or nothing at all, which
+        // used to leave the client waiting forever.
+        let request_id = serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|v| v.get("id").cloned());
+        let is_notification = request_id.is_none();
+        let rpc_error = |message: String| {
+            json!({
                 "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32000, "message": err }
+                "id": request_id.clone().unwrap_or(Value::Null),
+                "error": { "code": -32000, "message": message }
             })
-            .to_string(),
+            .to_string()
         };
-        if reply.is_empty()
-            || serde_json::from_str::<Value>(&line).is_ok_and(|v| v.get("id").is_none())
-        {
+        let reply = match forward_post(endpoint, &token, &line).await {
+            Ok((200, body)) if !body.trim().is_empty() => body,
+            Ok((200, _)) => rpc_error("empty response from nitpickd".to_owned()),
+            Ok((status, body)) => {
+                let detail = body.trim().chars().take(300).collect::<String>();
+                rpc_error(format!("nitpickd answered HTTP {status}: {detail}"))
+            }
+            Err(err) => rpc_error(err),
+        };
+        if is_notification {
             continue;
         }
         if writeln!(stdout, "{reply}").is_err() || stdout.flush().is_err() {
