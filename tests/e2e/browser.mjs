@@ -81,6 +81,7 @@ try {
   await page.getByLabel("Layout", { exact: true }).selectOption("learner");
   await waitForText("retained");
   await page.getByText("Offline Docs & Specs (SQLite FTS5)").waitFor();
+  await page.getByLabel("Theme", { exact: true }).selectOption("anvil-high-contrast");
   await page.getByPlaceholder("Search NITPICK-", { exact: false }).fill("D-179");
   await button("Search").click();
   await page.getByText("D-179", { exact: true }).first().waitFor();
@@ -125,6 +126,13 @@ try {
   await waitForText("0xFF");
   await page.setViewportSize({ width: 960, height: 720 });
   assert.ok(await page.locator("header").evaluate((el) => el.scrollWidth <= el.clientWidth));
+  assert.deepEqual(errors, []);
+  await page.reload();
+  await waitForText("retained");
+  assert.equal(await file.inputValue(), "backup.npk");
+  assert.equal(await page.getByLabel("Layout", { exact: true }).inputValue(), "learner");
+  assert.equal(await page.getByLabel("Theme", { exact: true }).inputValue(), "anvil-high-contrast");
+  assert.equal(await page.locator("body").getAttribute("data-theme"), "anvil-high-contrast");
   assert.deepEqual(errors, []);
   console.log("Browser checks passed");
 } catch (error) {

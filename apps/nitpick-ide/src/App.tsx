@@ -49,6 +49,15 @@ import { changed, useWorkspace, type Document } from "./workspace.js";
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
 type Theme = "anvil-dark" | "anvil-light" | "anvil-high-contrast";
+const themes: readonly Theme[] = ["anvil-dark", "anvil-light", "anvil-high-contrast"];
+const layouts = ["systems-builder", "formal-audit", "learner"] as const;
+type LayoutPreset = (typeof layouts)[number];
+
+function readPreference<T extends string>(key: string, choices: readonly T[], fallback: T): T {
+  const saved = window.localStorage.getItem(key);
+  return choices.find((choice) => choice === saved) ?? fallback;
+}
+
 const panels = createContext<Record<string, ReactNode>>({});
 const components = {
   panel: ({ api }: IDockviewPanelProps) => useContext(panels)[api.id] ?? null,
@@ -146,8 +155,12 @@ export function App() {
   const editor = useRef<Editor | null>(null);
   const cursor = useRef<HTMLSpanElement>(null);
   const dock = useRef<Api | null>(null);
-  const [theme, setTheme] = useState<Theme>("anvil-dark");
-  const [preset, setPreset] = useState("systems-builder");
+  const [theme, setTheme] = useState<Theme>(() =>
+    readPreference("anvil.theme", themes, "anvil-dark"),
+  );
+  const [preset, setPreset] = useState<LayoutPreset>(() =>
+    readPreference("anvil.layout", layouts, "systems-builder"),
+  );
   const [status, setStatus] = useState("Connecting…");
   const [analysis, setAnalysis] = useState<AnalyzePayload | null>(null);
   const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse | null>(null);
@@ -186,6 +199,12 @@ export function App() {
     document.body.dataset.theme = theme;
     if (active) monaco.editor.setTheme(theme);
   }, [theme, active]);
+  useEffect(() => {
+    window.localStorage.setItem("anvil.theme", theme);
+  }, [theme]);
+  useEffect(() => {
+    window.localStorage.setItem("anvil.layout", preset);
+  }, [preset]);
   useEffect(() => {
     dock.current?.getPanel("editor")?.api.setTitle(title);
     document.title = `${title} — Anvil`;
@@ -684,8 +703,9 @@ export function App() {
             className="npk-select"
             value={preset}
             onChange={(e) => {
-              setPreset(e.target.value);
-              reset(e.target.value);
+              const next = e.target.value as LayoutPreset;
+              setPreset(next);
+              reset(next);
             }}
           >
             <option value="systems-builder">Systems Builder</option>

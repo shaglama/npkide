@@ -169,7 +169,7 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             skip_dirs={"node_modules", "build", ".git"},
         )
         for rel in (
-            "README.md", "docs/anvil.png", "meta/0.0.2.md", "meta/0.0.3.md",
+            "README.md", "docs/anvil.png", "meta/0.0.2.md", "meta/0.0.3.md", "meta/0.0.4.md",
             "packages/nitpick-vscode/README.md", "packaging/onboarding/06_inverted_mcp_harness.md",
         ):
             add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/{rel}", mode=0o644)

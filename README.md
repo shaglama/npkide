@@ -2,18 +2,18 @@
 
 Anvil is a local editor for the [Nitpick programming language](https://github.com/alternative-intelligence-cp/nitpick). Write a `.npk` program, inspect the errors that can reach its `failsafe` handler, and check compiler-generated obligations with Z3. The same Rust daemon, `nitpickd`, serves the browser workbench and provides a language server for VS Code and Neovim.
 
-[Download 0.0.3](https://github.com/shaglama/npkide/releases/tag/0.0.3) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.0.3 and what is still open](meta/0.0.3.md)
+[Download 0.0.4](https://github.com/shaglama/npkide/releases/tag/0.0.4) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.0.4](meta/0.0.4.md)
 
 ![Anvil showing hello.npk, the compiler diagnostics panel and the reachable failsafe errors](docs/anvil.png)
 
 ## Quick start on Linux
 
-The prebuilt archive targets **Linux x86-64 with glibc 2.39 or newer**. Download the [Linux archive](https://github.com/shaglama/npkide/releases/download/0.0.3/npkide-0.0.3-linux-x86_64.tar.gz) and [SHA-256 checksums](https://github.com/shaglama/npkide/releases/download/0.0.3/SHA256SUMS.txt) into the same directory. Run these commands there.
+The prebuilt archive targets **Linux x86-64 with glibc 2.39 or newer**. Download the [Linux archive](https://github.com/shaglama/npkide/releases/download/0.0.4/npkide-0.0.4-linux-x86_64.tar.gz) and [SHA-256 checksums](https://github.com/shaglama/npkide/releases/download/0.0.4/SHA256SUMS.txt) into the same directory. Run these commands there.
 
 ```sh
-grep '  npkide-0.0.3-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum --check -
-tar -xzf npkide-0.0.3-linux-x86_64.tar.gz
-cd npkide-0.0.3-linux-x86_64
+grep '  npkide-0.0.4-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum --check -
+tar -xzf npkide-0.0.4-linux-x86_64.tar.gz
+cd npkide-0.0.4-linux-x86_64
 mkdir -p demo
 cp share/nitpick-ide/onboarding/lesson_01.npk demo/
 ./bin/anvil --workspace "$PWD/demo" --port 4317
@@ -57,7 +57,7 @@ Z3 4.16 is the tested solver. Older solvers that do not know the `lp.dio` option
 - **Compare builds.** Save first. After confirmation, Anvil builds and executes the program at `-O0` and `-O2`, then compares output and exit status and displays an LLVM IR diff. The pane says which of the two differ and shows what each run wrote to standard error. Both runs can have side effects.
 - **Review proposals.** Connect an external client using the [MCP walkthrough](packaging/onboarding/06_inverted_mcp_harness.md). **Chat & Diffs** shows the default thread with the time of each message and lets you review proposed edits. A connected client can ask which file and line you are looking at, and can point the editor at a location. Anvil does not generate replies itself.
 
-Drafts live in the current window. Save before closing. **Reset layout** restores the selected arrangement without discarding drafts. The workspace profile is stored in `.nitpick/ide.toml`, with optional user defaults in `$XDG_CONFIG_HOME/nitpick-ide/config.toml` (normally `~/.config/nitpick-ide/config.toml`). Keep `.nitpick/state/` and `.nitpick/mcp-endpoint.json` out of version control.
+Drafts live in the current window. Save before closing. The selected theme and layout are remembered in this browser; **Reset layout** restores the selected arrangement without discarding drafts. The workspace profile is stored in `.nitpick/ide.toml`, with optional user defaults in `$XDG_CONFIG_HOME/nitpick-ide/config.toml` (normally `~/.config/nitpick-ide/config.toml`). Keep `.nitpick/state/` and `.nitpick/mcp-endpoint.json` out of version control.
 
 ## Editor integrations
 
@@ -77,17 +77,17 @@ Compiler diagnostics need a folder: a single loose file, or a folder that is `/`
 
 ### VS Code
 
-Install the [VSIX](https://github.com/shaglama/npkide/releases/download/0.0.3/nitpick-vscode-0.0.3.vsix) in VS Code 1.90 or later.
+Install the [VSIX](https://github.com/shaglama/npkide/releases/download/0.0.4/nitpick-vscode-0.0.4.vsix) in VS Code 1.90 or later.
 
 ```sh
-code --install-extension nitpick-vscode-0.0.3.vsix
+code --install-extension nitpick-vscode-0.0.4.vsix
 ```
 
 Set `nitpick.serverPath` if needed, open a `.npk` file and try **Nitpick: Inspect Failsafe Source** from the command palette. Set `nitpick.compilerDiagnostics` to `false` to keep the compiler out of the editor. If the server cannot start, the extension says so and offers the setting. **Nitpick: Restart Language Server** picks up a new path without reloading the window. See the [extension guide](packages/nitpick-vscode/README.md).
 
 ### Neovim
 
-Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.0.3/neovim-nitpick-0.0.3.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/`. In Neovim 0.11 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe` or `:NitpickFormat`. To override the default command, add this to `init.lua`.
+Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.0.4/neovim-nitpick-0.0.4.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/`. In Neovim 0.11 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe` or `:NitpickFormat`. To override the default command, add this to `init.lua`.
 
 ```lua
 require("nitpick").setup({
@@ -158,7 +158,7 @@ Build the UI and extension with `npm run build`, then run the following on Linux
 ```sh
 cargo build --locked --workspace --release
 python3 scripts/package_release.py
-(cd release/v0.0.3 && sha256sum --check SHA256SUMS.txt)
+(cd release/v0.0.4 && sha256sum --check SHA256SUMS.txt)
 ```
 
 To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`. Rebuild the Rust binaries after changing the bundle.
