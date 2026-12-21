@@ -56,10 +56,21 @@ fn probe_version(path: &Path, args: &[&str]) -> (bool, Option<String>) {
         output.stderr
     };
     let text = String::from_utf8_lossy(&combined);
+    // `llc --version` starts with a banner; the version is the line that names it.
     let line = text
         .lines()
-        .find(|l| !l.trim().is_empty())
+        .find(|l| l.contains("version"))
+        .or_else(|| text.lines().find(|l| !l.trim().is_empty()))
         .map(|s| s.trim().to_owned());
+    let tool = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    if matches!(tool.as_deref(), Some("llc" | "opt")) {
+        if let Some(why) = tool
+            .as_deref()
+            .and_then(|t| nitpick_diffopt::llvm_too_old(t, &text))
+        {
+            return (false, Some(why));
+        }
+    }
     (ok, line)
 }
 
@@ -319,7 +330,7 @@ fn main() -> ExitCode {
                 let status = if t.working {
                     "OK"
                 } else if t.found {
-                    "BROKEN (runtime error)"
+                    "NOT USABLE"
                 } else if t.required {
                     "MISSING (required)"
                 } else {
@@ -338,7 +349,7 @@ fn main() -> ExitCode {
                 if report.all_required_ok {
                     "ready"
                 } else {
-                    "missing required tools"
+                    "required tools are missing or not usable"
                 }
             );
         }

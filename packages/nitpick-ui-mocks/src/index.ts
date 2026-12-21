@@ -1,6 +1,7 @@
 import type {
   BorrowRangesResponse,
   DocCard,
+  DocSection,
   DualOptDiffResponse,
   FailsafePathsResponse,
   LimitInferenceResponse,
@@ -290,6 +291,19 @@ export const MOCK_DOC_CARD: DocCard = {
   markdownExcerpt:
     "Every executable must name every reachable error explicitly inside `pick (e)` in `func:failsafe`.",
   runnableExampleId: "01_hello",
+  sectionId: 41,
+};
+
+export const MOCK_DOC_SECTION: DocSection = {
+  id: 41,
+  title: "Errors and failsafe",
+  sourceKind: "tutorial",
+  relPath: "01_QUICK_START.md",
+  markdown:
+    "## Errors and failsafe\n\nEvery executable must name every reachable error explicitly inside `pick (e)` in `func:failsafe`.\n\n### Why `(*)` counts for nothing\n\nA new failure mode is always acknowledged before the program compiles again (D-179).",
+  decisionIds: ["D-179"],
+  previousId: 40,
+  nextId: 43,
 };
 
 export const MOCK_CHAT_POST: McpChatPostMessageRequest = {

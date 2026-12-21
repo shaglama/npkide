@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod exits;
+
+pub use exits::{ExitMap, FailsafeArm};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use nitpick_proto::domain::{
@@ -52,166 +56,6 @@ fn has_trap_operator(statement: &str) -> bool {
         .0
         .iter()
         .any(|t| matches!(t.kind, SyntaxKind::TrapUnwrap | SyntaxKind::TrapPanic))
-}
-
-/// The process status a decimal `exit` literal produces. `300i32` is status
-/// 44, which is what the operating system reports. Base-suffixed literals
-/// (`0FFhexu8`) are left unnamed: a failsafe arm's code is a decimal literal.
-fn decimal_status(literal: &str) -> Option<u8> {
-    let mut rest = literal.chars().peekable();
-    let mut digits = String::new();
-    while let Some(ch) = rest.peek().copied() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-            rest.next();
-        } else if ch == '_' {
-            rest.next();
-        } else {
-            break;
-        }
-    }
-    if digits.is_empty() {
-        return None;
-    }
-    let suffix: String = rest.collect();
-    if suffix.starts_with("hex")
-        || suffix.starts_with("bin")
-        || suffix.starts_with("oct")
-        || suffix.starts_with("tri")
-    {
-        return None;
-    }
-    let value: u64 = digits.parse().ok()?;
-    u8::try_from(value & 0xff).ok()
-}
-
-fn code_tokens(text: &str) -> Vec<nitpick_syntax::LexToken<'_>> {
-    lex(text)
-        .0
-        .into_iter()
-        .filter(|tok| !tok.kind.is_trivia())
-        .collect()
-}
-
-/// Every literal `exit` status in `text`, in source order. Comments are
-/// trivia, so the word "exit" inside one is not a statement.
-fn exit_statuses(text: &str) -> Vec<u8> {
-    let code = code_tokens(text);
-    let mut out = Vec::new();
-    for (i, tok) in code.iter().enumerate() {
-        if tok.kind != SyntaxKind::Keyword || tok.text != "exit" {
-            continue;
-        }
-        let mut next = i + 1;
-        if code.get(next).is_some_and(|t| t.kind == SyntaxKind::LParen) {
-            next += 1;
-        }
-        if let Some(status) = code
-            .get(next)
-            .filter(|t| t.kind == SyntaxKind::IntLit)
-            .and_then(|t| decimal_status(t.text))
-        {
-            out.push(status);
-        }
-    }
-    out
-}
-
-/// Names in a `pick` arm, without a `*` pattern. `None` when the arm is the
-/// wildcard or has no name: that exit status does not identify one error.
-fn named_arm(arm_text: &str) -> Option<Vec<String>> {
-    let code = code_tokens(arm_text);
-    let open = code.iter().position(|t| t.kind == SyntaxKind::LParen)?;
-    let mut names = Vec::new();
-    let mut current = String::new();
-    let mut depth = 1usize;
-    let mut wildcard = false;
-    for tok in code.iter().skip(open + 1) {
-        match tok.kind {
-            SyntaxKind::LParen => {
-                depth += 1;
-                current.push_str(tok.text);
-            }
-            SyntaxKind::RParen => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-                current.push_str(tok.text);
-            }
-            SyntaxKind::Comma if depth == 1 => {
-                if !current.is_empty() {
-                    names.push(std::mem::take(&mut current));
-                }
-            }
-            SyntaxKind::Star if depth == 1 => wildcard = true,
-            _ => current.push_str(tok.text),
-        }
-    }
-    if !current.is_empty() {
-        names.push(current);
-    }
-    if wildcard || names.is_empty() {
-        None
-    } else {
-        Some(names)
-    }
-}
-
-/// The failsafe arm whose `exit` is this process status, when that status
-/// belongs to exactly one named arm and to no `exit` outside those arms.
-/// Several names written in the one arm are joined with ", ". A status the
-/// `*` arm also uses, or that `main` (or any other function) exits with, is
-/// unnamed: the exit alone does not say which error it was.
-pub fn failsafe_arm_for_exit(source: &str, exit_code: i32) -> Option<String> {
-    let status = u8::try_from(exit_code).ok()?;
-    let root = parse_syntax_tree(source);
-    let mut arms: Vec<(u8, Vec<String>)> = Vec::new();
-    let mut wildcards: Vec<u8> = Vec::new();
-    let mut outside: Vec<u8> = Vec::new();
-    for node in root.children() {
-        let text = node.text().to_string();
-        if node.kind() != SyntaxKind::FuncDecl
-            || declared_func_name(&text).as_deref() != Some("failsafe")
-        {
-            outside.extend(exit_statuses(&text));
-            continue;
-        }
-        let mut in_arms = Vec::new();
-        for sub in node.descendants() {
-            if sub.kind() != SyntaxKind::PickArm {
-                continue;
-            }
-            let arm = sub.text().to_string();
-            let codes = exit_statuses(&arm);
-            in_arms.extend(codes.iter().copied());
-            if let Some(&code) = codes.first() {
-                match named_arm(&arm) {
-                    Some(names) => arms.push((code, names)),
-                    None => wildcards.push(code),
-                }
-            }
-        }
-        let mut remaining = exit_statuses(&text);
-        for code in in_arms {
-            if let Some(pos) = remaining.iter().position(|item| *item == code) {
-                remaining.remove(pos);
-            }
-        }
-        outside.extend(remaining);
-    }
-    if outside.contains(&status) || wildcards.contains(&status) {
-        return None;
-    }
-    let matching: Vec<&Vec<String>> = arms
-        .iter()
-        .filter(|(code, _)| *code == status)
-        .map(|(_, names)| names)
-        .collect();
-    let [only] = matching.as_slice() else {
-        return None;
-    };
-    Some(only.join(", "))
 }
 
 #[derive(Debug, Default)]
@@ -280,23 +124,16 @@ impl FailsafeGraphAnalyzer {
                 };
                 for sub in node.descendants() {
                     if sub.kind() == SyntaxKind::PickArm {
-                        let arm_text = sub.text().to_string();
                         let arm_line = lines.line(usize::from(sub.text_range().start()));
-                        if let Some(open) = arm_text.find('(') {
-                            if let Some(close) = arm_text[open..].find(')') {
-                                let pat = arm_text[open + 1..open + close].trim();
-                                if pat == "*" {
-                                    wildcard_line = arm_line;
-                                } else {
-                                    // The word "exit" in a comment is not the statement.
-                                    let exit_code = exit_statuses(&arm_text).into_iter().next();
-                                    for name in pat.split(',') {
-                                        let id = name.trim();
-                                        if !id.is_empty() {
-                                            covered.insert(id.to_owned(), exit_code);
-                                        }
-                                    }
-                                }
+                        let arm = exits::read_arm(&sub.text().to_string(), arm_line);
+                        if arm.wildcard {
+                            wildcard_line = arm_line;
+                        } else {
+                            // Read from the arm's tokens, so an `exit` inside a
+                            // name or a comment is not taken for the statement.
+                            let exit_code = arm.exit_statuses.first().copied();
+                            for name in arm.names {
+                                covered.insert(name, exit_code);
                             }
                         }
                     }
@@ -599,40 +436,5 @@ mod tests {
             )
             .ok();
         assert!(dag.is_some_and(|d| d.defer_hazards.len() == 1));
-    }
-
-    #[test]
-    fn exit_code_comes_from_the_statement_not_a_comment() -> ProtoResult<()> {
-        let src = "func:failsafe = int32(Error:e) {\n    pick (e) {\n        (E9) { // must exit nonzero\n            exit 9i32;\n        },\n        (*) { exit 4i32; }\n    }\n};\n";
-        let dag = FailsafeGraphAnalyzer::with_source("file:///a.npk", src).compute_failsafe_dag(
-            &NpkcAnalysisBundle {
-                clean_exit: true,
-                diagnostics: Vec::new(),
-                reach_arms: vec!["E9".to_owned()],
-                raw_escape_refs: String::new(),
-                smt_rows: Vec::new(),
-                emitted_ll_path: None,
-            },
-            None,
-        )?;
-        let arm = dag.required_arms.iter().find(|arm| arm.error_id == "E9");
-        assert_eq!(arm.and_then(|arm| arm.exit_code), Some(9));
-        Ok(())
-    }
-
-    #[test]
-    fn names_one_failsafe_arm_and_refuses_an_ambiguous_status() {
-        let src = "func:main = int32() {\n    exit 0i32;\n};\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (DivByZero) { // the word exit in here is a comment\n            exit 21i32;\n        },\n        (Unreachable, HeapOom) { exit 70i32; },\n        (HeapBadRequest) { exit 9i32; },\n        (WildLeak) { exit 9i32; },\n        (*) { exit 1i32; }\n    }\n    exit 1i32;\n};\n";
-        assert_eq!(failsafe_arm_for_exit(src, 21).as_deref(), Some("DivByZero"));
-        assert_eq!(
-            failsafe_arm_for_exit(src, 70).as_deref(),
-            Some("Unreachable, HeapOom")
-        );
-        // Two named arms, and also the status `main` itself exits with.
-        assert_eq!(failsafe_arm_for_exit(src, 9), None);
-        assert_eq!(failsafe_arm_for_exit(src, 0), None);
-        // The wildcard and the fallthrough both use 1.
-        assert_eq!(failsafe_arm_for_exit(src, 1), None);
-        assert_eq!(failsafe_arm_for_exit(src, -1), None);
     }
 }

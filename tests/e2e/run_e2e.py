@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Live end-to-end integration & security test harness for Anvil + nitpickd (WP-53)."""
+"""Live end-to-end integration & security test harness for Anvil + nitpickd (WP-53).
+
+Checks that need the compiler, Z3 or LLVM 20 run when the daemon's doctor finds
+them and are listed as skipped otherwise, so a green run says what it covered.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -91,20 +95,39 @@ def main() -> None:
 
             # 2. Doctor, files, offline docs
             st, doc_txt = http_req(f"{base_url}/api/workbench/doctor")
-            assert st == 200 and json.loads(doc_txt)["npkc"]["ok"] is True
+            assert st == 200
+            doctor = json.loads(doc_txt)
+            have_npkc = doctor["npkc"]["ok"] is True
+            have_z3 = have_npkc and doctor["z3"]["ok"] is True
+            have_llvm = have_npkc and all(
+                doctor[tool]["ok"] is True for tool in ("npkrt.o", "llc", "opt", "ld_lld")
+            )
+            skipped: list[str] = []
+            if not have_npkc:
+                skipped.append("compiler analysis, diagnostics and gated checks (no npkc)")
+            if not have_z3:
+                skipped.append("Z3 obligations (no npkc or z3)")
+            if not have_llvm:
+                skipped.append("-O0/-O2 comparison (no npkc, npkrt.o or LLVM 20 tools)")
 
             st, files_txt = http_req(f"{base_url}/api/workbench/files")
             assert st == 200 and "hello.npk" in json.loads(files_txt)["files"]
 
             st, docs_txt = http_req(f"{base_url}/api/workbench/docs?q=failsafe")
             assert st == 200 and len(json.loads(docs_txt)["hits"]) >= 1
-            st, full_txt = http_req(f"{base_url}/api/workbench/docs?q=D-292&full=1")
-            full_hits = json.loads(full_txt)["hits"]
-            assert st == 200 and any("npk_dalloc" in hit["markdownExcerpt"] for hit in full_hits)
-            st, short_txt = http_req(f"{base_url}/api/workbench/docs?q=D-292")
-            assert st == 200 and all(
-                "npk_dalloc" not in hit["markdownExcerpt"] for hit in json.loads(short_txt)["hits"]
+
+            # A result opens as its whole section, which runs past the excerpt.
+            st, d142_txt = http_req(f"{base_url}/api/workbench/docs?q=D-142%20npk_trap%20route")
+            d142_card = json.loads(d142_txt)["hits"][0]
+            assert st == 200 and d142_card["title"].startswith("D-142"), d142_card["title"]
+            st, section_txt = http_req(
+                f"{base_url}/api/workbench/docs/section?id={d142_card['sectionId']}"
             )
+            d142 = json.loads(section_txt)
+            assert st == 200 and d142["markdown"].startswith(d142_card["markdownExcerpt"])
+            assert len(d142["markdown"]) > 4000 and "InvariantViolated" in d142["markdown"]
+            st, _ = http_req(f"{base_url}/api/workbench/docs/section?id=999999")
+            assert st == 404
 
             st, _ = http_req(f"{base_url}/api/workbench/file", "POST", {
                 "relPath": "draft.npk", "content": "draft", "saveToDisk": False,
@@ -128,7 +151,7 @@ def main() -> None:
             sources = {e["filename"]: e["source"] for e in examples}
             for lesson in (REPO_ROOT / "packaging" / "onboarding").glob("*.npk"):
                 sources[lesson.name] = lesson.read_text(encoding="utf-8")
-            for name, src in sources.items():
+            for name, src in sources.items() if have_npkc else ():
                 st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
                     "relPath": name, "content": src, "includeSemanticTokens": False,
                 })
@@ -144,54 +167,69 @@ def main() -> None:
             assert st == 200
             assert "int32:x = 1i32 + 2i32;" in json.loads(fmt_txt)["formattedText"]
 
-            # 4. Real npkc shadow analysis (clean + unsaved LEX-003 overlay without mutating disk)
-            st, ok_txt = http_req(
-                f"{base_url}/api/workbench/analyze",
-                method="POST",
-                body={"relPath": "hello.npk", "content": hello_text},
-            )
-            assert st == 200 and json.loads(ok_txt)["cleanExit"] is True
+            if have_npkc:
+                # 4. Real npkc shadow analysis (clean + unsaved LEX-003 overlay without mutating disk)
+                st, ok_txt = http_req(
+                    f"{base_url}/api/workbench/analyze",
+                    method="POST",
+                    body={"relPath": "hello.npk", "content": hello_text},
+                )
+                assert st == 200 and json.loads(ok_txt)["cleanExit"] is True
 
-            bad_content = "mod:hello;\nfunc:main = int32(cstring[]:_~argv) { int32:x = 0xFF; discard(x); exit 0i32; };\n"
-            st, bad_txt = http_req(
-                f"{base_url}/api/workbench/analyze",
-                method="POST",
-                body={"relPath": "hello.npk", "content": bad_content},
-            )
-            bad_json = json.loads(bad_txt)
-            assert st == 200 and any(d["code"] == "NITPICK-LEX-003" for d in bad_json["diagnostics"])
-            assert hello_file.read_text(encoding="utf-8") == hello_text  # Disk untouched!
+                bad_content = "mod:hello;\nfunc:main = int32(cstring[]:_~argv) { int32:x = 0xFF; discard(x); exit 0i32; };\n"
+                st, bad_txt = http_req(
+                    f"{base_url}/api/workbench/analyze",
+                    method="POST",
+                    body={"relPath": "hello.npk", "content": bad_content},
+                )
+                bad_json = json.loads(bad_txt)
+                assert st == 200 and any(d["code"] == "NITPICK-LEX-003" for d in bad_json["diagnostics"])
+                assert hello_file.read_text(encoding="utf-8") == hello_text  # Disk untouched!
 
-            assert len([d for d in bad_json["diagnostics"] if d["code"] == "NITPICK-LEX-003"]) == 1
-            assert bad_json["diagnostics"][0]["relPath"] == "hello.npk"
-            assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhexu8"
+                assert len([d for d in bad_json["diagnostics"] if d["code"] == "NITPICK-LEX-003"]) == 1
+                assert bad_json["diagnostics"][0]["relPath"] == "hello.npk"
+                assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhexu8"
 
-            # Check per-file proof results, checker rows, and stale-result invalidation.
-            divz = (HELLO_SRC.parent / "12_divz_literal.npk").read_text(encoding="utf-8")
-            st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
-                "relPath": "divz_literal.npk", "content": divz,
-                "runObligations": True, "includeSemanticTokens": False,
-            })
-            verified = json.loads(response)
-            assert st == 200 and not verified["analysisError"], verified.get("analysisError")
-            assert verified["proofStatus"]["elisionSummary"] == {
-                "total": 21, "discharged": 19, "open": 1, "budget": 0,
-            }
-            assert verified["semanticTokens"] is None
-            assert any(row["state"] == "checker" for row in verified["proofStatus"]["obligations"])
-            assert not (ws / "divz_literal.npk").exists()
-            st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
-                "relPath": "hello.npk", "content": hello_text,
-            })
-            assert st == 200 and json.loads(response)["proofStatus"] is None
+            if have_z3:
+                # Check per-file proof results, checker rows, and stale-result invalidation.
+                divz = (HELLO_SRC.parent / "12_divz_literal.npk").read_text(encoding="utf-8")
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": "divz_literal.npk", "content": divz,
+                    "runObligations": True, "includeSemanticTokens": False,
+                })
+                verified = json.loads(response)
+                assert st == 200 and not verified["analysisError"], verified.get("analysisError")
+                assert verified["proofStatus"]["elisionSummary"] == {
+                    "total": 21, "discharged": 19, "open": 1, "budget": 0,
+                }
+                assert verified["semanticTokens"] is None
+                assert any(row["state"] == "checker" for row in verified["proofStatus"]["obligations"])
+                assert not (ws / "divz_literal.npk").exists()
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": "hello.npk", "content": hello_text,
+                })
+                assert st == 200 and json.loads(response)["proofStatus"] is None
 
-            # 5. Real -O0 vs -O2 dual-opt runner
-            st, diff_txt = http_req(
-                f"{base_url}/api/workbench/diffopt",
-                method="POST",
-                body={"relPath": "hello.npk"},
-            )
-            assert st == 200 and json.loads(diff_txt)["identicalBehavior"] is True
+            if have_llvm:
+                # 5. Real -O0 vs -O2 dual-opt runner. A program that fails into its
+                # own handler ends in the arm for its error in both builds.
+                lesson = (REPO_ROOT / "packaging" / "onboarding" / "lesson_01.npk").read_text(encoding="utf-8")
+                (ws / "lesson_01.npk").write_text(
+                    lesson.replace("double_positive(21i32)", "double_positive(0i32)"), encoding="utf-8",
+                )
+                st, trap_txt = http_req(f"{base_url}/api/workbench/diffopt", "POST", {"relPath": "lesson_01.npk"})
+                trapped = json.loads(trap_txt)
+                assert st == 200 and trapped["legO0"]["exitCode"] == 66, trapped
+                assert trapped["legO0"]["trappedFailsafeError"] == "lesson_01.EBadInput"
+                assert trapped["legO2"]["trappedFailsafeError"] == "lesson_01.EBadInput"
+                (ws / "lesson_01.npk").unlink()
+
+                st, diff_txt = http_req(
+                    f"{base_url}/api/workbench/diffopt",
+                    method="POST",
+                    body={"relPath": "hello.npk"},
+                )
+                assert st == 200 and json.loads(diff_txt)["identicalBehavior"] is True
 
             # 6. Full MCP 2026-07-28 security & chat/diff tests
             st, _ = http_req(f"{base_url}/mcp", method="GET")
@@ -247,7 +285,7 @@ def main() -> None:
                 assert st == 200
                 if action == "build":
                     assert "error" in json.loads(result)
-                else:
+                elif have_npkc:
                     report = json.loads(result)["result"]["structuredContent"]
                     assert report["action"] == action and report["exitCode"] in (0, 1)
                     if action == "check":
@@ -343,6 +381,13 @@ def main() -> None:
             resources = mcp("resources/list", {})["resources"]
             assert len(resources) == 6 and all(r["description"] for r in resources)
 
+            # The reference: a result's section comes back whole, by id or as a page.
+            hit = call("nitpick.docs.lookup", {"query": "D-142 npk_trap route"})[0]
+            whole = call("nitpick.docs.lookup", {"sectionId": hit["sectionId"]})
+            assert whole["title"] == hit["title"] and whole["markdown"] == d142["markdown"]
+            page = mcp("resources/read", {"uri": "nitpick://docs/spec/D-142%20npk_trap%20route"})
+            assert "InvariantViolated" in page["contents"][0]["text"]
+
             current = hello_file.read_text(encoding="utf-8")
             part = call("ide.workbench.read_buffer", {"relPath": "hello.npk", "startLine": 2, "endLine": 3})
             assert part["sha256"] == hashlib.sha256(current.encode("utf-8")).hexdigest()
@@ -364,17 +409,19 @@ def main() -> None:
             assert call("ide.workbench.open_location", {"relPath": "draft.npk", "line": 1, "col": 3})["opened"]
             st, ctx_txt = http_req(f"{base_url}/api/workbench/context")
             assert json.loads(ctx_txt)["reveal"] == {"seq": 1, "relPath": "draft.npk", "line": 1, "col": 3}
-            assert call("ide.pane.get_snapshot", {"pane": "diffopt"})["relPath"] == "hello.npk"
+            if have_llvm:
+                assert call("ide.pane.get_snapshot", {"pane": "diffopt"})["relPath"] == "hello.npk"
 
-            # 8. A file in a subfolder: the compiler names it `main.npk`, the workbench by its path.
-            (ws / "src").mkdir()
-            nested = "mod:main;\nfunc:main = int32(cstring[]:_~argv) {\n    exit missing_name;\n};\n"
-            st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
-                "relPath": "src/main.npk", "content": nested, "includeSemanticTokens": False,
-            })
-            nested_report = json.loads(response)
-            assert st == 200 and nested_report["diagnostics"], nested_report
-            assert {d["relPath"] for d in nested_report["diagnostics"]} == {"src/main.npk"}
+            if have_npkc:
+                # 8. A file in a subfolder: the compiler names it `main.npk`, the workbench by its path.
+                (ws / "src").mkdir()
+                nested = "mod:main;\nfunc:main = int32(cstring[]:_~argv) {\n    exit missing_name;\n};\n"
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": "src/main.npk", "content": nested, "includeSemanticTokens": False,
+                })
+                nested_report = json.loads(response)
+                assert st == 200 and nested_report["diagnostics"], nested_report
+                assert {d["relPath"] for d in nested_report["diagnostics"]} == {"src/main.npk"}
 
             # 9. A stopped server exits cleanly and leaves no endpoint or token behind.
             token_file = Path(session["bearerTokenFile"])
@@ -384,7 +431,11 @@ def main() -> None:
             assert not (ws / ".nitpick" / "mcp-endpoint.json").exists()
             assert not (ws / "nitpick" / "ide-session.json").exists()
             assert not token_file.exists()
-            print("Workbench, compiler, Z3, LLVM, MCP, chat and proposal checks passed")
+            print("Workbench, docs, MCP, chat and proposal checks passed")
+            for what in skipped:
+                print(f"skipped: {what}")
+            if not skipped:
+                print("Compiler, Z3 and LLVM checks passed too")
         finally:
             proc.terminate()
             try:

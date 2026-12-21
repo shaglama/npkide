@@ -107,21 +107,44 @@ pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value, (i32, S
             }))
         }
         u if u.starts_with("nitpick://docs/spec/") => {
-            let slug = u.trim_start_matches("nitpick://docs/spec/");
-            let hits = state
+            let slug = percent_decode(u.trim_start_matches("nitpick://docs/spec/"));
+            // The page is the best-matching section, whole, not a search excerpt.
+            let section = state
                 .docs
-                .search_docs(slug, 1)
-                .await
+                .best_section(&slug)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let text = hits
-                .first()
-                .map_or_else(|| "not found".to_owned(), |d| d.markdown_excerpt.clone());
+            let text = section.map_or_else(
+                || format!("No section of the offline reference matches `{slug}`."),
+                |s| format!("<!-- {} -->\n{}", s.rel_path, s.markdown),
+            );
             Ok(json!({
                 "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
             }))
         }
         _ => Err((-32602, format!("unknown resource URI `{uri}`"))),
     }
+}
+
+/// Decodes `%XX` escapes in a resource URI's last part, so `limit%20rules`
+/// searches for two words. Anything malformed is kept as written.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let escaped = (bytes[idx] == b'%')
+            .then(|| raw.get(idx + 1..idx + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(byte) = escaped {
+            out.push(byte);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The workflow text for a prompt, with the file the caller named filled in.
@@ -496,7 +519,13 @@ pub async fn dispatch_tool_call(
         }
         "nitpick.verify.z3" => run_check(state, args, "verify").await?,
         "nitpick.docs.lookup" => {
-            if let Some(code) = args.get("errorCode").and_then(Value::as_str) {
+            if let Some(id) = args.get("sectionId").and_then(Value::as_u64) {
+                let section = u32::try_from(id)
+                    .ok()
+                    .and_then(|id| state.docs.section(id))
+                    .ok_or_else(|| (-32602, format!("no reference section has id {id}")))?;
+                serde_json::to_value(section).unwrap_or_default()
+            } else if let Some(code) = args.get("errorCode").and_then(Value::as_str) {
                 let card = state
                     .docs
                     .doc_for_error_code(code)
@@ -528,4 +557,18 @@ pub async fn dispatch_tool_call(
         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
         "structuredContent": payload
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn resource_slugs_are_percent_decoded() {
+        assert_eq!(percent_decode("limit%20rules"), "limit rules");
+        assert_eq!(percent_decode("NITPICK-REACH-002"), "NITPICK-REACH-002");
+        assert_eq!(percent_decode("50%"), "50%");
+        assert_eq!(percent_decode("a%zzb"), "a%zzb");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+    }
 }

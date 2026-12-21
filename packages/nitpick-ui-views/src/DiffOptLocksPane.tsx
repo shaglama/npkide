@@ -1,4 +1,17 @@
-import type { DualOptDiffResponse, PackageGraphResponse } from "@nitpick/protocol";
+import type { DualOptDiffResponse, OptLegOutcome, PackageGraphResponse } from "@nitpick/protocol";
+import { useState } from "react";
+
+/** Characters of the IR diff shown in the pane. */
+const IR_PREVIEW_CHARS = 2400;
+
+/** Says which `failsafe` arm a leg ended in, or nothing when that is not known. */
+export function failsafeArmText(leg: OptLegOutcome): string | null {
+  const arm = leg.trappedFailsafeError;
+  if (!arm) return null;
+  return arm === "*"
+    ? `Exit ${leg.exitCode} is the failsafe catch-all arm (*).`
+    : `Exit ${leg.exitCode} is the failsafe arm for ${arm}.`;
+}
 
 export interface DiffOptLocksPaneProps {
   readonly diffOpt: DualOptDiffResponse;
@@ -12,6 +25,7 @@ export function DiffOptLocksPane({
   onRunDualOpt,
 }: DiffOptLocksPaneProps) {
   const { legO0, legO2 } = diffOpt;
+  const [wholeIr, setWholeIr] = useState(false);
   // Say what differs, so a mismatch in stderr alone is not a puzzle.
   const differing = [
     legO0.exitCode !== legO2.exitCode ? "exit code" : null,
@@ -48,8 +62,10 @@ export function DiffOptLocksPane({
           <div className="npk-card" key={leg.optLabel}>
             <div className="npk-card-title">Leg {leg.optLabel}</div>
             <div className="npk-mono">exit: {leg.exitCode}</div>
-            {leg.trappedFailsafeError ? (
-              <div className="npk-mono">failsafe arm: {leg.trappedFailsafeError}</div>
+            {failsafeArmText(leg) ? (
+              <div className="npk-sub" title="Read from the failsafe arms in the source">
+                {failsafeArmText(leg)}
+              </div>
             ) : null}
             <pre className="npk-pre">{leg.stdout || "(empty stdout)"}</pre>
             {showStderr ? (
@@ -66,8 +82,19 @@ export function DiffOptLocksPane({
         <div className="npk-section">
           <div className="npk-section-label">Unified LLVM IR diff (preview)</div>
           <pre className="npk-pre npk-pre-tall">
-            {diffOpt.irDiffUnified.slice(0, 2400)}
+            {wholeIr ? diffOpt.irDiffUnified : diffOpt.irDiffUnified.slice(0, IR_PREVIEW_CHARS)}
           </pre>
+          {diffOpt.irDiffUnified.length > IR_PREVIEW_CHARS && !wholeIr ? (
+            <div className="npk-inline-row">
+              <span className="npk-sub">
+                Showing the first {IR_PREVIEW_CHARS.toLocaleString("en-US")} of{" "}
+                {diffOpt.irDiffUnified.length.toLocaleString("en-US")} characters.
+              </span>
+              <button type="button" className="npk-btn" onClick={() => setWholeIr(true)}>
+                Show the whole diff
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
