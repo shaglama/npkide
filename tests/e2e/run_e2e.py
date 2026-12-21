@@ -368,6 +368,15 @@ def main() -> None:
             nested_report = json.loads(response)
             assert st == 200 and nested_report["diagnostics"], nested_report
             assert {d["relPath"] for d in nested_report["diagnostics"]} == {"src/main.npk"}
+
+            # 9. A stopped server exits cleanly and leaves no endpoint or token behind.
+            token_file = Path(session["bearerTokenFile"])
+            assert token_file.is_file(), token_file
+            proc.terminate()
+            assert proc.wait(timeout=10) == 0, proc.returncode
+            assert not (ws / ".nitpick" / "mcp-endpoint.json").exists()
+            assert not (ws / "nitpick" / "ide-session.json").exists()
+            assert not token_file.exists()
             print("Workbench, compiler, Z3, LLVM, MCP, chat and proposal checks passed")
         finally:
             proc.terminate()

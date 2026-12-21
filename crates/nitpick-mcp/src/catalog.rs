@@ -108,13 +108,13 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             object(json!({}), &[]),
         ),
         "ide.workbench.read_buffer" => (
-            "Read a workspace file as the editor has it, unsaved edits included. Returns the text, the same text with line numbers, whether it has unsaved edits, and the `sha256` a diff proposal must quote.",
+            "Read a workspace file. Returns the text, the same text with line numbers, and the `sha256` a diff proposal must quote. Edits the person has typed in Anvil but not saved are not included, so ask them to save first when it matters.",
             object(
                 json!({
                     "relPath": text(REL_PATH),
                     "startLine": integer("First line to return, from 1. Defaults to the first line.", 1),
                     "endLine": integer("Last line to return, inclusive. Defaults to the last line.", 1),
-                    "preferUnsavedBuffer": { "type": "boolean", "description": "Read unsaved editor text when there is some. Defaults to true; false reads the file on disk." },
+                    "preferUnsavedBuffer": { "type": "boolean", "description": "Read a draft that a client staged through the workbench API, when there is one. Defaults to true; false always reads the file on disk." },
                 }),
                 &["relPath"],
             ),

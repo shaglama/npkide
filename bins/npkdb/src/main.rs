@@ -29,6 +29,10 @@ fn main() -> ExitCode {
         println!("      first trap. Runs the program: use it on code you trust.");
         return ExitCode::SUCCESS;
     }
+    // The user's own [toolchain] paths, applied before any thread starts.
+    for note in nitpick_hir::apply_user_toolchain() {
+        eprintln!("npkdb: {note}");
+    }
     match args[0].as_str() {
         "--version" => {
             println!("npkdb {VERSION}");
