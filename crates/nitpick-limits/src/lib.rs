@@ -10,7 +10,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::ProtoResult;
 use nitpick_proto::ports::LimitRulePort;
-use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
+use nitpick_syntax::{declared_func_name, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntInterval {
@@ -75,21 +75,23 @@ pub fn eval_clauses_interval(clauses: &[String]) -> IntInterval {
     let mut lo: Option<i128> = None;
     let mut hi: Option<i128> = None;
     for clause in clauses {
-        let c = clause.trim();
-        if let Some(rhs) = c.strip_prefix("$ >=") {
+        // Spacing is the author's: `$ >= 0i32` and `$>=0i32` mean the same.
+        let compact: String = clause.split_whitespace().collect();
+        let c = compact.as_str();
+        if let Some(rhs) = c.strip_prefix("$>=") {
             if let Some(v) = parse_nitpick_int(rhs) {
                 lo = Some(lo.map_or(v, |prev| prev.max(v)));
             }
-        } else if let Some(rhs) = c.strip_prefix("$ >") {
+        } else if let Some(rhs) = c.strip_prefix("$>") {
             if let Some(v) = parse_nitpick_int(rhs) {
                 let bound = v.saturating_add(1);
                 lo = Some(lo.map_or(bound, |prev| prev.max(bound)));
             }
-        } else if let Some(rhs) = c.strip_prefix("$ <=") {
+        } else if let Some(rhs) = c.strip_prefix("$<=") {
             if let Some(v) = parse_nitpick_int(rhs) {
                 hi = Some(hi.map_or(v, |prev| prev.min(v)));
             }
-        } else if let Some(rhs) = c.strip_prefix("$ <") {
+        } else if let Some(rhs) = c.strip_prefix("$<") {
             if let Some(v) = parse_nitpick_int(rhs) {
                 let bound = v.saturating_sub(1);
                 hi = Some(hi.map_or(bound, |prev| prev.min(bound)));
@@ -99,9 +101,76 @@ pub fn eval_clauses_interval(clauses: &[String]) -> IntInterval {
     IntInterval { min: lo, max: hi }
 }
 
-fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
-    let capped = byte_offset.min(source.len());
-    u32::try_from(source[..capped].bytes().filter(|&b| b == b'\n').count() + 1).unwrap_or(1)
+fn code_tokens<'a>(text: &'a str) -> Vec<LexToken<'a>> {
+    lex(text)
+        .0
+        .into_iter()
+        .filter(|t| !t.kind.is_trivia())
+        .collect()
+}
+
+fn is_name(tok: &LexToken<'_>) -> bool {
+    matches!(tok.kind, SyntaxKind::Ident | SyntaxKind::Keyword)
+}
+
+fn span(lines: &LineIndex<'_>, start: u32, end: u32) -> LineColRange {
+    let at = |offset: u32| lines.line_col(usize::try_from(offset).unwrap_or(usize::MAX));
+    let (start_line, start_col) = at(start);
+    let (end_line, end_col) = at(end);
+    LineColRange {
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+    }
+}
+
+/// Names a function body calls as plain functions, `name(` or `name::<T>(`.
+fn called_names<'a>(tokens: &[LexToken<'a>]) -> BTreeSet<&'a str> {
+    let mut calls = BTreeSet::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if !is_name(tok)
+            || i.checked_sub(1)
+                .is_some_and(|p| tokens[p].kind == SyntaxKind::Dot)
+        {
+            continue;
+        }
+        let mut next = i + 1;
+        // Skip explicit type arguments.
+        if tokens
+            .get(next)
+            .is_some_and(|t| t.kind == SyntaxKind::Colon)
+            && tokens
+                .get(next + 1)
+                .is_some_and(|t| t.kind == SyntaxKind::Colon)
+            && tokens
+                .get(next + 2)
+                .is_some_and(|t| t.kind == SyntaxKind::LAngle)
+        {
+            let mut depth = 0usize;
+            next += 2;
+            while let Some(t) = tokens.get(next) {
+                match t.kind {
+                    SyntaxKind::LAngle => depth += 1,
+                    SyntaxKind::RAngle => depth = depth.saturating_sub(1),
+                    SyntaxKind::Shr => depth = depth.saturating_sub(2),
+                    SyntaxKind::Semi | SyntaxKind::LBrace | SyntaxKind::RBrace => break,
+                    _ => {}
+                }
+                next += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if tokens
+            .get(next)
+            .is_some_and(|t| t.kind == SyntaxKind::LParen)
+        {
+            calls.insert(tok.text);
+        }
+    }
+    calls
 }
 
 fn extract_rules(
@@ -271,6 +340,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
         _bundle: &NpkcAnalysisBundle,
     ) -> ProtoResult<LimitWorkspaceReport> {
         let source = &cst.lossless_text;
+        let lines = LineIndex::new(source);
         let root = parse_syntax_tree(source);
         let (rules, intervals) = extract_rules(&root);
 
@@ -282,109 +352,147 @@ impl LimitRulePort for LimitRuleAnalyzer {
 
         for node in root.children() {
             if node.kind() == SyntaxKind::StructDecl {
+                let base = u32::from(node.text_range().start());
                 let st_text = node.text().to_string();
-                let base_line = byte_to_line(source, usize::from(node.text_range().start()));
-                for (i, line) in st_text.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if let Some(after) = trimmed.strip_prefix("limit<") {
-                        if let Some((rule_name, rest)) = after.split_once('>') {
-                            let rule_name = rule_name.trim();
-                            if let Some(field) = rest.split(':').nth(1) {
-                                let field_name = field.trim_end_matches(';').trim().to_owned();
-                                limit_fields.insert(field_name);
-                            }
-                            if intervals.get(rule_name).is_some_and(|iv| !iv.contains(0)) {
-                                let line_no = base_line + u32::try_from(i).unwrap_or(0);
-                                vacant_zero_struct_violations.push(CompilerDiagnostic {
-                                    code: "NITPICK-TYPE-077".to_owned(),
-                                    severity: "error".to_owned(),
-                                    message: format!(
-                                        "struct field rule `{rule_name}` excludes vacant zero (0)"
-                                    ),
-                                    rel_path: String::new(),
-                                    range: LineColRange {
-                                        start_line: line_no,
-                                        start_col: 1,
-                                        end_line: line_no,
-                                        end_col: u32::try_from(trimmed.len() + 1).unwrap_or(1),
-                                    },
-                                });
-                            }
-                        }
+                // `limit<Rule> Type:field`, wherever the author broke the lines.
+                let st_tokens = code_tokens(&st_text);
+                for (at, w) in st_tokens.windows(4).enumerate() {
+                    let is_limit = w[0].text == "limit"
+                        && w[1].kind == SyntaxKind::LAngle
+                        && is_name(&w[2])
+                        && w[3].kind == SyntaxKind::RAngle;
+                    if !is_limit {
+                        continue;
+                    }
+                    // The field name follows the `:` that ends its type.
+                    let field = st_tokens[at + 4..]
+                        .iter()
+                        .take_while(|t| {
+                            !matches!(
+                                t.kind,
+                                SyntaxKind::Semi | SyntaxKind::Comma | SyntaxKind::RBrace
+                            )
+                        })
+                        .skip_while(|t| t.kind != SyntaxKind::Colon)
+                        .nth(1)
+                        .filter(|t| is_name(t));
+                    let Some(field) = field else {
+                        continue;
+                    };
+                    let rule_name = w[2].text;
+                    limit_fields.insert(field.text.to_owned());
+                    if intervals.get(rule_name).is_some_and(|iv| !iv.contains(0)) {
+                        vacant_zero_struct_violations.push(CompilerDiagnostic {
+                            code: "NITPICK-TYPE-077".to_owned(),
+                            severity: "error".to_owned(),
+                            message: format!(
+                                "struct field rule `{rule_name}` excludes vacant zero (0)"
+                            ),
+                            rel_path: String::new(),
+                            range: span(&lines, base + w[0].start, base + field.end),
+                        });
                     }
                 }
             } else if node.kind() == SyntaxKind::FuncDecl {
                 let text = node.text().to_string();
-                if let Some(pos) = text.find("func:") {
-                    let name: String = text[pos + 5..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
+                if let Some(name) = declared_func_name(&text) {
                     fn_names.push(name.clone());
                     fn_texts.push((name, text));
                 }
             }
         }
 
+        // One pass over each body's tokens: a call is `name(`, so `refill(` is
+        // not a call of `fill`, and a mention in a comment or string is none.
+        let known: BTreeSet<&str> = fn_names.iter().map(String::as_str).collect();
         for (caller, text) in &fn_texts {
             let entry = call_graph.entry(caller.clone()).or_default();
-            for callee in &fn_names {
-                if text.contains(&format!("{callee}(")) && !text.contains(&format!("func:{callee}"))
-                    || (callee == caller
-                        && text.matches(&format!("{callee}(")).count() >= 1
-                        && text
-                            .split('{')
-                            .skip(1)
-                            .any(|b| b.contains(&format!("{callee}("))))
-                {
-                    entry.insert(callee.clone());
+            for callee in called_names(&code_tokens(text)) {
+                if known.contains(callee) {
+                    entry.insert(callee.to_owned());
                 }
             }
         }
 
+        let tokens = code_tokens(source);
         let mut address_taken_violations = Vec::new();
         let mut unbounded_or_missing_decreases = Vec::new();
-        for (idx, line) in source.lines().enumerate() {
-            let line_no = u32::try_from(idx + 1).unwrap_or(1);
-            let trimmed = line.trim();
-            for field in &limit_fields {
-                if trimmed.contains(&format!(".{field}"))
-                    && (trimmed.contains("$$m ")
-                        || trimmed.contains("$$i ")
-                        || trimmed.contains('@'))
-                {
-                    address_taken_violations.push(CompilerDiagnostic {
-                        code: "NITPICK-TYPE-063".to_owned(),
-                        severity: "error".to_owned(),
-                        message: format!(
-                            "cannot take address/borrow of `limit`-guarded field `{field}`"
-                        ),
-                        rel_path: String::new(),
-                        range: LineColRange {
-                            start_line: line_no,
-                            start_col: 1,
-                            end_line: line_no,
-                            end_col: u32::try_from(trimmed.len() + 1).unwrap_or(1),
-                        },
-                    });
+        for (i, tok) in tokens.iter().enumerate() {
+            // A borrow or address-of whose operand path reaches a `limit` field.
+            if matches!(
+                tok.kind,
+                SyntaxKind::BorrowMut | SyntaxKind::BorrowImm | SyntaxKind::At
+            ) {
+                let mut depth = 0usize;
+                for (j, t) in tokens.iter().enumerate().skip(i + 1) {
+                    match t.kind {
+                        SyntaxKind::LParen | SyntaxKind::LBracket => depth += 1,
+                        SyntaxKind::RParen | SyntaxKind::RBracket if depth > 0 => depth -= 1,
+                        SyntaxKind::Ident | SyntaxKind::Keyword | SyntaxKind::DerefOp => {}
+                        SyntaxKind::IntLit if depth > 0 => {}
+                        SyntaxKind::Dot => {
+                            let field = tokens.get(j + 1).filter(|f| is_name(f));
+                            if let Some(field) = field.filter(|f| limit_fields.contains(f.text)) {
+                                address_taken_violations.push(CompilerDiagnostic {
+                                    code: "NITPICK-TYPE-063".to_owned(),
+                                    severity: "error".to_owned(),
+                                    message: format!(
+                                        "cannot take address/borrow of `limit`-guarded field `{}`",
+                                        field.text
+                                    ),
+                                    rel_path: String::new(),
+                                    range: span(&lines, tok.start, field.end),
+                                });
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
                 }
             }
-            if (trimmed.starts_with("while (") || trimmed.starts_with("when ("))
-                && !trimmed.contains("decreases")
-                && !trimmed.contains("unbounded")
-            {
-                unbounded_or_missing_decreases.push(CompilerDiagnostic {
-                    code: "NITPICK-TYPE-072".to_owned(),
-                    severity: "error".to_owned(),
-                    message: "loop must declare `decreases <expr>` or `unbounded`".to_owned(),
-                    rel_path: String::new(),
-                    range: LineColRange {
-                        start_line: line_no,
-                        start_col: 1,
-                        end_line: line_no,
-                        end_col: u32::try_from(trimmed.len() + 1).unwrap_or(1),
-                    },
-                });
+            // A loop header runs from the keyword to its body's `{`, over as
+            // many lines as the author used.
+            let starts_statement = i.checked_sub(1).is_none_or(|p| {
+                matches!(
+                    tokens[p].kind,
+                    SyntaxKind::Semi | SyntaxKind::LBrace | SyntaxKind::RBrace
+                )
+            });
+            let is_loop = tok.kind == SyntaxKind::Keyword
+                && matches!(tok.text, "while" | "when")
+                && starts_statement
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == SyntaxKind::LParen);
+            if is_loop {
+                let mut depth = 0usize;
+                let mut bounded = false;
+                let mut header_end = tok.end;
+                for t in tokens.iter().skip(i + 1) {
+                    match t.kind {
+                        SyntaxKind::LParen | SyntaxKind::LBracket => depth += 1,
+                        SyntaxKind::RParen | SyntaxKind::RBracket => {
+                            depth = depth.saturating_sub(1);
+                        }
+                        SyntaxKind::LBrace | SyntaxKind::Semi if depth == 0 => break,
+                        SyntaxKind::Keyword
+                            if depth == 0 && matches!(t.text, "decreases" | "unbounded") =>
+                        {
+                            bounded = true;
+                        }
+                        _ => {}
+                    }
+                    header_end = t.end;
+                }
+                if !bounded {
+                    unbounded_or_missing_decreases.push(CompilerDiagnostic {
+                        code: "NITPICK-TYPE-072".to_owned(),
+                        severity: "error".to_owned(),
+                        message: "loop must declare `decreases <expr>` or `unbounded`".to_owned(),
+                        rel_path: String::new(),
+                        range: span(&lines, tok.start, header_end),
+                    });
+                }
             }
         }
 
@@ -486,6 +594,49 @@ mod tests {
             .unbounded_or_missing_decreases
             .iter()
             .any(|d| d.code == "NITPICK-TYPE-072"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reads_loops_structs_and_calls_by_token() -> ProtoResult<()> {
+        let syntax = SyntaxEngine::new();
+        let report = |src: &'static str| async move {
+            LimitRuleAnalyzer::from_source(src)
+                .analyze_rules(&SyntaxEngine::new().parse_cst(src), &empty_bundle())
+                .await
+        };
+        let _ = &syntax;
+
+        // The `decreases` clause sits on the header's second line.
+        let split_header = "func:f = NIL(int64:n) {\n    int64:i = 0i64;\n    while (i < n)\n        decreases n - i {\n        i = i + 1i64;\n    }\n    pass NIL;\n};\n";
+        assert!(report(split_header)
+            .await?
+            .unbounded_or_missing_decreases
+            .is_empty());
+        let missing = "func:f = NIL(int64:n) {\n    int64:i = 0i64;\n    while (i < n) {\n        i = i + 1i64;\n    }\n    pass NIL;\n};\n";
+        let found = report(missing).await?.unbounded_or_missing_decreases;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].range.start_line, 3);
+        assert_eq!(found[0].range.start_col, 5);
+
+        // `refill(` is not a call of `fill`; a name in a comment is no call.
+        let no_cycle = "func:fill = NIL() { drop refill(); /* fill() */ pass NIL; };\nfunc:refill = NIL() { pass NIL; };\n";
+        assert!(report(no_cycle).await?.recursive_sccs.is_empty());
+        let direct = "func:down = int64(int64:n) { pass raw down::<int64>(n - 1i64); };\n";
+        assert_eq!(
+            report(direct).await?.recursive_sccs,
+            vec![vec!["down".to_owned()]]
+        );
+
+        // A one-line struct, rule clauses without spaces, and a borrow of a
+        // different field on the line that reads the guarded one.
+        let one_line = "Rules<int32>:r_pos = { $>=1i32, $<=9i32 };\nstruct:S = { limit<r_pos> int32:duty; int32:other; };\nfunc:g = int32(S->:s) {\n    int32:a = s.duty; int32->:p = @s.other;\n    int32->:q = @(s.duty);\n    pass a;\n};\n";
+        let rep = report(one_line).await?;
+        assert_eq!(rep.rules[0].interval_summary, "[1, 9]");
+        assert_eq!(rep.vacant_zero_struct_violations.len(), 1);
+        assert_eq!(rep.vacant_zero_struct_violations[0].range.start_line, 2);
+        assert_eq!(rep.address_taken_violations.len(), 1);
+        assert_eq!(rep.address_taken_violations[0].range.start_line, 5);
         Ok(())
     }
 

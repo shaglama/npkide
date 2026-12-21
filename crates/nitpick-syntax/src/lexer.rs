@@ -67,6 +67,18 @@ fn try_scan_numeric(bytes: &[u8], start: usize) -> Option<(usize, SyntaxKind, bo
             } else {
                 break;
             }
+        } else if matches!(b, b'+' | b'-')
+            && end > start
+            && matches!(bytes[end - 1], b'e' | b'E')
+            && bytes[start..end - 1]
+                .iter()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'_' | b'.'))
+            && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+        {
+            // A signed exponent belongs to the literal: `1.5e-3f64`, `2e+10`.
+            // Only a decimal mantissa takes one, so `0BADEhexu32 - 1` still subtracts.
+            is_float = true;
+            end += 1;
         } else {
             break;
         }

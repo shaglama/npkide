@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,23 @@ pub struct Z3VerifierService {
     z3_path: Option<PathBuf>,
     cache: Mutex<Connection>,
     rows: Mutex<Vec<ProofObligationRow>>,
+    /// Set once this Z3 has refused `lp.dio=false`; later runs leave it out.
+    omit_lp_dio: AtomicBool,
+}
+
+/// Older Z3 builds (Ubuntu 24.04 ships 4.8.12) have no `lp` parameter module
+/// and exit before reading the script when given `lp.dio=false`.
+fn refused_a_parameter(output: &std::process::Output) -> bool {
+    if output.status.success() {
+        return false;
+    }
+    let said = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        text.contains("invalid parameter")
+            || text.contains("unknown module")
+            || text.contains("unknown parameter")
+    };
+    said(&output.stderr) || said(&output.stdout)
 }
 
 impl std::fmt::Debug for Z3VerifierService {
@@ -128,7 +146,62 @@ impl Z3VerifierService {
             z3_path: discover_z3(None),
             cache: Mutex::new(conn),
             rows: Mutex::new(Vec::new()),
+            omit_lp_dio: AtomicBool::new(false),
         })
+    }
+
+    /// Runs one script through Z3. `None` means the wall-clock budget ran out.
+    /// A Z3 too old to know `lp.dio` is run again without it, once, and that is
+    /// remembered for the rest of the session.
+    async fn run_z3(
+        &self,
+        z3: &Path,
+        script: &str,
+        rlimit: u64,
+        timeout_ms: u64,
+    ) -> ProtoResult<Option<std::process::Output>> {
+        let error = |detail: String| NitpickProtoError::OracleExecFailed { detail };
+        loop {
+            let omit_lp_dio = self.omit_lp_dio.load(Ordering::Relaxed);
+            let mut command = Command::new(z3);
+            command
+                .kill_on_drop(true)
+                .args(["-in", "smt.random_seed=0", "sat.random_seed=0"]);
+            if !omit_lp_dio {
+                command.arg("lp.dio=false");
+            }
+            let mut child = command
+                .arg(format!("rlimit={rlimit}"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| error(format!("failed to start Z3: {e}")))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| error("no Z3 stdin".into()))?;
+            // Drain the pipes while writing so large inputs cannot deadlock. A
+            // Z3 that exits early closes its stdin; that is not the error to report.
+            let solve = async {
+                let send = async {
+                    let _ = stdin.write_all(script.as_bytes()).await;
+                    drop(stdin);
+                };
+                let (_, output) = tokio::join!(send, child.wait_with_output());
+                output
+            };
+            let Ok(result) = tokio::time::timeout(Duration::from_millis(timeout_ms), solve).await
+            else {
+                return Ok(None);
+            };
+            let output = result.map_err(|e| error(format!("Z3 I/O error: {e}")))?;
+            if !omit_lp_dio && refused_a_parameter(&output) {
+                self.omit_lp_dio.store(true, Ordering::Relaxed);
+                continue;
+            }
+            return Ok(Some(output));
+        }
     }
 
     /// Each compiler file has one shared preamble and a series of push/check/pop
@@ -183,39 +256,9 @@ impl Z3VerifierService {
             .z3_path
             .as_ref()
             .ok_or_else(|| error("Z3 not found. Set Z3 or add z3 to PATH.".into()))?;
-        let mut child = Command::new(z3)
-            .kill_on_drop(true)
-            .args([
-                "-in",
-                "smt.random_seed=0",
-                "sat.random_seed=0",
-                "lp.dio=false",
-            ])
-            .arg(format!("rlimit={rlimit}"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| error(format!("failed to start Z3: {e}")))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| error("no Z3 stdin".into()))?;
-        // Drain the pipes while writing so large inputs cannot deadlock.
-        let solve = async {
-            let send = async {
-                stdin.write_all(script.as_bytes()).await?;
-                drop(stdin);
-                Ok::<_, std::io::Error>(())
-            };
-            let (_, output) = tokio::try_join!(send, child.wait_with_output())?;
-            Ok::<_, std::io::Error>(output)
-        };
-        let Ok(result) = tokio::time::timeout(Duration::from_millis(timeout_ms), solve).await
-        else {
+        let Some(output) = self.run_z3(z3, script, rlimit, timeout_ms).await? else {
             return Ok(vec![ProofState::Budget; count]);
         };
-        let output = result.map_err(|e| error(format!("Z3 I/O error: {e}")))?;
         if !output.status.success() {
             return Err(error(format!(
                 "Z3 failed: {}{}",
@@ -279,40 +322,17 @@ impl Z3VerifierService {
             })?;
 
         let started = Instant::now();
-        let mut child = Command::new(z3)
-            .kill_on_drop(true)
-            .arg("-in")
-            .arg("smt.random_seed=0")
-            .arg("sat.random_seed=0")
-            .arg("lp.dio=false")
-            .arg(format!("rlimit={rlimit}"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("failed to spawn z3: {e}"),
-            })?;
-
         let script = if smt2.contains("(get-model)") {
             smt2.to_owned()
         } else {
             format!("{smt2}\n(get-model)\n")
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(script.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let output =
-            tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
-                .await
-                .map_err(|_| NitpickProtoError::OracleExecFailed {
-                    detail: format!("z3 timed out after {timeout_ms}ms"),
-                })?
-                .map_err(|e| NitpickProtoError::OracleExecFailed {
-                    detail: format!("z3 wait failed: {e}"),
-                })?;
+        let output = self
+            .run_z3(z3, &script, rlimit, timeout_ms)
+            .await?
+            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+                detail: format!("z3 timed out after {timeout_ms}ms"),
+            })?;
 
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -462,6 +482,39 @@ mod tests {
         );
         assert!(parse_batch("sat\n", 2).is_err());
         assert!(parse_batch("error\nunsat\n", 1).is_err());
+        Ok(())
+    }
+
+    /// A stand-in for an old Z3: refuses `lp.dio=false`, answers otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_without_the_flag_an_old_z3_refuses() -> ProtoResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = std::env::temp_dir().join(format!("nitpick-z3-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let fake = dir.join("z3");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"lp.dio=false\" ]; then\n    echo \"ERROR: invalid parameter, unknown module 'lp'\"\n    exit 110\n  fi\ndone\ncat >/dev/null\necho unsat\n",
+        )
+        .map_err(io)?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
+
+        let mut svc = Z3VerifierService::in_memory()?;
+        svc.z3_path = Some(fake);
+        let first = svc
+            .verify_smt2_script("(check-sat)\n", 1, 1_000, 5_000)
+            .await?;
+        assert_eq!(first.state, ProofState::Discharged);
+        assert!(svc.omit_lp_dio.load(Ordering::Relaxed));
+        let batch = svc
+            .check_batch("(check-sat)\n; batch\n", 1, 1_000, 5_000)
+            .await?;
+        assert_eq!(batch, vec![ProofState::Discharged]);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
