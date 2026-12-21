@@ -98,6 +98,13 @@ def main() -> None:
 
             st, docs_txt = http_req(f"{base_url}/api/workbench/docs?q=failsafe")
             assert st == 200 and len(json.loads(docs_txt)["hits"]) >= 1
+            st, full_txt = http_req(f"{base_url}/api/workbench/docs?q=D-292&full=1")
+            full_hits = json.loads(full_txt)["hits"]
+            assert st == 200 and any("npk_dalloc" in hit["markdownExcerpt"] for hit in full_hits)
+            st, short_txt = http_req(f"{base_url}/api/workbench/docs?q=D-292")
+            assert st == 200 and all(
+                "npk_dalloc" not in hit["markdownExcerpt"] for hit in json.loads(short_txt)["hits"]
+            )
 
             st, _ = http_req(f"{base_url}/api/workbench/file", "POST", {
                 "relPath": "draft.npk", "content": "draft", "saveToDisk": False,

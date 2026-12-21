@@ -129,7 +129,7 @@ export async function searchDocs(query: string): Promise<{
   examples: OfflineDocsExample[];
 } | null> {
   try {
-    const res = await fetch(`/api/workbench/docs?q=${encodeURIComponent(query)}`);
+    const res = await fetch(`/api/workbench/docs?q=${encodeURIComponent(query)}&full=1`);
     if (!res.ok) return null;
     return (await res.json()) as { hits: DocCard[]; examples: OfflineDocsExample[] };
   } catch {

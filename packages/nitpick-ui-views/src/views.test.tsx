@@ -46,6 +46,14 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
     expect(
       renderToStaticMarkup(<OfflineDocsPane hits={[MOCK_DOC_CARD]} examples={[]} />),
     ).toContain("D-179");
+    expect(
+      renderToStaticMarkup(
+        <OfflineDocsPane
+          hits={[{ ...MOCK_DOC_CARD, markdownExcerpt: "x".repeat(4000) }]}
+          examples={[]}
+        />,
+      ),
+    ).toContain("first 4,000 characters");
     expect(renderToStaticMarkup(<SettingsPane config={MOCK_IDE_CONFIG} />)).toContain(
       "nitpick-mcp-stdio",
     );
@@ -95,6 +103,19 @@ describe("Optimization comparison", () => {
     expect(noisy).toContain("DIVERGENCE");
     expect(noisy).toContain("The two builds differ in exit code, stderr.");
     expect(noisy).toContain("trap: IntOverflow");
+    expect(quiet).not.toContain("failsafe arm:");
+  });
+
+  it("names the failsafe arm when the comparison recorded one", () => {
+    const named = renderToStaticMarkup(
+      <DiffOptLocksPane
+        diffOpt={{
+          ...MOCK_DUAL_OPT_DIFF,
+          legO0: { ...MOCK_DUAL_OPT_DIFF.legO0, trappedFailsafeError: "DivByZero" },
+        }}
+      />,
+    );
+    expect(named).toContain("failsafe arm: DivByZero");
   });
 });
 

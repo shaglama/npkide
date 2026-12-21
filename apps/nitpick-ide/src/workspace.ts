@@ -77,6 +77,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
           invalidate();
           monaco.editor.setModelMarkers(model, "nitpickd", []);
           updateDrafts();
+          status("Unsaved changes");
         });
         documents.current.set(path, next);
         doc = next;

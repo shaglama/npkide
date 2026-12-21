@@ -591,19 +591,33 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
 
 #[derive(Debug, Deserialize)]
 struct DocsQuery {
+    #[serde(default)]
     q: Option<String>,
+    /// `1` returns each stored section whole. Hover and MCP keep the excerpt.
+    #[serde(default)]
+    full: Option<String>,
 }
 
 async fn api_docs_search(State(state): State<AppState>, Query(q): Query<DocsQuery>) -> Json<Value> {
     let query = q.q.unwrap_or_default();
-    let hits = if query.trim().is_empty() {
+    let complete = q
+        .full
+        .as_deref()
+        .is_some_and(|value| value != "0" && value != "false");
+    let term = if query.trim().is_empty() {
+        "failsafe"
+    } else {
+        query.as_str()
+    };
+    let limit = if query.trim().is_empty() { 10 } else { 15 };
+    let hits = if complete {
+        state.docs.search_complete(term, limit).unwrap_or_default()
+    } else {
         state
             .docs
-            .search_docs("failsafe", 10)
+            .search_docs(term, limit)
             .await
             .unwrap_or_default()
-    } else {
-        state.docs.search_docs(&query, 15).await.unwrap_or_default()
     };
     Json(json!({ "hits": hits, "examples": state.docs.list_runnable_examples() }))
 }

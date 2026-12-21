@@ -130,10 +130,21 @@ impl OfflineDocsIndex {
     }
 
     pub fn lookup(&self, token: &str) -> ProtoResult<Option<DocCard>> {
-        Ok(self.query_fts(token, 1)?.pop())
+        Ok(self.query_fts(token, 1, false)?.pop())
     }
 
-    fn query_fts(&self, raw_query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
+    /// Search results with each stored section in full. Hover and the language
+    /// server keep the short excerpt from [`DocsIndexPort::search_docs`].
+    pub fn search_complete(&self, query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
+        self.query_fts(query, limit, true)
+    }
+
+    fn query_fts(
+        &self,
+        raw_query: &str,
+        limit: usize,
+        complete: bool,
+    ) -> ProtoResult<Vec<DocCard>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -171,7 +182,13 @@ impl OfflineDocsIndex {
                     .split_whitespace()
                     .map(str::to_owned)
                     .collect();
-                let excerpt = markdown.chars().take(600).collect();
+                // A stored section is at most 4,000 characters. The short form
+                // is for hover; the docs pane asks for the section itself.
+                let excerpt = if complete {
+                    markdown
+                } else {
+                    markdown.chars().take(600).collect()
+                };
                 Ok(DocCard {
                     title,
                     tutorial_rel_path,
@@ -198,16 +215,16 @@ impl OfflineDocsIndex {
 #[async_trait]
 impl DocsIndexPort for OfflineDocsIndex {
     async fn search_docs(&self, query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
-        self.query_fts(query, limit)
+        self.query_fts(query, limit, false)
     }
 
     async fn doc_for_error_code(&self, error_code: &str) -> ProtoResult<Option<DocCard>> {
-        let mut hits = self.query_fts(error_code, 1)?;
+        let mut hits = self.query_fts(error_code, 1, false)?;
         Ok(hits.pop())
     }
 
     async fn doc_for_token(&self, token_text: &str) -> ProtoResult<Option<DocCard>> {
-        let mut hits = self.query_fts(token_text, 1)?;
+        let mut hits = self.query_fts(token_text, 1, false)?;
         Ok(hits.pop())
     }
 }
@@ -237,6 +254,25 @@ mod tests {
 
         assert!(idx.load_runnable_example("01_hello").is_some());
         assert!(idx.load_runnable_example("03_pump_ctrl").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn complete_search_returns_the_stored_section() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        let full = idx.search_complete("D-292", 5)?;
+        assert!(
+            full.iter()
+                .any(|card| card.markdown_excerpt.contains("npk_dalloc")),
+            "a full D-292 section should include text past the 600 character excerpt"
+        );
+        let short = idx.query_fts("D-292", 5, false)?;
+        assert!(short
+            .iter()
+            .all(|card| !card.markdown_excerpt.contains("npk_dalloc")));
+        assert!(short
+            .iter()
+            .all(|card| card.markdown_excerpt.chars().count() <= 600));
         Ok(())
     }
 }

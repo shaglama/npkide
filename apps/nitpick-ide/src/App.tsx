@@ -391,7 +391,11 @@ export function App() {
     setBusy(false);
     if ("error" in result) return setStatus(result.error);
     setDiffOpt(result);
-    setStatus(result.identicalBehavior ? "Outputs match" : "Outputs differ");
+    const arms = [result.legO0.trappedFailsafeError, result.legO2.trappedFailsafeError].filter(
+      (arm): arm is string => !!arm,
+    );
+    const named = arms.length ? ` · failsafe arm ${[...new Set(arms)].join(" / ")}` : "";
+    setStatus(`${result.identicalBehavior ? "Outputs match" : "Outputs differ"}${named}`);
     show("diffopt");
   }
 

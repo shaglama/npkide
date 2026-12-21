@@ -87,6 +87,11 @@ export function OfflineDocsPane({
               </div>
             ) : null}
             <pre className="npk-pre">{doc.markdownExcerpt}</pre>
+            {doc.markdownExcerpt.length >= 4000 ? (
+              <div className="npk-sub">
+                Showing the first 4,000 characters stored for this section.
+              </div>
+            ) : null}
           </div>
         ))}
       </div>

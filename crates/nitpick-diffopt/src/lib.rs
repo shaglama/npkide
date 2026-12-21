@@ -259,12 +259,17 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
         })?;
         let ll_path = self.emit_ll(entry_rel_path, dir.path()).await?;
 
-        let (o0, ir0) = self
+        let (mut o0, ir0) = self
             .build_and_run_leg("-O0", &ll_path, dir.path(), args, timeout_ms)
             .await?;
-        let (o2, ir2) = self
+        let (mut o2, ir2) = self
             .build_and_run_leg("-O2", &ll_path, dir.path(), args, timeout_ms)
             .await?;
+        // Name the arm from the source that was compiled. The two legs share
+        // that source, and a status that is not a single arm stays unnamed.
+        let source = std::fs::read_to_string(entry_rel_path).unwrap_or_default();
+        o0.trapped_failsafe_error = nitpick_failsafe::failsafe_arm_for_exit(&source, o0.exit_code);
+        o2.trapped_failsafe_error = nitpick_failsafe::failsafe_arm_for_exit(&source, o2.exit_code);
         Ok(compare_leg_outcomes(o0, o2, &ir0, &ir2))
     }
 }
@@ -347,6 +352,63 @@ mod tests {
         assert!(report.identical_behavior);
         assert_eq!(report.leg_o0.exit_code, 0);
         assert_eq!(report.leg_o2.stdout, "hello from Nitpick\n");
+        // `main` exits 0, so a successful run is not a failsafe arm.
+        assert_eq!(report.leg_o0.trapped_failsafe_error, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn names_the_failsafe_arm_a_trapped_build_exited_through() -> ProtoResult<()> {
+        let svc = DiffOptRunnerService::new();
+        if svc.npkc_path.is_none() || !svc.npkrt_obj.is_file() {
+            return Ok(());
+        }
+        let source = "\
+mod:trap_arm;\n\
+\n\
+error:EBad;\n\
+\n\
+func:boom = int32(int32:x) {\n\
+    if (x <= 0i32) {\n\
+        fail EBad;\n\
+    }\n\
+    pass x;\n\
+};\n\
+\n\
+func:main = int32(cstring[]:_~argv) {\n\
+    int32:v = boom(0i32) ?! EBad;\n\
+    discard(v);\n\
+    exit 0i32;\n\
+};\n\
+\n\
+func:failsafe = int32(Error:e) {\n\
+    pick (e) {\n\
+        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },\n\
+        (IntOverflow) { exit 65i32; },\n\
+        (trap_arm.EBad) { exit 66i32; },\n\
+        (*) { exit 1i32; }\n\
+    }\n\
+    exit 1i32;\n\
+};\n";
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let target = dir.path().join("trap_arm.npk");
+        std::fs::write(&target, source).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let report = svc
+            .run_dual_leg(&target.display().to_string(), &[], 8_000)
+            .await?;
+        assert_eq!(report.leg_o0.exit_code, 66, "{report:?}");
+        assert_eq!(
+            report.leg_o0.trapped_failsafe_error.as_deref(),
+            Some("trap_arm.EBad")
+        );
+        assert_eq!(
+            report.leg_o2.trapped_failsafe_error,
+            report.leg_o0.trapped_failsafe_error
+        );
         Ok(())
     }
 }

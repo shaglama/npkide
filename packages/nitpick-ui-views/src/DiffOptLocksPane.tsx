@@ -48,6 +48,9 @@ export function DiffOptLocksPane({
           <div className="npk-card" key={leg.optLabel}>
             <div className="npk-card-title">Leg {leg.optLabel}</div>
             <div className="npk-mono">exit: {leg.exitCode}</div>
+            {leg.trappedFailsafeError ? (
+              <div className="npk-mono">failsafe arm: {leg.trappedFailsafeError}</div>
+            ) : null}
             <pre className="npk-pre">{leg.stdout || "(empty stdout)"}</pre>
             {showStderr ? (
               <>
