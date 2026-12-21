@@ -10,7 +10,9 @@ import {
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
 import { messageTime } from "./InvertedChatDock.js";
+import { literalRows } from "./DebugTrapPane.js";
 import { evalClause, parseSimpleLiteral } from "./LimitStudioPane.js";
+import { literalIn, parseNitpickInt, parseSignedNitpickInt } from "./literals.js";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
@@ -177,6 +179,77 @@ describe("Limit scratchpad", () => {
   });
 });
 
+describe("Nitpick integer literals", () => {
+  it("reads every base as the compiler does", () => {
+    // The same table as the Rust reader's test; npkc confirmed each value.
+    const values: readonly (readonly [string, bigint])[] = [
+      ["1T0t", 6n], ["0TTt", -4n], ["10t", 3n], ["1ter", 1n], ["10tri", 3n], ["11t", 4n],
+      ["1t", 1n], ["4Anon", 35n], ["0Dn", -4n], ["0dn", -4n], ["1Bnon", 7n], ["12n", 11n],
+      ["0n", 0n], ["0FFhex", 255n], ["0FFhexu8", 255n], ["101bin", 5n], ["17oct", 15n],
+      ["1_000", 1000n], ["1__0", 10n], ["07FFFFFFFFFFFFFFFhex", 9223372036854775807n],
+      ["10tbb8", 10n], ["97i32", 97n],
+    ];
+    for (const [text, value] of values) expect(parseNitpickInt(text), text).toBe(value);
+    for (const bad of ["", "x1", "T0t", "0x1F", "8t", "5non", "10_", "1.5", "-1", "08000000000000000hex"]) {
+      expect(parseNitpickInt(bad), bad).toBeNull();
+    }
+    expect(parseSignedNitpickInt(" -1_000i64 ")).toBe(-1000n);
+    expect(parseSignedNitpickInt("--1")).toBeNull();
+  });
+
+  it("writes a value back as a literal of each base", () => {
+    const bases = ["decimal", "hex", "binary", "octal", "ternary", "nonary"] as const;
+    for (const value of [0n, 1n, -1n, 4n, -4n, 5n, 19n, -19n, 74n, -32n, 255n, -255n, 29524n, -29524n, 1000000n]) {
+      for (const base of bases) {
+        const written = literalIn(value, base) ?? "";
+        // Every literal starts with a digit, after the sign if there is one.
+        expect(written.replace(/^-/, ""), written).toMatch(/^\d/);
+        expect(parseSignedNitpickInt(written), `${value} as ${written}`).toBe(value);
+      }
+    }
+    // The tutorial's own examples, and the negative that used to lose its 0.
+    expect(literalIn(19n, "ternary")).toBe("1T01t");
+    expect(literalIn(-6n, "ternary")).toBe("0T10t");
+    expect(literalIn(74n, "nonary")).toBe("1A2n");
+    expect(literalIn(-32n, "nonary")).toBe("0D4n");
+    expect(literalIn(255n, "hex")).toBe("0FFhex");
+    expect(literalRows(-6n)).toEqual([
+      ["Decimal", "-6"], ["Hexadecimal", "-6hex"], ["Binary", "-110bin"], ["Octal", "-6oct"],
+      ["Balanced ternary", "0T10t"], ["Balanced nonary", "0A3n"],
+    ]);
+  });
+
+  it("offers no literal the compiler would not read back", () => {
+    // The balanced bases stop four short of the 64-bit ends, so the last
+    // values have no balanced literal. Whatever is offered reads back.
+    const bases = ["decimal", "hex", "binary", "octal", "ternary", "nonary"] as const;
+    const top = 9223372036854775807n;
+    let none = 0;
+    for (let n = 0n; n < 16n; n += 1n) {
+      for (const value of [top - n, -top + n]) {
+        for (const base of bases) {
+          const written = literalIn(value, base);
+          if (written === null) none += 1;
+          else expect(parseSignedNitpickInt(written), `${value} as ${written}`).toBe(value);
+        }
+      }
+    }
+    expect(none).toBeGreaterThan(0);
+    expect(literalIn(top, "ternary")).toBeNull();
+    expect(literalIn(top, "hex")).toBe("7FFFFFFFFFFFFFFFhex");
+    expect(literalRows(top)[4]).toEqual(["Balanced ternary", "no literal this large"]);
+  });
+
+  it("evaluates a remainder rule with the dividend's sign", () => {
+    // -7 % 2 is -1 in Nitpick, so an odd negative fails `== 1` and passes `== -1`.
+    expect(evalClause("$ % 2i32 == 1i32", -7n)).toBe(false);
+    expect(evalClause("$ % 2i32 == -1i32", -7n)).toBe(true);
+    expect(evalClause("$ % 2i32 == 1i32", 7n)).toBe(true);
+    expect(evalClause("$ <= 0FFhex", 255n)).toBe(true);
+    expect(evalClause("$ >= 0TTt", -5n)).toBe(false);
+  });
+});
+
 describe("Proof and trap reports", () => {
   it("does not round an incomplete proof up to 100%", () => {
     const html = renderToStaticMarkup(
@@ -202,6 +275,18 @@ describe("Proof and trap reports", () => {
     );
     expect(html).toContain("<span>lib.helper</span>");
     expect(html).toContain("demo.main:7</button>");
+    expect(html).not.toContain("more frames");
+    // A very deep stack shows both ends and says how much is between them.
+    const deep = renderToStaticMarkup(
+      <DebugTrapPane report={{
+        trapped: true, exitStatus: null,
+        frames: [{ symbol: "npk.demo.descend", module: "demo", function: "descend", declaredAtLine: 3 }],
+        omittedFrames: 39858,
+        outerFrames: [{ symbol: "main", module: null, function: "main", declaredAtLine: 9 }],
+      }} />,
+    );
+    expect(deep).toContain("… 39,858 more frames …");
+    expect(deep).toContain("#39859</span><span>main</span>");
     expect(html).toContain("Links point to function declarations");
   });
 });

@@ -5,18 +5,22 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-fn session_file_path(workspace: Option<&str>) -> PathBuf {
-    if let Some(ws) = workspace {
-        return PathBuf::from(ws).join(".nitpick").join("mcp-endpoint.json");
+/// The session file to read: always one in the runtime directory, which
+/// only this user can write. The workspace's own `.nitpick/mcp-endpoint.json`
+/// is not read: a checkout can ship a file of that name, and the session
+/// says where the bearer token is sent.
+fn session_file_path(workspace: Option<&Path>) -> PathBuf {
+    match workspace {
+        Some(root) => nitpick_mcp::auth::workspace_session_path(root),
+        None => nitpick_mcp::auth::runtime_dir().join("ide-session.json"),
     }
-    nitpick_mcp::auth::runtime_dir().join("ide-session.json")
 }
 
 fn print_client_config(client: &str) {
@@ -33,11 +37,11 @@ fn print_client_config(client: &str) {
 
 async fn forward_post(session: &Value, token: &str, body: &str) -> Result<(u16, String), String> {
     if let Some(socket) = session.get("unixSocket").and_then(Value::as_str) {
-        let path = std::path::Path::new(socket);
+        let path = Path::new(socket);
         let dir = path.parent().ok_or("missing socket directory")?;
         if dir.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
-            || dir.is_symlink()
-            || path.is_symlink()
+            || !nitpick_mcp::auth::owned_by_this_user(dir)
+            || !nitpick_mcp::auth::owned_by_this_user(path)
             || !path.ends_with("mcp.sock")
             || !dir
                 .file_name()
@@ -134,9 +138,52 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let session_path = session_file_path(ws);
+    let root = match ws.map(|workspace| PathBuf::from(workspace).canonicalize()) {
+        Some(Ok(root)) => Some(root),
+        Some(Err(e)) => {
+            eprintln!(
+                "nitpick-mcp-stdio: cannot open workspace {}: {e}",
+                ws.unwrap_or_default()
+            );
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
+    // The session, the token and the socket all live in the runtime
+    // directory. If another user owns that directory or can write to it,
+    // they could have put their own session or socket there to be handed
+    // the token, so nothing is read from it.
+    let runtime_dir = nitpick_mcp::auth::runtime_dir();
+    if fs::symlink_metadata(&runtime_dir).is_ok() && !nitpick_mcp::auth::runtime_dir_is_private() {
+        eprintln!("nitpick-mcp-stdio: the runtime directory is not private to this user");
+        return ExitCode::FAILURE;
+    }
+    let session_path = session_file_path(root.as_deref());
+    // The directory is private now, but an older version may have made it
+    // open to others, and a file planted then would still be there. The
+    // server's own files are this user's.
+    if fs::symlink_metadata(&session_path).is_ok()
+        && !nitpick_mcp::auth::owned_by_this_user(&session_path)
+    {
+        eprintln!(
+            "nitpick-mcp-stdio: {} was not written by this user",
+            session_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let session_text = match fs::read_to_string(&session_path) {
         Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let whose = root.as_ref().map_or_else(
+                || "found".to_owned(),
+                |root| format!("for {}", root.display()),
+            );
+            eprintln!(
+                "nitpick-mcp-stdio: no nitpickd session {whose} ({} does not exist); start nitpickd for this workspace, with the same XDG_RUNTIME_DIR",
+                session_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
             eprintln!(
                 "nitpick-mcp-stdio: could not read {}: {e}",
@@ -149,13 +196,12 @@ async fn main() -> ExitCode {
         eprintln!("nitpick-mcp-stdio: invalid session JSON");
         return ExitCode::FAILURE;
     };
-    if let Some(workspace) = ws {
-        let root = PathBuf::from(workspace).canonicalize();
+    if let Some(root) = &root {
         let recorded = session
             .get("workspaceRoot")
             .and_then(Value::as_str)
             .map(PathBuf::from);
-        if root.is_err() || root.ok() != recorded {
+        if recorded.as_ref() != Some(root) {
             eprintln!("nitpick-mcp-stdio: session belongs to a different workspace");
             return ExitCode::FAILURE;
         }
@@ -164,9 +210,14 @@ async fn main() -> ExitCode {
         eprintln!("nitpick-mcp-stdio: missing bearerTokenFile");
         return ExitCode::FAILURE;
     };
-    let path = std::path::Path::new(token_file);
+    let path = Path::new(token_file);
+    // A workspace's session names that workspace's token and no other.
+    let names_its_own_token = root
+        .as_ref()
+        .is_none_or(|root| path == nitpick_mcp::auth::workspace_token_path(root));
     if path.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
-        || path.is_symlink()
+        || !names_its_own_token
+        || !nitpick_mcp::auth::owned_by_this_user(path)
         || !path
             .file_name()
             .and_then(|s| s.to_str())

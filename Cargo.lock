@@ -631,6 +631,7 @@ version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
+ "nitpick-syntax",
  "rusqlite",
  "serde",
  "serde_json",

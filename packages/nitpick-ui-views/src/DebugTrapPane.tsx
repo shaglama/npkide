@@ -1,5 +1,6 @@
-import type { TrapReport } from "@nitpick/protocol";
+import type { TrapFrame, TrapReport } from "@nitpick/protocol";
 import { useState } from "react";
+import { type LiteralBase, NO_LITERAL, literalIn, parseSignedNitpickInt } from "./literals.js";
 
 export interface DebugTrapPaneProps {
   readonly lldbDapAvailable?: boolean;
@@ -10,28 +11,45 @@ export interface DebugTrapPaneProps {
   readonly onJumpToLine?: (line: number) => void;
 }
 
-function toBalancedTernary(num: number): string {
-  if (!Number.isFinite(num) || num === 0) return "0tri";
-  let n = Math.trunc(num);
-  const digits: string[] = [];
-  while (n !== 0) {
-    let rem = ((n % 3) + 3) % 3;
-    n = Math.floor(n / 3);
-    if (rem === 2) {
-      rem = -1;
-      n += 1;
-    }
-    digits.push(rem === 1 ? "1" : rem === -1 ? "T" : "0");
-  }
-  return `${digits.reverse().join("")}tri`;
+/** The rows of the converter: one value as a literal of each base. */
+export function literalRows(value: bigint): readonly (readonly [string, string])[] {
+  const row = (label: string, base: LiteralBase) =>
+    [label, literalIn(value, base) ?? NO_LITERAL] as const;
+  return [
+    row("Decimal", "decimal"),
+    row("Hexadecimal", "hex"),
+    row("Binary", "binary"),
+    row("Octal", "octal"),
+    row("Balanced ternary", "ternary"),
+    row("Balanced nonary", "nonary"),
+  ];
+}
+
+function frameRow(
+  frame: TrapFrame,
+  index: number,
+  onJumpToLine: ((line: number) => void) | undefined,
+) {
+  const line = frame.declaredAtLine;
+  const name = frame.module ? `${frame.module}.${frame.function}` : frame.function;
+  return (
+    <div className="npk-inline-row npk-mono" key={index}>
+      <span className="npk-sub">#{index}</span>
+      {line && onJumpToLine ? (
+        <button type="button" className="npk-link-btn" onClick={() => onJumpToLine(line)}>
+          {name}:{line}
+        </button>
+      ) : <span>{name}</span>}
+    </div>
+  );
 }
 
 export function DebugTrapPane({
   lldbDapAvailable = false, source, tracing, report, onRun, onJumpToLine,
 }: DebugTrapPaneProps) {
   const [decInput, setDecInput] = useState("5");
-  const parsed = Number.parseInt(decInput, 10);
-  const valid = /^[+-]?\d+$/.test(decInput.trim()) && parsed >= -2147483648 && parsed <= 2147483647;
+  // Any literal can go in, in any base: `-6`, `0FFhex`, `1T01t`, `0D4n`.
+  const parsed = parseSignedNitpickInt(decInput.replace(/\s+/g, ""));
 
   return (
     <div className="npk-pane">
@@ -53,20 +71,16 @@ export function DebugTrapPane({
         <div className="npk-section">
           <div className="npk-section-label">Call chain · innermost first</div>
           {report.frames.length === 0 && <p>LLDB stopped without named Nitpick frames.</p>}
-          {report.frames.map((frame, index) => {
-            const line = frame.declaredAtLine;
-            const name = frame.module ? `${frame.module}.${frame.function}` : frame.function;
-            return (
-              <div className="npk-inline-row npk-mono" key={index}>
-                <span className="npk-sub">#{index}</span>
-                {line && onJumpToLine ? (
-                  <button type="button" className="npk-link-btn" onClick={() => onJumpToLine(line)}>
-                    {name}:{line}
-                  </button>
-                ) : <span>{name}</span>}
+          {report.frames.map((frame, index) => frameRow(frame, index, onJumpToLine))}
+          {(report.omittedFrames ?? 0) > 0 && (
+            <>
+              <div className="npk-inline-row npk-sub">
+                … {report.omittedFrames!.toLocaleString("en-US")} more frames …
               </div>
-            );
-          })}
+              {(report.outerFrames ?? []).map((frame, index) =>
+                frameRow(frame, report.frames.length + report.omittedFrames! + index, onJumpToLine))}
+            </>
+          )}
         </div>
       ) : (
         <div className="npk-card">No trap · exit {report.exitStatus}</div>
@@ -79,47 +93,32 @@ export function DebugTrapPane({
       </details>
 
       <div className="npk-section">
-        <div className="npk-section-label">Nitpick literals and balanced ternary</div>
+        <div className="npk-section-label">One value as a literal of every base</div>
         <input
           type="text"
           className="npk-input npk-mono"
-          aria-label="Decimal integer to convert"
+          aria-label="Integer literal to convert"
           value={decInput}
           onChange={(e) => setDecInput(e.target.value)}
-          placeholder="Enter decimal integer (e.g. 5 or -6 or 255)"
+          placeholder="A number in any base, e.g. 19, -6, 0FFhex, 1T01t or 0D4n"
         />
-        {valid ? (
+        {parsed !== null ? (
           <table className="npk-table">
             <tbody>
-              <tr>
-                <td>Decimal</td>
-                <td className="npk-mono">{parsed}i32</td>
-              </tr>
-              <tr>
-                <td>Hex suffix</td>
-                <td className="npk-mono">
-                  {parsed >= 0 ? `0${parsed.toString(16).toUpperCase()}hexu32` : "signed"}
-                </td>
-              </tr>
-              <tr>
-                <td>Binary suffix</td>
-                <td className="npk-mono">
-                  {parsed >= 0 ? `${parsed.toString(2)}binu32` : "signed"}
-                </td>
-              </tr>
-              <tr>
-                <td>Octal suffix</td>
-                <td className="npk-mono">
-                  {parsed >= 0 ? `${parsed.toString(8)}octu32` : "signed"}
-                </td>
-              </tr>
-              <tr>
-                <td>Balanced Ternary</td>
-                <td className="npk-mono">{toBalancedTernary(parsed)}</td>
-              </tr>
+              {literalRows(parsed).map(([label, literal]) => (
+                <tr key={label}>
+                  <td>{label}</td>
+                  <td className="npk-mono">{literal}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
-        ) : <span role="alert">Enter a signed 32-bit decimal integer.</span>}
+        ) : (
+          <span role="alert">
+            Enter an integer literal: digits, then hex, bin, oct, t or n for the base. A literal
+            starts with a digit, so write 0FFhex and 0T10t.
+          </span>
+        )}
       </div>
     </div>
   );

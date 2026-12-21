@@ -251,16 +251,63 @@ def mcp(root: Path) -> None:
             assert init["result"]["protocolVersion"] == "2025-11-25"
             assert len(tools["result"]["tools"]) == 16
             assert ping["result"] == {} and ping["id"] == 3
-            # A copied session pointer must not silently connect to another project.
+            # A copied session pointer must not connect another project: the
+            # bridge goes by the session in the runtime directory, which only
+            # this user can write, and there is none for that workspace.
             other = root / "other"
             (other / ".nitpick").mkdir(parents=True)
             pointer = Path(".nitpick/mcp-endpoint.json")
             (other / pointer).write_bytes((root / pointer).read_bytes())
+            env = {**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)}
             wrong = subprocess.run(
                 [BIN / "nitpick-mcp-stdio", "--workspace", other], input="", text=True,
-                capture_output=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)}, timeout=5,
+                capture_output=True, env=env, timeout=5,
             )
-            assert wrong.returncode == 1 and "different workspace" in wrong.stderr
+            assert wrong.returncode == 1 and "no nitpickd session" in wrong.stderr, wrong
+            # Nor does a pointer a checkout ships decide where the token goes.
+            # This one names the right workspace and a real token file, and an
+            # endpoint of its own; the bridge never reads it, and the request
+            # is answered by the real server.
+            shipped = json.loads((root / pointer).read_text())
+            real = (root / pointer).read_bytes()
+            shipped.pop("unixSocket", None)
+            shipped["httpEndpoint"] = "http://127.0.0.1:9/mcp"
+            (root / pointer).write_text(json.dumps(shipped))
+            still = subprocess.run(
+                [BIN / "nitpick-mcp-stdio", "--workspace", root],
+                input=json.dumps(request("ping", {}, 4)) + "\n",
+                text=True, stdout=subprocess.PIPE, env=env, check=True, timeout=15,
+            )
+            assert json.loads(still.stdout.splitlines()[0]) == {"jsonrpc": "2.0", "id": 4, "result": {}}, still.stdout
+            (root / pointer).write_bytes(real)
+            # A session file in the runtime directory that names another
+            # workspace is refused as well.
+            session_file = next((root / "nitpick").glob("ide-session-*.json"))
+            session = session_file.read_text()
+            session_file.write_text(session.replace(str(root), str(other)))
+            moved = subprocess.run(
+                [BIN / "nitpick-mcp-stdio", "--workspace", root], input="", text=True,
+                capture_output=True, env=env, timeout=5,
+            )
+            assert moved.returncode == 1 and "different workspace" in moved.stderr, moved
+            # Nor does a session that names another workspace's token.
+            session_file.write_text(session.replace("token-", "token-0"))
+            borrowed = subprocess.run(
+                [BIN / "nitpick-mcp-stdio", "--workspace", root], input="", text=True,
+                capture_output=True, env=env, timeout=5,
+            )
+            assert borrowed.returncode == 1 and "invalid token location" in borrowed.stderr, borrowed
+            session_file.write_text(session)
+            # A session file another user made is not the server's, even in a
+            # directory that is private by now. (Giving a file away needs root.)
+            if os.geteuid() == 0:
+                os.chown(session_file, 65534, -1)
+                planted = subprocess.run(
+                    [BIN / "nitpick-mcp-stdio", "--workspace", root], input="", text=True,
+                    capture_output=True, env=env, timeout=5,
+                )
+                assert planted.returncode == 1 and "not written by this user" in planted.stderr, planted
+                os.chown(session_file, 0, -1)
             # A dead daemon must produce a reply carrying the request's id,
             # not silence: hard-kill leaves the session files in place.
             server.kill()

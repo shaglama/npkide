@@ -15,7 +15,7 @@ import "monaco-editor/editor/contrib/tokenization/browser/tokenization.js";
 import "monaco-editor/editor/contrib/format/browser/formatActions.js";
 import "monaco-editor/editor/contrib/codeAction/browser/codeActionContributions.js";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
-import { formatCode, type AnalyzePayload } from "./apiClient.js";
+import { fetchHover, formatCode, type AnalyzePayload } from "./apiClient.js";
 import { ALL_170_KEYWORDS, NITPICK_MONARCH } from "./nitpickMonarch.js";
 
 type Quickfix = AnalyzePayload["quickfixes"][number];
@@ -60,11 +60,13 @@ export function ensureNitpickMonacoRegistered(): void {
   });
   monaco.languages.setLanguageConfiguration("nitpick", {
     comments: { lineComment: "//", blockComment: ["/*", "*/"] },
+    // `<` and `>` are not listed: they are comparisons, and halves of
+    // `->`, `<-`, `=>` and `<=>`, far more often than they enclose a type
+    // argument, and a bracket matcher cannot tell which.
     brackets: [
       ["{", "}"],
       ["[", "]"],
       ["(", ")"],
-      ["<", ">"],
     ],
     autoClosingPairs: [
       { open: "{", close: "}" },
@@ -79,6 +81,22 @@ export function ensureNitpickMonacoRegistered(): void {
     "nitpick",
     NITPICK_MONARCH as monaco.languages.IMonarchLanguage,
   );
+
+  // Resting the pointer on an operator shows its row of the Operator
+  // Reference, on an integer literal its value in every base, and on a
+  // keyword the start of its reference section. The daemon decides from the
+  // token, so a `?!` inside a comment or a string shows nothing.
+  monaco.languages.registerHoverProvider("nitpick", {
+    async provideHover(model, position) {
+      const card = await fetchHover(model.getValue(), position.lineNumber, position.column);
+      if (!card) return null;
+      const { startLine, startCol, endLine, endCol } = card.range;
+      return {
+        range: new monaco.Range(startLine, startCol, endLine, endCol),
+        contents: [{ value: card.markdown }],
+      };
+    },
+  });
 
   // Format Document (Shift+Alt+F) runs the same npkfmt as the toolbar.
   monaco.languages.registerDocumentFormattingEditProvider("nitpick", {

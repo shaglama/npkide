@@ -55,6 +55,101 @@ pub fn runtime_dir() -> PathBuf {
     env::temp_dir().join(format!("nitpick-{uid}"))
 }
 
+/// The user this process runs as, read from the owner of a file it creates.
+/// (The workspace forbids `unsafe`, which calling `geteuid` would need.)
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    tempfile::tempfile()
+        .and_then(|file| file.metadata())
+        .or_else(|_| fs::metadata("/proc/self"))
+        .ok()
+        .map(|meta| meta.uid())
+}
+
+/// Why `dir` cannot hold this user's session files, if it cannot: it must be
+/// a real directory that this user owns and nobody else can write to. When
+/// the user cannot be told, the directory is not trusted.
+fn runtime_dir_fault(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return Some(format!("{} cannot be read", dir.display()));
+    };
+    if !meta.is_dir() {
+        return Some(format!("{} is not a directory", dir.display()));
+    }
+    match current_uid() {
+        None => {
+            return Some(format!(
+                "{} cannot be checked: the user this process runs as is unknown",
+                dir.display()
+            ))
+        }
+        Some(me) if me != meta.uid() => {
+            return Some(format!("{} belongs to another user", dir.display()))
+        }
+        Some(_) => {}
+    }
+    (meta.mode() & 0o022 != 0).then(|| format!("{} can be written by other users", dir.display()))
+}
+
+/// Creates the runtime directory if needed and makes sure it is this user's
+/// alone. Without `XDG_RUNTIME_DIR` it lives in the shared temp directory,
+/// where another user could have made `nitpick-<uid>` first and would then
+/// be able to swap the session, token and socket files written into it.
+pub fn private_runtime_dir() -> ProtoResult<PathBuf> {
+    let dir = runtime_dir();
+    make_private(&dir)?;
+    Ok(dir)
+}
+
+/// Creates `dir` if needed, tightens it if it is this user's, and refuses
+/// it if it then is not a directory that this user alone can write.
+fn make_private(dir: &Path) -> ProtoResult<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to create runtime dir {}: {e}", dir.display()),
+        })?;
+    // An older version, or the desktop session, may have made the directory
+    // with the default mode, and then it is ours to tighten. Whose it is
+    // comes first: changing the mode of a name another user owns would
+    // follow wherever they point that name the moment after it was looked
+    // at. A directory this user owns cannot be swapped by anyone else.
+    let loose_and_ours = fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir() && meta.mode() & 0o077 != 0 && current_uid() == Some(meta.uid())
+    });
+    if loose_and_ours {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    match runtime_dir_fault(dir) {
+        Some(why) => Err(NitpickProtoError::UnsafePath {
+            path: format!("runtime directory {why}"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether `path` is this user's own file, socket or directory, and not a
+/// link. The runtime directory may have been open to others before it was
+/// tightened (an older version made it with whatever mode the umask gave),
+/// and a file planted then would still be in it. What another user made is
+/// still theirs, which is how a client tells it from what the server wrote.
+pub fn owned_by_this_user(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && current_uid() == Some(meta.uid()))
+}
+
+/// Whether the runtime directory can be trusted to hold this user's token:
+/// what a client checks before it reads a token from it or sends one to a
+/// socket inside it.
+pub fn runtime_dir_is_private() -> bool {
+    runtime_dir_fault(&runtime_dir()).is_none()
+}
+
 /// Constant-time comparison of a presented token against the expected one.
 pub fn verify_token_constant_time(presented: Option<&str>, expected_token: &str) -> bool {
     let Some(presented) = presented else {
@@ -81,21 +176,43 @@ fn write_private(path: &Path, data: &str) -> ProtoResult<()> {
     })
 }
 
+/// The eight hex digits that name a workspace's files in the runtime
+/// directory, from the workspace's canonical path.
+fn workspace_tag(workspace_root: &Path) -> String {
+    let mut hash = Sha256::new();
+    hash.update(workspace_root.display().to_string().as_bytes());
+    hex::encode(hash.finalize())[..8].to_owned()
+}
+
+/// Where the server for the workspace at `workspace_root` (its canonical
+/// path) writes its session file. It is in the runtime directory, which
+/// only this user can write. The copy in the workspace's own
+/// `.nitpick/mcp-endpoint.json` is a pointer for people and tools to look
+/// at; a checkout can ship a file of that name, so nothing that carries the
+/// token goes by it.
+pub fn workspace_session_path(workspace_root: &Path) -> PathBuf {
+    runtime_dir().join(format!(
+        "ide-session-{}.json",
+        workspace_tag(workspace_root)
+    ))
+}
+
+/// Where the server for the workspace at `workspace_root` keeps its bearer
+/// token. A session for one workspace names this file and no other, so a
+/// session file cannot hand out another workspace's token.
+pub fn workspace_token_path(workspace_root: &Path) -> PathBuf {
+    runtime_dir().join(format!("token-{}.secret", workspace_tag(workspace_root)))
+}
+
 pub fn write_session_and_token_files(
     workspace_root: &Path,
     http_endpoint: Option<&str>,
     socket: &Path,
     bearer_token: &str,
 ) -> ProtoResult<(PathBuf, PathBuf)> {
-    let rt = runtime_dir();
-    fs::create_dir_all(&rt).map_err(|e| NitpickProtoError::StorageOrIo {
-        detail: format!("failed to create runtime dir {}: {e}", rt.display()),
-    })?;
-    let mut ws_hash = Sha256::new();
-    ws_hash.update(workspace_root.display().to_string().as_bytes());
-    let short_hash = &hex::encode(ws_hash.finalize())[..8];
+    let rt = private_runtime_dir()?;
 
-    let token_path = rt.join(format!("token-{short_hash}.secret"));
+    let token_path = workspace_token_path(workspace_root);
     if rt.is_symlink() || workspace_root.join(".nitpick").is_symlink() {
         return Err(NitpickProtoError::UnsafePath {
             path: "linked session directory".to_owned(),
@@ -115,7 +232,7 @@ pub fn write_session_and_token_files(
     }
     // Per-workspace name first (so two daemons do not overwrite each other),
     // plus the historical shared name for clients that look there.
-    let session_path = rt.join(format!("ide-session-{short_hash}.json"));
+    let session_path = workspace_session_path(workspace_root);
     let body = serde_json::to_string_pretty(&session_json).unwrap_or_default();
     let ws_npk = workspace_root.join(".nitpick");
     fs::create_dir_all(&ws_npk).map_err(|e| NitpickProtoError::StorageOrIo {
@@ -224,4 +341,143 @@ pub fn validate_mcp_header_parity(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_directory_this_user_alone_can_write_holds_session_files() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("nitpick");
+        assert!(runtime_dir_fault(&dir).is_some_and(|why| why.contains("cannot be read")));
+
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(runtime_dir_fault(&dir), None);
+        // Readable by others is fine (the files inside are 0600); writable is not.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(runtime_dir_fault(&dir), None);
+        for mode in [0o777, 0o770, 0o1777, 0o702] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+            assert!(
+                runtime_dir_fault(&dir).is_some_and(|why| why.contains("written by other users")),
+                "{mode:o}"
+            );
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+
+        // A link to a good directory is still refused: whoever made the link
+        // decides where it points tomorrow.
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link)?;
+        assert!(runtime_dir_fault(&link).is_some_and(|why| why.contains("not a directory")));
+        let file = root.path().join("file");
+        fs::write(&file, "")?;
+        assert!(runtime_dir_fault(&file).is_some_and(|why| why.contains("not a directory")));
+
+        // The owner of a new file is this user, whoever that is.
+        assert_eq!(current_uid(), Some(fs::metadata(&dir)?.uid()));
+        // Giving the directory away needs privileges; where the test has
+        // them, a directory that belongs to someone else is refused.
+        let other = fs::metadata(&dir)?.uid().wrapping_add(1);
+        if std::os::unix::fs::chown(&dir, Some(other), None).is_ok() {
+            assert!(runtime_dir_fault(&dir).is_some_and(|why| why.contains("another user")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_is_tightened_only_once_it_is_known_to_be_ours() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir()?;
+        let mode = |path: &Path| fs::symlink_metadata(path).map(|meta| meta.mode() & 0o7777);
+        // A new directory is made private, and so is a loose one of ours.
+        let fresh = root.path().join("a").join("nitpick");
+        assert!(make_private(&fresh).is_ok());
+        assert_eq!(mode(&fresh)?, 0o700);
+        for loose in [0o755, 0o777, 0o770] {
+            fs::set_permissions(&fresh, fs::Permissions::from_mode(loose))?;
+            assert!(make_private(&fresh).is_ok(), "{loose:o}");
+            assert_eq!(mode(&fresh)?, 0o700, "{loose:o}");
+        }
+        // A link is refused, and what it points to keeps its mode: the
+        // mode is not changed through a name that may not be ours.
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(make_private(&link).is_err());
+        assert_eq!(mode(&target)?, 0o755);
+        // Where the test may give a directory away, one that belongs to
+        // someone else is refused and left exactly as it was.
+        let theirs = root.path().join("theirs");
+        fs::create_dir(&theirs)?;
+        fs::set_permissions(&theirs, fs::Permissions::from_mode(0o777))?;
+        let other = fs::metadata(&theirs)?.uid().wrapping_add(1);
+        if std::os::unix::fs::chown(&theirs, Some(other), None).is_ok() {
+            let refused = make_private(&theirs);
+            assert!(
+                format!("{refused:?}").contains("another user"),
+                "{refused:?}"
+            );
+            assert_eq!(mode(&theirs)?, 0o777);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_another_user_made_is_told_apart_by_its_owner() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir()?;
+        let mine = root.path().join("ide-session-0a1b2c3d.json");
+        fs::write(&mine, "{}")?;
+        assert!(owned_by_this_user(&mine));
+        assert!(owned_by_this_user(root.path()));
+        assert!(!owned_by_this_user(&root.path().join("missing")));
+        // A link to a file of ours is not that file: whoever made the link
+        // chose the name it answers to.
+        let link = root.path().join("link.json");
+        std::os::unix::fs::symlink(&mine, &link)?;
+        assert!(!owned_by_this_user(&link));
+        // Where the test may give a file away, it stops being ours.
+        let other = fs::metadata(&mine)?.uid().wrapping_add(1);
+        if std::os::unix::fs::chown(&mine, Some(other), None).is_ok() {
+            assert!(!owned_by_this_user(&mine));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_workspace_has_its_own_session_file_in_the_runtime_directory() {
+        let a = workspace_session_path(Path::new("/home/someone/project-a"));
+        let b = workspace_session_path(Path::new("/home/someone/project-b"));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(runtime_dir().as_path()));
+        let name = a.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        assert!(
+            name.starts_with("ide-session-") && name.ends_with(".json"),
+            "{name}"
+        );
+        assert_eq!(name.len(), "ide-session-".len() + 8 + ".json".len());
+        // Its token file carries the same tag, and no other workspace's.
+        let tag = &name["ide-session-".len()..name.len() - ".json".len()];
+        let token = workspace_token_path(Path::new("/home/someone/project-a"));
+        assert_eq!(
+            token.file_name().and_then(|n| n.to_str()),
+            Some(format!("token-{tag}.secret").as_str())
+        );
+        assert_ne!(
+            token,
+            workspace_token_path(Path::new("/home/someone/project-b"))
+        );
+        // The same workspace always gets the same file.
+        assert_eq!(
+            a,
+            workspace_session_path(Path::new("/home/someone/project-a"))
+        );
+    }
 }

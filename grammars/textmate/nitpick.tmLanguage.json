@@ -2,15 +2,31 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Nitpick",
   "scopeName": "source.nitpick",
-  "fileTypes": ["npk"],
+  "fileTypes": [
+    "npk"
+  ],
   "patterns": [
-    { "include": "#comments" },
-    { "include": "#strings" },
-    { "include": "#numbers" },
-    { "include": "#operators" },
-    { "include": "#keywords" },
-    { "include": "#declarations" },
-    { "include": "#identifiers" }
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#identifiers"
+    }
   ],
   "repository": {
     "comments": {
@@ -33,39 +49,68 @@
           "begin": "`",
           "end": "`",
           "patterns": [
-            { "name": "constant.character.escape.nitpick", "match": "\\\\." },
             {
               "name": "meta.embedded.expression.nitpick",
               "begin": "&\\{",
               "beginCaptures": {
-                "0": { "name": "punctuation.section.embedded.begin.nitpick" }
+                "0": {
+                  "name": "punctuation.section.embedded.begin.nitpick"
+                }
               },
               "end": "\\}",
               "endCaptures": {
-                "0": { "name": "punctuation.section.embedded.end.nitpick" }
+                "0": {
+                  "name": "punctuation.section.embedded.end.nitpick"
+                }
               },
               "patterns": [
-                { "include": "#nested-braces" },
-                { "include": "$self" }
+                {
+                  "include": "#nested-braces"
+                },
+                {
+                  "include": "$self"
+                }
               ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.other.raw.nitpick",
+          "begin": "(?<![A-Za-z0-9_])r\"",
+          "end": "\""
+        },
+        {
+          "name": "string.quoted.triple.nitpick",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.nitpick",
+              "match": "\\\\(?:[nrt\\\\\\\"'0]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
+            },
+            {
+              "match": "\\\\."
             }
           ]
         },
         {
           "name": "string.quoted.double.nitpick",
           "begin": "\"",
-          "end": "\"",
+          "end": "\"|$",
           "patterns": [
-            { "name": "constant.character.escape.nitpick", "match": "\\\\." }
+            {
+              "name": "constant.character.escape.nitpick",
+              "match": "\\\\(?:[nrt\\\\\\\"'0]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
+            },
+            {
+              "name": "invalid.illegal.escape.nitpick",
+              "match": "\\\\."
+            }
           ]
         },
         {
           "name": "string.quoted.single.nitpick",
-          "begin": "'",
-          "end": "'",
-          "patterns": [
-            { "name": "constant.character.escape.nitpick", "match": "\\\\." }
-          ]
+          "match": "'(?:\\\\(?:[nrt\\\\\\\"'0]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})|[^\\\\'])'"
         }
       ]
     },
@@ -73,65 +118,160 @@
       "begin": "\\{",
       "end": "\\}",
       "patterns": [
-        { "include": "#nested-braces" },
-        { "include": "$self" }
+        {
+          "include": "#nested-braces"
+        },
+        {
+          "include": "$self"
+        }
       ]
     },
     "numbers": {
       "patterns": [
         {
-          "name": "invalid.illegal.prefix-number.nitpick",
-          "match": "\\b0[xXbBoO][0-9A-Fa-f_]+\\b"
+          "name": "constant.numeric.float.nitpick",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?(?![0-9A-Za-z_])"
+        },
+        {
+          "name": "invalid.illegal.float-suffix.nitpick",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?[0-9A-Za-z_]+"
         },
         {
           "name": "constant.numeric.hex.nitpick",
-          "match": "\\b[0-9][0-9A-Fa-f_]*hex(?:u8|u16|u32|u64|u128|i8|i16|i32|i64|i128)?\\b"
+          "match": "\\b[0-9][0-9A-Fa-f_]*hex(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?\\b"
         },
         {
           "name": "constant.numeric.binary.nitpick",
-          "match": "\\b[01][01_]*bin(?:u8|u16|u32|u64|i8|i16|i32|i64)?\\b"
+          "match": "\\b[01][01_]*bin(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?\\b"
         },
         {
           "name": "constant.numeric.octal.nitpick",
-          "match": "\\b[0-7][0-7_]*oct(?:u8|u16|u32|u64|i8|i16|i32|i64)?\\b"
+          "match": "\\b[0-7][0-7_]*oct(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?\\b"
         },
         {
           "name": "constant.numeric.ternary.nitpick",
-          "match": "\\b[01T][01T_]*(?:tri|ter|t)\\b"
+          "match": "\\b[01][01Tt_]*(?:tri|ter|t)(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?\\b"
         },
         {
           "name": "constant.numeric.nonary.nitpick",
-          "match": "\\b[0-4A-D][0-4A-D_]*(?:non|n)\\b"
-        },
-        {
-          "name": "constant.numeric.float.nitpick",
-          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)(?:f32|f64|f128|f256|f512|flt32|flt64|flt128|flt256|flt512)?\\b"
+          "match": "\\b[0-4][0-4A-Da-d_]*(?:non|n)(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?\\b"
         },
         {
           "name": "constant.numeric.integer.nitpick",
-          "match": "\\b[0-9][0-9_]*(?:i8|i16|i32|i64|i128|i256|i512|i1024|i2048|i4096|u8|u16|u32|u64|u128|u256|u512|u1024|u2048|u4096|f32|f64|f128|f256|f512)?\\b"
+          "match": "\\b[0-9][0-9_]*(?:(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256))?\\b"
+        },
+        {
+          "name": "invalid.illegal.number.nitpick",
+          "match": "\\b[0-9][0-9A-Za-z_]*"
         }
       ]
     },
     "operators": {
       "patterns": [
-        { "name": "keyword.operator.result.drop.nitpick", "match": "_\\?" },
-        { "name": "keyword.operator.result.raw.nitpick", "match": "_!" },
-        { "name": "keyword.operator.result.discard.nitpick", "match": "_~" },
-        { "name": "keyword.operator.result.relay.nitpick", "match": "_\\^" },
-        { "name": "keyword.operator.borrow.exclusive.nitpick", "match": "\\$\\$m" },
-        { "name": "keyword.operator.borrow.shared.nitpick", "match": "\\$\\$i" },
-        { "name": "keyword.operator.trap.failsafe.nitpick", "match": "!!!|\\?!" },
-        { "name": "keyword.operator.default.nitpick", "match": "\\?\\|" },
-        { "name": "keyword.operator.cast.unchecked.nitpick", "match": "=>!" },
-        { "name": "keyword.operator.cast.widening.nitpick", "match": "=>" },
-        { "name": "keyword.operator.deref.nitpick", "match": "<-" },
-        { "name": "storage.modifier.pointer.fat.nitpick", "match": "->" },
-        { "name": "keyword.operator.address.plain.nitpick", "match": "@" },
-        { "name": "keyword.operator.range.nitpick", "match": "\\.\\.\\.|\\.\\." },
-        { "name": "keyword.operator.comparison.nitpick", "match": "==|!=|<=|>=" },
-        { "name": "keyword.operator.logical.nitpick", "match": "&&|\\|\\|" },
-        { "name": "keyword.operator.assignment.nitpick", "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|=" }
+        {
+          "name": "keyword.operator.result.drop.nitpick",
+          "match": "_\\?"
+        },
+        {
+          "name": "keyword.operator.result.raw.nitpick",
+          "match": "_!"
+        },
+        {
+          "name": "keyword.operator.result.discard.nitpick",
+          "match": "_~"
+        },
+        {
+          "name": "keyword.operator.result.relay.nitpick",
+          "match": "_\\^"
+        },
+        {
+          "name": "keyword.operator.borrow.exclusive.nitpick",
+          "match": "\\$\\$m"
+        },
+        {
+          "name": "keyword.operator.borrow.shared.nitpick",
+          "match": "\\$\\$i"
+        },
+        {
+          "name": "keyword.operator.coalesce.emphatic.nitpick",
+          "match": "\\?\\?!"
+        },
+        {
+          "name": "keyword.operator.trap.failsafe.nitpick",
+          "match": "!!!|\\?!"
+        },
+        {
+          "name": "keyword.operator.coalesce.nitpick",
+          "match": "\\?\\?"
+        },
+        {
+          "name": "keyword.operator.optional-chain.nitpick",
+          "match": "\\?\\."
+        },
+        {
+          "name": "keyword.operator.default.nitpick",
+          "match": "\\?\\|"
+        },
+        {
+          "name": "keyword.operator.comparison.three-way.nitpick",
+          "match": "<=>"
+        },
+        {
+          "name": "keyword.operator.pipe.nitpick",
+          "match": "\\|>|<\\|"
+        },
+        {
+          "name": "keyword.operator.cast.unchecked.nitpick",
+          "match": "=>!"
+        },
+        {
+          "name": "keyword.operator.cast.widening.nitpick",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.deref.nitpick",
+          "match": "<-"
+        },
+        {
+          "name": "storage.modifier.pointer.fat.nitpick",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.address.plain.nitpick",
+          "match": "@"
+        },
+        {
+          "name": "keyword.operator.variadic.nitpick",
+          "match": "\\.\\.\\*"
+        },
+        {
+          "name": "keyword.operator.spread.nitpick",
+          "match": "\\.\\.\\^"
+        },
+        {
+          "name": "keyword.operator.range.nitpick",
+          "match": "\\.\\.\\.|\\.\\."
+        },
+        {
+          "name": "keyword.operator.comparison.nitpick",
+          "match": "==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.logical.nitpick",
+          "match": "&&|\\|\\|"
+        },
+        {
+          "name": "keyword.operator.assignment.wrapping.nitpick",
+          "match": "[-+*]%="
+        },
+        {
+          "name": "keyword.operator.arithmetic.wrapping.nitpick",
+          "match": "[-+*]%"
+        },
+        {
+          "name": "keyword.operator.assignment.nitpick",
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|="
+        }
       ]
     },
     "keywords": {
@@ -179,8 +319,12 @@
         {
           "match": "\\b(func|mod|struct|enum|trait|error):([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
-            "1": { "name": "keyword.declaration.nitpick" },
-            "2": { "name": "entity.name.function.nitpick" }
+            "1": {
+              "name": "keyword.declaration.nitpick"
+            },
+            "2": {
+              "name": "entity.name.function.nitpick"
+            }
           }
         }
       ]
@@ -190,7 +334,9 @@
         {
           "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
           "captures": {
-            "1": { "name": "entity.name.function.call.nitpick" }
+            "1": {
+              "name": "entity.name.function.call.nitpick"
+            }
           }
         }
       ]

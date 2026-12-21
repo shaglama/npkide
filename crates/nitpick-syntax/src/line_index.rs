@@ -62,6 +62,29 @@ impl<'a> LineIndex<'a> {
             u32::try_from(col).unwrap_or(u32::MAX),
         )
     }
+
+    /// The byte offset of a zero-based line and zero-based UTF-16 column,
+    /// the reverse of [`Self::position_utf16`]. A column past the end of its
+    /// line means the end of the line (before its line ending), and a line
+    /// past the end of the file means the end of the file.
+    pub fn offset_utf16(&self, line: u32, col: u32) -> usize {
+        let Some(&start) = self.line_starts.get(line as usize) else {
+            return self.source.len();
+        };
+        let end = self
+            .line_starts
+            .get(line as usize + 1)
+            .map_or(self.source.len(), |next| next - 1);
+        let text = self.source[start..end].trim_end_matches('\r');
+        let mut units = 0u32;
+        for (at, ch) in text.char_indices() {
+            if units >= col {
+                return start + at;
+            }
+            units = units.saturating_add(u32::try_from(ch.len_utf16()).unwrap_or(2));
+        }
+        start + text.len()
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +119,26 @@ mod tests {
         }
         assert_eq!(index.line_col(3), (2, 1));
         assert_eq!(LineIndex::new("").line_col(9), (1, 1));
+    }
+
+    #[test]
+    fn positions_map_back_to_the_offsets_they_came_from() {
+        let src = "a\r\n🌍b\n\nlast";
+        let index = LineIndex::new(src);
+        for offset in (0..=src.len()).filter(|o| src.is_char_boundary(*o)) {
+            // The `\r` of a line ending is not a place a cursor can be before.
+            if src[offset..].starts_with('\n') && src[..offset].ends_with('\r') {
+                continue;
+            }
+            let (line, col) = index.position_utf16(offset);
+            assert_eq!(index.offset_utf16(line, col), offset, "offset {offset}");
+        }
+        // Inside the two units of `🌍` rounds up to the character after it.
+        assert_eq!(index.offset_utf16(1, 1), 3 + "🌍".len());
+        // Past the end of a line or of the file.
+        assert_eq!(index.offset_utf16(0, 99), 1);
+        assert_eq!(index.offset_utf16(3, 99), src.len());
+        assert_eq!(index.offset_utf16(9, 0), src.len());
+        assert_eq!(LineIndex::new("").offset_utf16(0, 0), 0);
     }
 }

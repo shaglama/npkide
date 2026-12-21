@@ -19,8 +19,8 @@ blake3 = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 nitpick-testkit = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true }

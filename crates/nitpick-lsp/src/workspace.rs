@@ -125,6 +125,11 @@ pub struct Published {
     /// The newest run started for each entry file; older runs are discarded.
     newest_run: BTreeMap<String, u64>,
     next_run: u64,
+    /// Entry files with a compiler run in flight.
+    running: BTreeSet<String>,
+    /// Entry files saved again while their run was in flight: one more run
+    /// starts when that one ends, however many saves there were.
+    run_again: BTreeSet<String>,
     /// The last finished compiler bundle per entry file, for requests that
     /// need more than diagnostics (failsafe reachability names its arms).
     bundles: BTreeMap<String, NpkcAnalysisBundle>,
@@ -173,13 +178,74 @@ fn compiler_diagnostic(diag: &CompilerDiagnostic, text: Option<&str>) -> Value {
         .unwrap_or(0)
         .max(diag.range.end_col.saturating_sub(diag.range.start_col))
         .max(1);
+    // LSP severities: 1 error, 2 warning, 3 information, 4 hint. A compiler
+    // note ("declared here") arrives as "info".
+    let severity = match diag.severity.as_str() {
+        "warning" => 2,
+        "info" => 3,
+        "hint" => 4,
+        _ => 1,
+    };
     json!({
-        "source": "npkc", "code": diag.code, "severity": 1, "message": diag.message,
+        "source": "npkc", "code": diag.code, "severity": severity, "message": diag.message,
         "range": {
             "start": {"line": line, "character": start},
             "end": {"line": line, "character": start.saturating_add(word_len)},
         },
     })
+}
+
+impl Published {
+    /// Registers a compiler run for `uri` and returns its number, or `None`
+    /// when one is already in flight for that file. Then the request is
+    /// remembered instead: every save used to start its own compiler, so a
+    /// burst of saves (an editor that saves on every pause) stacked up runs
+    /// that each copy the workspace and can take minutes, all but the last
+    /// thrown away.
+    fn begin_run(&mut self, uri: &str) -> Option<u64> {
+        self.bundles.remove(uri);
+        if !self.running.insert(uri.to_owned()) {
+            self.run_again.insert(uri.to_owned());
+            // The run in flight read text that has been saved over.
+            self.newest_run.remove(uri);
+            return None;
+        }
+        self.next_run += 1;
+        self.newest_run.insert(uri.to_owned(), self.next_run);
+        Some(self.next_run)
+    }
+
+    /// Marks the run for `uri` as ended. `true` when the file was saved
+    /// again while it ran, so one more run is due.
+    fn finish_run(&mut self, uri: &str) -> bool {
+        self.running.remove(uri);
+        self.run_again.remove(uri)
+    }
+}
+
+/// Ends a file's compiler run when the thread doing it unwinds early, and
+/// starts the one more run that is due if the file was saved meanwhile.
+struct RunGuard {
+    shared: SharedWorkspace,
+    out: ClientSink,
+    root: PathBuf,
+    uri: String,
+    ended: bool,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let saved_meanwhile = self.shared.lock().finish_run(&self.uri);
+        if saved_meanwhile {
+            // The save that arrived during the lost run was told a run was
+            // in flight and started none, so nothing else will compile it.
+            self.shared
+                .compile_in_background(&self.out, &self.root, &self.uri);
+        }
+    }
 }
 
 impl SharedWorkspace {
@@ -213,6 +279,10 @@ impl SharedWorkspace {
         } else {
             state.texts.remove(uri);
             state.versions.remove(uri);
+            // A save made while a run was in flight asked for one more run.
+            // Nobody is waiting for it once the document is closed, and its
+            // report would be published for a file that is not open.
+            state.run_again.remove(uri);
         }
         for other in stale.keys().filter(|o| o.as_str() != uri) {
             publish(&state, out, other)?;
@@ -235,10 +305,9 @@ impl SharedWorkspace {
         }
         let (run, unsaved) = {
             let mut state = self.lock();
-            state.next_run += 1;
-            let run = state.next_run;
-            state.newest_run.insert(uri.to_owned(), run);
-            state.bundles.remove(uri);
+            let Some(run) = state.begin_run(uri) else {
+                return;
+            };
             let unsaved: BTreeMap<String, String> = state
                 .texts
                 .iter()
@@ -248,69 +317,97 @@ impl SharedWorkspace {
                 .collect();
             (run, unsaved)
         };
+        // Should the compiler run panic, or its thread never start, the file
+        // must not stay marked as compiling, or it would never be compiled
+        // again. The guard is made here so that both cases end the run, and
+        // the thread is handed the guard itself: its `Drop` is what ends a
+        // run that did not get to its own last lines.
+        let guard = RunGuard {
+            shared: self.clone(),
+            out: out.clone(),
+            root: root.to_path_buf(),
+            uri: uri.to_owned(),
+            ended: false,
+        };
+        // `Builder::spawn` hands back the failure that `thread::spawn` would
+        // panic on; the closure, and the guard in it, is dropped either way.
+        let _ = std::thread::Builder::new()
+            .name("npkc-run".to_owned())
+            .spawn(move || guard.compile(run, &entry_rel, unsaved));
+    }
+}
+
+impl RunGuard {
+    /// Runs the compiler on the entry file and publishes what it says.
+    fn compile(mut self, run: u64, entry_rel: &str, unsaved: BTreeMap<String, String>) {
         let (shared, out, root, uri) = (
-            self.clone(),
-            out.clone(),
-            root.to_path_buf(),
-            uri.to_owned(),
+            self.shared.clone(),
+            self.out.clone(),
+            self.root.clone(),
+            self.uri.clone(),
         );
-        std::thread::spawn(move || {
-            let outcome = super::workspace_config(&root).and_then(|cfg| {
-                let snapshot = ShadowWorkspaceSnapshot {
-                    workspace_root: root.display().to_string(),
-                    unsaved_buffers: unsaved,
-                    extra_picky_no_wildx: cfg.toolchain.extra_picky_no_wildx,
-                };
-                NpkcOracle::new(&entry_rel)
-                    .run_sync(&snapshot, false)
-                    .map_err(|e| e.to_string())
-            });
-            let mut state = shared.lock();
-            if state.newest_run.get(&uri) != Some(&run) {
-                return;
-            }
-            let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-            match outcome {
-                Ok(bundle) => {
-                    for diag in &bundle.diagnostics {
-                        let file = diagnostic_file(&root, &entry_rel, &diag.rel_path);
-                        let target = file
-                            .as_deref()
-                            .map_or_else(|| uri.clone(), path_to_file_uri);
-                        let on_disk;
-                        let text = if let Some(source) = state.texts.get(&target) {
-                            Some(source.as_str())
-                        } else {
-                            on_disk = file.and_then(|path| std::fs::read_to_string(path).ok());
-                            on_disk.as_deref()
-                        };
-                        fresh
-                            .entry(target)
-                            .or_default()
-                            .push(compiler_diagnostic(diag, text));
-                    }
-                    state.bundles.insert(uri.clone(), bundle);
-                }
-                // The compiler stopped without a diagnostic it could place
-                // (a crash, a timeout): say so at the top of the file.
-                Err(e) => {
-                    state.bundles.remove(&uri);
-                    fresh.entry(uri.clone()).or_default().push(json!({
-                        "source": "npkc", "code": "nitpickd", "severity": 2,
-                        "message": format!("the compiler run did not finish: {e}"),
-                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
-                    }));
-                }
-            }
-            let mut touched: BTreeSet<String> = fresh.keys().cloned().collect();
-            if let Some(old) = state.reports.insert(uri.clone(), fresh) {
-                touched.extend(old.into_keys());
-            }
-            touched.insert(uri);
-            for target in &touched {
-                let _ = publish(&state, &out, target);
-            }
+        let outcome = super::workspace_config(&root).and_then(|cfg| {
+            let snapshot = ShadowWorkspaceSnapshot {
+                workspace_root: root.display().to_string(),
+                unsaved_buffers: unsaved,
+                extra_picky_no_wildx: cfg.toolchain.extra_picky_no_wildx,
+            };
+            NpkcOracle::new(entry_rel)
+                .run_sync(&snapshot, false)
+                .map_err(|e| e.to_string())
         });
+        let mut state = shared.lock();
+        self.ended = true;
+        if state.finish_run(&uri) {
+            // Saved again meanwhile: this result is about older text.
+            drop(state);
+            shared.compile_in_background(&out, &root, &uri);
+            return;
+        }
+        if state.newest_run.get(&uri) != Some(&run) {
+            return;
+        }
+        let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        match outcome {
+            Ok(bundle) => {
+                for diag in &bundle.diagnostics {
+                    let file = diagnostic_file(&root, entry_rel, &diag.rel_path);
+                    let target = file
+                        .as_deref()
+                        .map_or_else(|| uri.clone(), path_to_file_uri);
+                    let on_disk;
+                    let text = if let Some(source) = state.texts.get(&target) {
+                        Some(source.as_str())
+                    } else {
+                        on_disk = file.and_then(|path| std::fs::read_to_string(path).ok());
+                        on_disk.as_deref()
+                    };
+                    fresh
+                        .entry(target)
+                        .or_default()
+                        .push(compiler_diagnostic(diag, text));
+                }
+                state.bundles.insert(uri.clone(), bundle);
+            }
+            // The compiler stopped without a diagnostic it could place
+            // (a crash, a timeout): say so at the top of the file.
+            Err(e) => {
+                state.bundles.remove(&uri);
+                fresh.entry(uri.clone()).or_default().push(json!({
+                    "source": "npkc", "code": "nitpickd", "severity": 2,
+                    "message": format!("the compiler run did not finish: {e}"),
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                }));
+            }
+        }
+        let mut touched: BTreeSet<String> = fresh.keys().cloned().collect();
+        if let Some(old) = state.reports.insert(uri.clone(), fresh) {
+            touched.extend(old.into_keys());
+        }
+        touched.insert(uri);
+        for target in &touched {
+            let _ = publish(&state, &out, target);
+        }
     }
 }
 
@@ -377,6 +474,118 @@ mod tests {
             json!([{"message": "shared error"}])
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_lost_run_frees_its_file_and_starts_the_run_that_was_waiting(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = SharedWorkspace::default();
+        let client = ClientSink::new(|_| Ok(()));
+        let lost = |root: &Path, uri: &str| RunGuard {
+            shared: workspace.clone(),
+            out: client.clone(),
+            root: root.to_path_buf(),
+            uri: uri.to_owned(),
+            ended: false,
+        };
+        // A file outside the workspace root can never be compiled, so the
+        // run that was waiting has nothing to start; the file is still freed.
+        let outside = "file:///elsewhere/a.npk";
+        {
+            let mut state = workspace.lock();
+            assert!(state.begin_run(outside).is_some());
+            assert_eq!(state.begin_run(outside), None);
+        }
+        drop(lost(Path::new("/ws"), outside));
+        {
+            let mut state = workspace.lock();
+            assert!(!state.running.contains(outside) && !state.run_again.contains(outside));
+            assert!(state.begin_run(outside).is_some());
+        }
+        // A run that ended as it should leaves everything to its own thread.
+        let mut ended = lost(Path::new("/ws"), outside);
+        ended.ended = true;
+        drop(ended);
+        assert!(workspace.lock().running.contains(outside));
+
+        // With a compiler, the save that arrived during the lost run gets
+        // its run: before, it was told one was in flight and then forgotten.
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let file = root.join("main.npk");
+        std::fs::write(
+            &file,
+            "mod:main;\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit 0i32;\n};\n\nfunc:failsafe = int32(Error:e) {\n    exit 99i32;\n};\n",
+        )?;
+        let uri = path_to_file_uri(&file);
+        {
+            let mut state = workspace.lock();
+            assert!(state.begin_run(&uri).is_some());
+            assert_eq!(state.begin_run(&uri), None);
+        }
+        drop(lost(&root, &uri));
+        let started = std::time::Instant::now();
+        while workspace.bundle_for(&uri).is_none() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the waiting run never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let state = workspace.lock();
+        assert!(!state.running.contains(&uri) && !state.run_again.contains(&uri));
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_document_cancels_the_run_that_was_waiting_for_it() -> Result<(), String> {
+        let workspace = SharedWorkspace::default();
+        let client = ClientSink::new(|_| Ok(()));
+        let uri = "file:///ws/main.npk";
+        workspace.document_changed(&client, uri, Some("mod:main;"), Some(json!(1)))?;
+        {
+            let mut state = workspace.lock();
+            // Opened, then saved while the first run was still going.
+            assert!(state.begin_run(uri).is_some());
+            assert_eq!(state.begin_run(uri), None);
+            assert!(state.run_again.contains(uri));
+        }
+        workspace.document_changed(&client, uri, None, None)?;
+        let mut state = workspace.lock();
+        // The run in flight ends with nothing due after it, and what it
+        // found is not the newest word on anything.
+        assert!(!state.finish_run(uri));
+        assert!(!state.newest_run.contains_key(uri));
+        assert!(!state.reports.contains_key(uri));
+        Ok(())
+    }
+
+    #[test]
+    fn one_compiler_run_per_file_at_a_time_and_one_more_for_any_saves_meanwhile() {
+        let mut state = Published::default();
+        let (a, b) = ("file:///a.npk", "file:///b.npk");
+        // The first save starts a run; another file's save starts its own.
+        let first = state.begin_run(a);
+        assert!(first.is_some());
+        assert!(state.begin_run(b).is_some());
+        assert_eq!(state.newest_run.get(a).copied(), first);
+        // Three more saves of `a` while it compiles start nothing, and the
+        // run in flight is no longer the newest word on `a`.
+        for _ in 0..3 {
+            assert_eq!(state.begin_run(a), None);
+        }
+        assert!(!state.newest_run.contains_key(a));
+        // When the run ends, exactly one more is due, and it can start.
+        assert!(state.finish_run(a));
+        let second = state.begin_run(a);
+        assert!(second > first);
+        // That one ends with nothing waiting.
+        assert!(!state.finish_run(a));
+        assert!(!state.finish_run(b));
+        assert!(state.running.is_empty() && state.run_again.is_empty());
     }
 
     #[test]

@@ -4,11 +4,16 @@
 //! end in `exit <literal>`. When the status a run ended with is written by one
 //! arm and by nothing else in the program, the run ended in that arm. This is
 //! a reading of the source, like the other source views: it names an arm only
-//! when no other `exit` could have produced the same status.
+//! when no other `exit` could have produced the same status. One repetition
+//! is expected and allowed: the `exit` that closes `failsafe` after its pick
+//! usually writes the `(*)` arm's status again, and that status still means
+//! the catch-all.
 
 use std::collections::BTreeSet;
 
-use nitpick_syntax::{declared_func_name, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind};
+use nitpick_syntax::{
+    declared_func_name, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind, SyntaxNode,
+};
 
 /// One arm of the `failsafe` pick, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +36,10 @@ pub struct ExitMap {
     other_statuses: BTreeSet<u8>,
     /// Whether such an exit takes a computed value, which could be any status.
     other_computed: bool,
+    /// Statuses written in `failsafe` after its `pick`, where a run arrives
+    /// when the arm it took did not exit. By convention this repeats the
+    /// `(*)` arm's status, and then it still means "no named arm".
+    after_pick_statuses: BTreeSet<u8>,
     /// Whether the file declares `main` or `failsafe`, as only a program's root does.
     pub is_program_root: bool,
 }
@@ -46,26 +55,10 @@ fn status_of(value: i128) -> u8 {
     u8::try_from(value.rem_euclid(256)).unwrap_or(u8::MAX)
 }
 
-/// The value of an integer literal such as `97i32`, `1_000u16` or `0FFhexu8`.
+/// The value of an integer literal such as `97i32`, `1_000u16`, `0FFhexu8`
+/// or `10t`, as the compiler reads it.
 fn int_literal_value(text: &str) -> Option<i128> {
-    let body = text.replace('_', "");
-    let digits_end = body
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(body.len());
-    let body = &body[..digits_end];
-    // Drop the type suffix (`i32`, `u8`, ...), then read the base suffix.
-    let unsuffixed = [
-        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
-    ]
-    .iter()
-    .find_map(|suffix| body.strip_suffix(suffix))
-    .unwrap_or(body);
-    for (suffix, radix) in [("hex", 16), ("oct", 8), ("bin", 2)] {
-        if let Some(digits) = unsuffixed.strip_suffix(suffix) {
-            return i128::from_str_radix(digits, radix).ok();
-        }
-    }
-    unsuffixed.parse().ok()
+    nitpick_syntax::int_literal(text).map(|literal| i128::from(literal.value))
 }
 
 /// Reads the value after an `exit` or `pass` keyword at `code[at]`.
@@ -90,6 +83,16 @@ fn exit_value(code: &[&LexToken<'_>], at: usize) -> ExitValue {
 }
 
 impl ExitMap {
+    /// Whether an `exit` literal anywhere in the file writes `status`.
+    pub fn writes_status(&self, status: u8) -> bool {
+        self.other_statuses.contains(&status)
+            || self.after_pick_statuses.contains(&status)
+            || self
+                .arms
+                .iter()
+                .any(|arm| arm.exit_statuses.contains(&status))
+    }
+
     /// Reads one source file: its `failsafe` arms, if it defines `failsafe`,
     /// and every other `exit`.
     pub fn read(source: &str) -> Self {
@@ -98,6 +101,8 @@ impl ExitMap {
         let lines = LineIndex::new(source);
         let mut failsafe_range = None;
         let mut main_range = None;
+        let mut arm_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut pick_end: Option<usize> = None;
         for node in root.children() {
             if node.kind() != SyntaxKind::FuncDecl {
                 continue;
@@ -107,11 +112,12 @@ impl ExitMap {
             match declared_func_name(&node.text().to_string()).as_deref() {
                 Some("failsafe") => {
                     failsafe_range = Some(span);
-                    for arm in node
-                        .descendants()
-                        .filter(|n| n.kind() == SyntaxKind::PickArm)
-                    {
-                        let start = usize::from(arm.text_range().start());
+                    pick_end =
+                        failsafe_pick(&node).map(|pick| usize::from(pick.text_range().end()));
+                    for arm in error_pick_arms(&node) {
+                        let range = arm.text_range();
+                        let start = usize::from(range.start());
+                        arm_ranges.push(start..usize::from(range.end()));
                         map.arms
                             .push(read_arm(&arm.text().to_string(), lines.line(start)));
                     }
@@ -131,11 +137,24 @@ impl ExitMap {
             let at = usize::try_from(tok.start).unwrap_or(usize::MAX);
             let ends_process = tok.kind == SyntaxKind::Keyword
                 && (tok.text == "exit" || (tok.text == "pass" && within(&main_range, at)));
-            // Exits inside an arm were read with the arm; the rest of
-            // `failsafe` runs only when no arm exited, so it names no error.
-            if !ends_process || within(&failsafe_range, at) {
+            if !ends_process {
                 continue;
             }
+            if arm_ranges.iter().any(|arm| arm.contains(&at)) {
+                // Read with its arm.
+                continue;
+            }
+            let after_pick = within(&failsafe_range, at) && pick_end.is_some_and(|end| at >= end);
+            if let (true, ExitValue::Literal(status)) = (after_pick, exit_value(&code, idx)) {
+                // The lines after the pick run when the arm taken did not
+                // exit. See `arm_for_status` for what that says of an arm.
+                map.after_pick_statuses.insert(status);
+                continue;
+            }
+            // Everything else can end a run whatever the error was: `main`,
+            // a library function, and in `failsafe` itself an `exit` in
+            // front of the pick, in a `pick` that is not the error's, or
+            // one after the pick whose value is computed.
             match exit_value(&code, idx) {
                 ExitValue::Literal(status) => {
                     map.other_statuses.insert(status);
@@ -180,8 +199,51 @@ impl ExitMap {
         if arm.wildcard {
             return Some("*".to_owned());
         }
+        // A named arm shares its status with the lines after the pick: the
+        // run may have gone through another arm that did not exit.
+        if self.after_pick_statuses.contains(&status) {
+            return None;
+        }
         (!arm.names.is_empty()).then(|| arm.names.join(", "))
     }
+}
+
+/// The `pick` of `failsafe` whose arms name the errors, found by the
+/// compiler's own rule (`failsafe_pick_in` in its reach analysis): the last
+/// `pick` statement written directly in the function's body, or in a bare
+/// `{ ... }` block there. A `pick` inside a conditional, a loop, a `defer`
+/// or another pick's arm belongs to that statement and is not the one, so
+/// its patterns are not errors `failsafe` names, and a new arm does not
+/// belong in it.
+pub(crate) fn failsafe_pick(func: &SyntaxNode) -> Option<SyntaxNode> {
+    fn last_pick_in(block: &SyntaxNode) -> Option<SyntaxNode> {
+        let mut found = None;
+        for statement in block.children() {
+            match statement.kind() {
+                SyntaxKind::PickStmt => found = Some(statement),
+                SyntaxKind::Block => {
+                    if let Some(inner) = last_pick_in(&statement) {
+                        found = Some(inner);
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+    let body = func
+        .children()
+        .find(|node| node.kind() == SyntaxKind::Block)?;
+    last_pick_in(&body)
+}
+
+/// The arms of [`failsafe_pick`], in the order they are written.
+pub(crate) fn error_pick_arms(func: &SyntaxNode) -> Vec<SyntaxNode> {
+    failsafe_pick(func).map_or_else(Vec::new, |pick| {
+        pick.children()
+            .filter(|node| node.kind() == SyntaxKind::PickArm)
+            .collect()
+    })
 }
 
 /// Reads one `pick` arm: the names between its parentheses and its exits.

@@ -174,36 +174,58 @@ export const ALL_170_KEYWORDS = [
   "assert_static",
 ];
 
-const INT_SUFFIX = "[iu](?:8|16|32|64|128|256|512|1024|2048|4096)";
-const FLOAT_SUFFIX = "(?:f|flt)(?:32|64|128|256|512)";
+// The suffixes a literal may end in, as the compiler's `num_width.npk` lists
+// them. `flt64` and its kin are type names, not suffixes: `3.5flt64` is refused.
+const TYPE_SUFFIX =
+  "(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128)|tbb(?:8|16|32|64|128|256)|tfp(?:32|64|128|256)|char(?:8|16|32)|dim256)";
 
+// One escape sequence: `\n \r \t \\ \" \' \0 \xHH \u{H…}`.
+const ESCAPE = String.raw`\\(?:[nrt\\"'0]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\})`;
+
+// These rules follow the compiler's lexer (see crates/nitpick-syntax, which is
+// checked against it token by token). A literal begins with a decimal digit
+// whatever its base, a float needs a digit on each side of its point, a raw
+// string and a template have no escapes, and a block string runs to the first
+// `"""`.
 export const NITPICK_MONARCH = {
   keywords: ALL_170_KEYWORDS,
   tokenizer: {
     root: [
       [/\/\/.*$/, "comment"],
       [/\/\*/, "comment", "@blockComment"],
-      [/\b0[xXbBoO][0-9A-Fa-f_]+\b/, "invalid"],
-      [/\b[0-9][0-9A-Fa-f_]*hex(?:u8|u16|u32|u64|u128|i8|i16|i32|i64|i128)?\b/, "number.hex"],
-      [/\b[01][01_]*bin(?:u8|u16|u32|u64|i8|i16|i32|i64)?\b/, "number.binary"],
-      [/\b[0-7][0-7_]*oct(?:u8|u16|u32|u64|i8|i16|i32|i64)?\b/, "number.octal"],
-      [/\b[01T][01T_]*(?:tri|ter|t)\b/, "number.ternary"],
-      [/\b[0-4A-D][0-4A-D_]*(?:non|n)\b/, "number.nonary"],
-      // A decimal number, with an optional fraction and a signed exponent
-      // (`4.9e-201f64`), then an optional width suffix.
+      // `digits . digits`, an exponent only when its digit is there, then a
+      // suffix. A tail that is no suffix (`1.5f512`) is a mistake.
       [
         new RegExp(
-          `\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?(?:${INT_SUFFIX}|${FLOAT_SUFFIX})?\\b`,
+          `\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?(?:${TYPE_SUFFIX})?(?![0-9A-Za-z_])`,
         ),
-        "number",
+        "number.float",
       ],
+      [/\b[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?[0-9A-Za-z_]+/, "invalid"],
+      // Integers, by base suffix. The first character is always a digit:
+      // `T10tri` and `Bn` are names.
+      [new RegExp(`\\b[0-9][0-9A-Fa-f_]*hex(?:${TYPE_SUFFIX})?\\b`), "number.hex"],
+      [new RegExp(`\\b[01][01_]*bin(?:${TYPE_SUFFIX})?\\b`), "number.binary"],
+      [new RegExp(`\\b[0-7][0-7_]*oct(?:${TYPE_SUFFIX})?\\b`), "number.octal"],
+      [new RegExp(`\\b[01][01Tt_]*(?:tri|ter|t)(?:${TYPE_SUFFIX})?\\b`), "number.ternary"],
+      [new RegExp(`\\b[0-4][0-4A-Da-d_]*(?:non|n)(?:${TYPE_SUFFIX})?\\b`), "number.nonary"],
+      [new RegExp(`\\b[0-9][0-9_]*(?:${TYPE_SUFFIX})?\\b`), "number"],
+      // Any other run that begins with a digit is a literal the compiler
+      // refuses: a C prefix (`0xFF`), a digit its base lacks, an unknown suffix.
+      [/\b[0-9][0-9A-Za-z_]*/, "invalid"],
       [/_\?|_!|_~|_\^/, "operator.result"],
       [/\$\$m|\$\$i/, "operator.borrow"],
-      [/!!!|\?!/, "operator.trap"],
-      [/=>!|=>|\?\||<-|->/, "operator"],
+      [/!!!|\?\?!|\?!/, "operator.trap"],
+      [/=>!|=>|\?\||\?\?|\?\.|<-|->/, "operator"],
+      [/[-+*]%=?|<=>|\|>|<\||\.\.[*^]|\.\.\.?/, "operator"],
       [/`/, "string.template", "@templateString"],
-      [/'(\\.|[^'\\])'/, "string"],
-      [/"([^"\\]|\\.)*"/, "string"],
+      [new RegExp(`'(?:${ESCAPE}|[^\\\\'])'`), "string"],
+      // `r"…"` only where a token starts: `bar"x"` is a name and a string.
+      [/(?<![A-Za-z0-9_])r"/, "string.raw", "@rawString"],
+      [/"""/, "string.block", "@blockString"],
+      [/"(?:[^"\\]|\\.)*"/, "string"],
+      // A string the line ends before closing.
+      [/"(?:[^"\\]|\\.)*$/, "string.invalid"],
       [
         /[A-Za-z_][A-Za-z0-9_]*/,
         {
@@ -220,11 +242,24 @@ export const NITPICK_MONARCH = {
       [/\*\//, "comment", "@pop"],
       [/[/*]/, "comment"],
     ],
+    // No escapes, and it may run over several lines.
+    rawString: [
+      [/[^"]+/, "string.raw"],
+      [/"/, "string.raw", "@pop"],
+    ],
+    // Ends at the first `"""`; a backslash takes the next character with it.
+    blockString: [
+      [/"""/, "string.block", "@pop"],
+      [/\\./, "string.block"],
+      [/[^"\\]+/, "string.block"],
+      [/["\\]/, "string.block"],
+    ],
+    // A template has no escapes: a backslash is text, and the next backtick
+    // ends it.
     templateString: [
-      [/\\./, "string.template"],
       [/&\{/, { token: "delimiter.bracket", next: "@interpolation" }],
       [/`/, "string.template", "@pop"],
-      [/[^&`\\]+/, "string.template"],
+      [/[^&`]+/, "string.template"],
       [/&/, "string.template"],
     ],
     // Code inside `&{ ... }`. A nested `{` opens another level so the `}`

@@ -1,19 +1,16 @@
 import type { LimitInferenceResponse } from "@nitpick/protocol";
 import { useState } from "react";
+import { parseSignedNitpickInt } from "./literals.js";
 
 export interface LimitStudioPaneProps {
   readonly data: LimitInferenceResponse;
   readonly onJumpToLine?: (line: number) => void;
 }
 
+/** A number as a rule or a sample writes it: a Nitpick integer literal in
+ *  any base, with an optional minus sign. */
 export function parseSimpleLiteral(raw: string): bigint | null {
-  const s = raw.trim().replace(/_/g, "");
-  const literal = s.replace(/[iu](8|16|32|64|128|256|512|1024|2048|4096)$/, "");
-  if (/^-?\d+$/.test(literal)) return BigInt(literal);
-  if (/^\d[\da-fA-F]*hex$/.test(literal)) return BigInt("0x" + literal.slice(0, -3));
-  if (/^[01]+bin$/.test(literal)) return BigInt("0b" + literal.slice(0, -3));
-  if (/^[0-7]+oct$/.test(literal)) return BigInt("0o" + literal.slice(0, -3));
-  return null;
+  return parseSignedNitpickInt(raw.replace(/\s+/g, ""));
 }
 
 export function evalClause(
@@ -38,7 +35,8 @@ export function evalClause(
     const k = parseSimpleLiteral(mod[1]);
     const r = parseSimpleLiteral(mod[3]);
     if (k === null || r === null || k === 0n) return null;
-    const rem = ((val % k) + k) % k;
+    // Nitpick's `%` keeps the dividend's sign, as BigInt's does: -7 % 2 is -1.
+    const rem = val % k;
     return mod[2] === "==" ? rem === r : rem !== r;
   }
   const match = /^\s*\$\s*(>=|<=|==|!=|>|<)\s*(\S+)\s*$/.exec(clause);

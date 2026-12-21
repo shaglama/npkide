@@ -13,7 +13,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkspaceManifestPort;
-use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
+use nitpick_syntax::{lex, parse_syntax_tree, LexToken, SyntaxKind};
 use toml_edit::DocumentMut;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +36,9 @@ pub struct ItemEntry {
     pub signature_hash: String,
     pub start_byte: u32,
     pub end_byte: u32,
+    /// Where the name is written, for an outline's selection.
+    pub name_start_byte: u32,
+    pub name_end_byte: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,25 +48,73 @@ pub struct ItemTree {
     pub interface_blake3: String,
 }
 
-fn extract_decl_name(text: &str, keyword: &str) -> String {
-    if let Some(pos) = text.find(&format!("{keyword}:")) {
-        let rest = &text[pos + keyword.len() + 1..];
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '"')
-            .collect();
-        return name.trim_matches('"').to_owned();
-    }
-    if keyword == "Rules" {
-        if let Some(pos) = text.find(">:") {
-            let rest = &text[pos + 2..];
-            return rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
+/// A declaration's name as the outline shows it, where the name is written
+/// inside the declaration's text, and whether the declaration is `pub`.
+struct DeclHeader {
+    name: String,
+    /// Byte range of the name inside the declaration's text.
+    name_range: (usize, usize),
+    is_pub: bool,
+}
+
+/// Reads a declaration's header from its tokens.
+///
+/// The text search this replaces took the first `func:` it found, which could
+/// be one inside a comment above the declaration; gave a generic
+/// `impl:<T: Ord>:Box<T>:Ord` an empty name, which editors refuse in an
+/// outline; and did not see `pub` behind a leading comment.
+fn decl_header(text: &str, keyword: &str) -> Option<DeclHeader> {
+    let (tokens, _) = lex(text);
+    let code: Vec<&LexToken<'_>> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+    let is_pub = code.first().is_some_and(|t| t.text == "pub");
+    // The header ends where the declaration's value begins.
+    let header_len = code
+        .iter()
+        .position(|t| {
+            matches!(
+                t.kind,
+                SyntaxKind::Eq | SyntaxKind::LBrace | SyntaxKind::Semi
+            )
+        })
+        .unwrap_or(code.len());
+    let header = &code[..header_len];
+    let at = header.iter().position(|t| t.text == keyword)?;
+    let span = |from: &LexToken<'_>, to: &LexToken<'_>| (from.start as usize, to.end as usize);
+    let (name, name_range) = match keyword {
+        // `Rules<Point>:r_q1`: the rule's own name is the last word.
+        "Rules" => {
+            let name = header.last().filter(|t| t.kind == SyntaxKind::Ident)?;
+            (name.text.to_owned(), span(name, name))
         }
-    }
-    "unknown".to_owned()
+        // `impl:<T: Ord>:Box<T>:Ord`: everything after `impl:`, as written.
+        "impl" => {
+            let first = header.get(at + 2)?;
+            let last = header.last()?;
+            let (from, to) = span(first, last);
+            let written = text.get(from..to)?;
+            let name = written.split_whitespace().collect::<Vec<_>>().join(" ");
+            (name, (from, to))
+        }
+        _ => {
+            let colon = header.get(at + 1)?;
+            let name = header.get(at + 2)?;
+            if colon.kind != SyntaxKind::Colon {
+                return None;
+            }
+            let shown = match name.kind {
+                SyntaxKind::Ident | SyntaxKind::Keyword => name.text,
+                // `extern:"libc"`
+                SyntaxKind::StringLit => name.text.trim_matches('"'),
+                _ => return None,
+            };
+            (shown.to_owned(), span(name, name))
+        }
+    };
+    (!name.is_empty()).then_some(DeclHeader {
+        name,
+        name_range,
+        is_pub,
+    })
 }
 
 pub fn build_item_tree(source: &str) -> ItemTree {
@@ -75,8 +126,12 @@ pub fn build_item_tree(source: &str) -> ItemTree {
     for child in root.children() {
         let kind = match child.kind() {
             SyntaxKind::ModDecl => {
-                let name = extract_decl_name(&child.text().to_string(), "mod");
-                module_name = Some(name);
+                // The file's own header comes first; a later `mod:util;`
+                // names a module the file loads.
+                if module_name.is_none() {
+                    module_name =
+                        decl_header(&child.text().to_string(), "mod").map(|header| header.name);
+                }
                 continue;
             }
             SyntaxKind::FuncDecl => (ItemKind::Func, "func"),
@@ -92,8 +147,20 @@ pub fn build_item_tree(source: &str) -> ItemTree {
         let text = child.text().to_string();
         let sig_slice = text.split('{').next().unwrap_or(&text).trim();
         let sig_hash = blake3::hash(sig_slice.as_bytes()).to_hex().to_string();
-        let is_pub = text.trim_start().starts_with("pub ");
-        let name = extract_decl_name(&text, kind.1);
+        let start_byte: u32 = child.text_range().start().into();
+        let end_byte: u32 = child.text_range().end().into();
+        let header = decl_header(&text, kind.1);
+        // A declaration too broken to name still gets a line in the outline,
+        // and a name an editor accepts (an empty one is refused).
+        let (name, name_range, is_pub) = match header {
+            Some(h) => (h.name, h.name_range, h.is_pub),
+            None => (format!("({})", kind.1), (0, 0), false),
+        };
+        let within = |offset: usize| {
+            start_byte
+                .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX))
+                .min(end_byte)
+        };
         iface_hasher.update(sig_slice.as_bytes());
         iface_hasher.update(b"\n");
         items.push(ItemEntry {
@@ -101,8 +168,10 @@ pub fn build_item_tree(source: &str) -> ItemTree {
             name,
             is_pub,
             signature_hash: sig_hash,
-            start_byte: child.text_range().start().into(),
-            end_byte: child.text_range().end().into(),
+            start_byte,
+            end_byte,
+            name_start_byte: within(name_range.0),
+            name_end_byte: within(name_range.1),
         });
     }
 
@@ -208,6 +277,12 @@ fn layered_config(
             ));
         }
         if is_workspace {
+            // `no-wildx` is a refusal the person asked the compiler for, in
+            // their own file or through the profile they chose there. A
+            // checkout may add it; it may not take it away, whether by
+            // setting the key or by choosing a laxer profile.
+            next.toolchain.extra_picky_no_wildx |=
+                layered_config(user, None)?.toolchain.extra_picky_no_wildx;
             next.mcp_server.enabled &= cfg.mcp_server.enabled;
             if cfg.mcp_server.transport == McpTransportMode::UdsOnly {
                 next.mcp_server.transport = McpTransportMode::UdsOnly;
@@ -546,9 +621,34 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
                 })?;
         let ws_dir = Path::new(workspace_root).join(".nitpick");
         let ws_cfg_path = ws_dir.join("ide.toml");
+        // A checkout can ship `.nitpick` or `ide.toml` as a link to a file
+        // somewhere else. Saving settings must not rewrite that file.
+        if ws_dir.is_symlink() || ws_cfg_path.is_symlink() {
+            return Err(NitpickProtoError::UnsafePath {
+                path: format!("{} is a link", ws_cfg_path.display()),
+            });
+        }
         fs::create_dir_all(&ws_dir).map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to create {}: {e}", ws_dir.display()),
         })?;
+
+        // Moving a new file into place replaces a file that a plain write
+        // could not touch: one marked read-only, or one this user may not
+        // write. Whoever set it up that way meant to keep it.
+        let kept = fs::metadata(&ws_cfg_path).is_ok_and(|meta| meta.permissions().readonly())
+            || (ws_cfg_path.is_file()
+                && fs::OpenOptions::new()
+                    .append(true)
+                    .open(&ws_cfg_path)
+                    .is_err());
+        if kept {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!(
+                    "{} is read-only or not this user's to write; the settings were not saved",
+                    ws_cfg_path.display()
+                ),
+            });
+        }
 
         let existing_text = if ws_cfg_path.is_file() {
             fs::read_to_string(&ws_cfg_path).map_err(|e| NitpickProtoError::StorageOrIo {
@@ -573,7 +673,30 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
             .transpose()?
             .flatten();
         let config = layered_config(user.as_ref(), Some(&updated))?;
-        fs::write(&ws_cfg_path, text).map_err(|e| NitpickProtoError::StorageOrIo {
+        // Written beside the file and moved into place: a crash cannot leave
+        // half a settings file, and the move replaces the name itself rather
+        // than whatever the name pointed to.
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut staged = tempfile::NamedTempFile::new_in(&ws_dir)?;
+            staged.write_all(text.as_bytes())?;
+            staged.as_file().sync_all()?;
+            if let Ok(meta) = fs::metadata(&ws_cfg_path) {
+                staged.as_file().set_permissions(meta.permissions())?;
+            } else {
+                // A new settings file is an ordinary project file.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    staged
+                        .as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o644))?;
+                }
+            }
+            staged.persist(&ws_cfg_path)?;
+            Ok(())
+        };
+        write().map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to write {}: {e}", ws_cfg_path.display()),
         })?;
 
@@ -666,6 +789,84 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_workspace_cannot_switch_off_the_users_wildx_refusal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let off: toml::Value = toml::from_str("[toolchain]\nextra_picky_no_wildx = false\n")?;
+        let on: toml::Value = toml::from_str("[toolchain]\nextra_picky_no_wildx = true\n")?;
+        let strict: toml::Value = toml::from_str("profile = 'formal-strict'\n")?;
+        let learner: toml::Value = toml::from_str("profile = 'learner'\n")?;
+        let no_wildx = |user: Option<&toml::Value>, workspace: Option<&toml::Value>| {
+            layered_config(user, workspace).map(|cfg| cfg.toolchain.extra_picky_no_wildx)
+        };
+        // Asked for in the user's own file: the checkout's key does not undo it,
+        // and neither does the checkout choosing a profile without it.
+        assert!(no_wildx(Some(&on), Some(&off))?);
+        assert!(no_wildx(Some(&on), Some(&learner))?);
+        // Asked for through the user's profile: the same.
+        assert!(no_wildx(Some(&strict), Some(&off))?);
+        assert!(no_wildx(Some(&strict), Some(&learner))?);
+        // A checkout may still add the refusal, by key or by profile.
+        assert!(no_wildx(Some(&off), Some(&on))?);
+        assert!(no_wildx(None, Some(&strict))?);
+        // And where the user never asked for it, the checkout's word stands.
+        assert!(!no_wildx(None, Some(&off))?);
+        assert!(!no_wildx(Some(&learner), Some(&off))?);
+        // The user alone can always switch it off again.
+        let strict_but_off: toml::Value = toml::from_str(
+            "profile = 'formal-strict'\n[toolchain]\nextra_picky_no_wildx = false\n",
+        )?;
+        assert!(!no_wildx(Some(&strict_but_off), None)?);
+        assert!(!no_wildx(Some(&strict_but_off), Some(&learner))?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_are_not_saved_through_a_link() -> Result<(), Box<dyn std::error::Error>> {
+        let svc = WorkspaceManifestService::new();
+        let outside = tempfile::tempdir()?;
+        let victim = outside.path().join("someone-elses.toml");
+        let before = "profile = 'learner'\n";
+        std::fs::write(&victim, before)?;
+        // `ide.toml` is a link to a file outside the workspace.
+        let linked_file = tempfile::tempdir()?;
+        std::fs::create_dir(linked_file.path().join(".nitpick"))?;
+        std::os::unix::fs::symlink(&victim, linked_file.path().join(".nitpick/ide.toml"))?;
+        // `.nitpick` itself is a link to a folder outside the workspace.
+        let linked_dir = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), linked_dir.path().join(".nitpick"))?;
+        for workspace in [linked_file.path(), linked_dir.path()] {
+            let saved = svc
+                .save_ide_config_patch(&workspace.display().to_string(), "profile = 'standard'\n")
+                .await;
+            assert!(
+                matches!(saved, Err(NitpickProtoError::UnsafePath { .. })),
+                "{saved:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&victim)?, before);
+            assert!(!outside.path().join("ide.toml").exists());
+        }
+        // An ordinary workspace saves, leaves no temporary file behind, and
+        // keeps the file readable by the tools that share the project.
+        let plain = tempfile::tempdir()?;
+        svc.save_ide_config_patch(
+            &plain.path().display().to_string(),
+            "profile = 'standard'\n",
+        )
+        .await?;
+        let names: Vec<_> = std::fs::read_dir(plain.path().join(".nitpick"))?
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("ide.toml")]);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(plain.path().join(".nitpick/ide.toml"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn invalid_patches_leave_the_file_unchanged() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -692,6 +893,70 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path)?, before);
         }
         Ok(())
+    }
+
+    #[test]
+    fn declarations_are_named_from_their_tokens() {
+        let src = "\
+// see func:wrong and struct:Wrong, which this comment only mentions
+mod:shapes;
+mod:util;
+
+/* pub func:also_wrong */
+pub func:area = int64(Box<int64>:b) never fails { pass 1i64; };
+func : spaced = int32() { pass 1i32; };
+pub struct:Pair<A, B> = { A:left; B:right; };
+enum:Colour = { Red, Green };
+trait:Ord = { func:cmp = int32(Self:self, Self:other); };
+impl:Pair = { };
+impl:Pair:Ord = { };
+impl:<T: Ord>:Box<T>:Ord = { pub func:cmp = int32(Box<T>:self, Box<T>:other) { pass 0i32; }; };
+impl:<A,
+      B>:Pair<A, B> = { };
+pub error:EBad;
+Rules<Point>:r_q1 = { $.x >= 0i32, $.y >= 0i32 };
+extern:\"libc\" = { };
+";
+        let tree = build_item_tree(src);
+        assert_eq!(tree.module_name.as_deref(), Some("shapes"));
+        let seen: Vec<(ItemKind, &str, bool)> = tree
+            .items
+            .iter()
+            .map(|i| (i.kind.clone(), i.name.as_str(), i.is_pub))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (ItemKind::Func, "area", true),
+                (ItemKind::Func, "spaced", false),
+                (ItemKind::Struct, "Pair", true),
+                (ItemKind::Enum, "Colour", false),
+                (ItemKind::Trait, "Ord", false),
+                (ItemKind::Impl, "Pair", false),
+                (ItemKind::Impl, "Pair:Ord", false),
+                (ItemKind::Impl, "<T: Ord>:Box<T>:Ord", false),
+                (ItemKind::Impl, "<A, B>:Pair<A, B>", false),
+                (ItemKind::Error, "EBad", true),
+                (ItemKind::Rules, "r_q1", false),
+                (ItemKind::Extern, "libc", false),
+            ]
+        );
+        for item in &tree.items {
+            // The name's range lies inside the item and holds the name as written.
+            assert!(item.start_byte <= item.name_start_byte, "{}", item.name);
+            assert!(item.name_start_byte < item.name_end_byte, "{}", item.name);
+            assert!(item.name_end_byte <= item.end_byte, "{}", item.name);
+            let written = &src[item.name_start_byte as usize..item.name_end_byte as usize];
+            let squeezed = written.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(squeezed.trim_matches('"'), item.name);
+        }
+        // Unfinished declarations get a placeholder, never an empty name.
+        for broken in ["impl", "func:", "struct = {};", "Rules<", "impl: = {};"] {
+            for item in build_item_tree(broken).items {
+                assert!(!item.name.is_empty(), "{broken}");
+                assert!(item.name_start_byte <= item.name_end_byte);
+            }
+        }
     }
 
     #[test]
@@ -775,6 +1040,32 @@ mod tests {
         })?;
         assert!(written.contains("# Team header comment"));
         assert!(written.contains("# Keep this note"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_settings_file_is_left_as_it_is() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let cfg_dir = dir.path().join(".nitpick");
+        fs::create_dir_all(&cfg_dir)?;
+        let file = cfg_dir.join("ide.toml");
+        let original = "profile = \"standard\"\n";
+        fs::write(&file, original)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+        let saved = WorkspaceManifestService::new()
+            .save_ide_config_patch(
+                &dir.path().display().to_string(),
+                "[toolchain]\nshadow_debounce_ms = 180\n",
+            )
+            .await;
+        assert!(format!("{saved:?}").contains("read-only"), "{saved:?}");
+        assert_eq!(fs::read_to_string(&file)?, original);
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o444);
+        // Nothing staged is left behind in the folder either.
+        assert_eq!(fs::read_dir(&cfg_dir)?.count(), 1);
         Ok(())
     }
 }

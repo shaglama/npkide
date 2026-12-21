@@ -14,7 +14,9 @@ use nitpick_proto::ports::SyntaxEnginePort;
 use sha2::{Digest, Sha256};
 
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
-pub use crate::lexer::{lex, LexToken};
+pub use crate::lexer::{
+    int_literal, lex, token_holding, token_under_pointer, IntLiteral, LexToken, NumBase, TokenAt,
+};
 pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;
 pub use crate::syntax_kind::{NitpickLanguage, SyntaxKind, SyntaxNode, SyntaxTokenNode};
@@ -277,6 +279,8 @@ fn postfix_operand_start(code: &[&LexToken<'_>], end: usize) -> Option<usize> {
             | SyntaxKind::IntLit
             | SyntaxKind::FloatLit
             | SyntaxKind::StringLit
+            | SyntaxKind::RawStringLit
+            | SyntaxKind::BlockStringLit
             | SyntaxKind::CharLit
             | SyntaxKind::TemplateString => Some(end - 1),
             SyntaxKind::RParen => {
@@ -520,9 +524,11 @@ impl SyntaxEnginePort for SyntaxEngine {
                 SyntaxKind::BorrowMut | SyntaxKind::BorrowImm => "operator",
                 SyntaxKind::IntLit | SyntaxKind::FloatLit => "number",
                 SyntaxKind::InvalidPrefixNum => "invalid",
-                SyntaxKind::StringLit | SyntaxKind::TemplateString | SyntaxKind::CharLit => {
-                    "string"
-                }
+                SyntaxKind::StringLit
+                | SyntaxKind::RawStringLit
+                | SyntaxKind::BlockStringLit
+                | SyntaxKind::TemplateString
+                | SyntaxKind::CharLit => "string",
                 SyntaxKind::Ident => {
                     if prev_non_trivia == Some("fixed") {
                         modifiers.push("nitpick.fixedBinding".to_owned());
@@ -648,12 +654,13 @@ mod tests {
                 .collect()
         };
         assert_eq!(literals("4.9e-201f64"), ["4.9e-201f64"]);
-        assert_eq!(literals("2e+10"), ["2e+10"]);
         assert_eq!(literals("1.5e-3f64 - x"), ["1.5e-3f64", "-", "x"]);
-        // Not an exponent: a hex digit E, a bare subtraction, a missing digit.
+        // Not an exponent: a hex digit E, a bare subtraction, a missing digit,
+        // and a literal with no decimal point (a float needs one).
         assert_eq!(literals("0BADEhexu32-1u32"), ["0BADEhexu32", "-", "1u32"]);
         assert_eq!(literals("3.5f64-x"), ["3.5f64", "-", "x"]);
         assert_eq!(literals("7e-x"), ["7e", "-", "x"]);
+        assert_eq!(literals("2e+10"), ["2e", "+", "10"]);
     }
 
     #[test]

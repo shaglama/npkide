@@ -13,7 +13,7 @@ The extension starts `nitpickd --lsp` over stdio. If startup fails, the message 
 
 ## Find and edit code
 
-- Press **F12** to go to a declaration. Hover to see its signature or look up a keyword in the bundled reference.
+- Press **F12** to go to a declaration. Hover a name to see its signature, a keyword to see its reference section, an operator such as `?!` or `+%` to see its row of the Operator Reference and its precedence, or an integer literal to see its value in every base, balanced ternary and nonary included.
 - Press **Ctrl+T** (**Cmd+T** on macOS) to search for workspace symbols by part of a name. These include functions, modules, types, errors and rule sets. Results include unsaved changes in open files. Search matches spelling and ignores case. Narrow a broad query to see beyond the first 250 results.
 - Use **Ctrl+Shift+O** (**Cmd+Shift+O** on macOS) for the current file's outline. Completion offers keywords and names declared in that file.
 - Use **Quick Fix** to review suggested changes, including replacing a numeric prefix such as `0xFF` with `0FFhexu8`. **Nitpick: Format with npkfmt** uses the project's formatter settings.

@@ -92,7 +92,9 @@ pub struct FailsafeGraphAnalyzer {
 struct FailsafeInspection {
     failsafe_span: FileSpan,
     covered: BTreeMap<String, Option<u8>>,
-    wildcard_line: u32,
+    /// Byte offset of the arm that new arms are written in front of: the
+    /// `(*)` arm, or the first arm when the pick has no `(*)`.
+    insert_before: Option<usize>,
     defer_hazards: Vec<DeferHazard>,
     witness_paths: Vec<WitnessChain>,
 }
@@ -116,7 +118,8 @@ impl FailsafeGraphAnalyzer {
             end_line: 1,
         };
         let mut covered: BTreeMap<String, Option<u8>> = BTreeMap::new();
-        let mut wildcard_line: u32 = 1;
+        let mut wildcard_at: Option<usize> = None;
+        let mut first_arm_at: Option<usize> = None;
         let mut defer_hazards = Vec::new();
         let mut witness_paths = Vec::new();
 
@@ -124,7 +127,7 @@ impl FailsafeGraphAnalyzer {
             return FailsafeInspection {
                 failsafe_span,
                 covered,
-                wildcard_line,
+                insert_before: None,
                 defer_hazards,
                 witness_paths,
             };
@@ -147,19 +150,25 @@ impl FailsafeGraphAnalyzer {
                     start_line,
                     end_line,
                 };
-                for sub in node.descendants() {
-                    if sub.kind() == SyntaxKind::PickArm {
-                        let arm_line = lines.line(usize::from(sub.text_range().start()));
-                        let arm = exits::read_arm(&sub.text().to_string(), arm_line);
-                        if arm.wildcard {
-                            wildcard_line = arm_line;
-                        } else {
-                            // Read from the arm's tokens, so an `exit` inside a
-                            // name or a comment is not taken for the statement.
-                            let exit_code = arm.exit_statuses.first().copied();
-                            for name in arm.names {
-                                covered.insert(name, exit_code);
-                            }
+                // Only the arms of the `pick` the compiler reads as
+                // `failsafe`'s. A `pick` nested in one of them, or inside a
+                // conditional, sorts something else: its patterns are not
+                // errors, and a new arm must not land inside it.
+                for sub in exits::error_pick_arms(&node) {
+                    let arm_text = sub.text().to_string();
+                    let arm_at = usize::from(sub.text_range().start())
+                        + (arm_text.len() - arm_text.trim_start().len());
+                    let arm_line = lines.line(arm_at);
+                    let arm = exits::read_arm(&arm_text, arm_line);
+                    first_arm_at.get_or_insert(arm_at);
+                    if arm.wildcard {
+                        wildcard_at = Some(arm_at);
+                    } else {
+                        // Read from the arm's tokens, so an `exit` inside a
+                        // name or a comment is not taken for the statement.
+                        let exit_code = arm.exit_statuses.first().copied();
+                        for name in arm.names {
+                            covered.insert(name, exit_code);
                         }
                     }
                 }
@@ -215,7 +224,7 @@ impl FailsafeGraphAnalyzer {
         FailsafeInspection {
             failsafe_span,
             covered,
-            wildcard_line,
+            insert_before: wildcard_at.or(first_arm_at),
             defer_hazards,
             witness_paths,
         }
@@ -247,15 +256,20 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
         let FailsafeInspection {
             failsafe_span,
             covered,
-            wildcard_line: _,
+            insert_before: _,
             defer_hazards,
             witness_paths,
         } = self.inspect_failsafe_and_hazards();
 
         let mut required_set: BTreeSet<String> = bundle.reach_arms.iter().cloned().collect();
-        for missing_diag in extract_missing_from_diagnostics(bundle) {
-            required_set.insert(missing_diag);
-        }
+        // What the compiler itself refused the `failsafe` for (REACH-002).
+        // Its word is final: an arm `(EBoom)` in this file names this file's
+        // `EBoom` and nothing else, so `util.EBoom` can be missing while an
+        // arm with the same short name is present.
+        let refused: BTreeSet<String> = extract_missing_from_diagnostics(bundle)
+            .into_iter()
+            .collect();
+        required_set.extend(refused.iter().cloned());
 
         // An early compiler error leaves no reachability information. Treating
         // this as an empty graph would make the editor report full coverage.
@@ -275,12 +289,13 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
                 }
             }
             let short_name = err_id.rsplit('.').next().unwrap_or(err_id);
-            let exit_code = covered
-                .get(err_id)
-                .or_else(|| covered.get(short_name))
-                .copied()
-                .flatten();
-            let is_covered = covered.contains_key(err_id) || covered.contains_key(short_name);
+            let arm = if refused.contains(err_id) {
+                None
+            } else {
+                covered.get(err_id).or_else(|| covered.get(short_name))
+            };
+            let exit_code = arm.copied().flatten();
+            let is_covered = arm.is_some();
             if !is_covered {
                 missing_arms.push(err_id.clone());
             }
@@ -327,23 +342,44 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
         if dag.missing_arms.is_empty() {
             return Ok(Vec::new());
         }
-        let wildcard_line = self.inspect_failsafe_and_hazards().wildcard_line;
-        let insert_line = if wildcard_line > 1 {
-            wildcard_line
-        } else {
-            dag.failsafe_span.end_line.saturating_sub(1).max(1)
+        // New arms go in front of an arm that is already inside the pick, at
+        // that arm's own column. Counting lines from the end of `failsafe`
+        // put them after the pick when it had no `(*)` arm, and before the
+        // whole statement when the pick was written on one line.
+        let Some(at) = self.inspect_failsafe_and_hazards().insert_before else {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: "`failsafe` has no `pick` arm to write the missing arms in front of"
+                    .to_owned(),
+            });
         };
-        let snippet: String = dag
-            .missing_arms
-            .iter()
-            .map(|arm| format!("        ({arm}) {{ exit {default_exit_code}i32; }},\n"))
-            .collect();
+        let (line, col) = LineIndex::new(&self.source_text).line_col(at);
+        let line_start = self.source_text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let before = &self.source_text[line_start..at];
+        let indent = if before.trim().is_empty() {
+            before.to_owned()
+        } else {
+            let lead: String = before.chars().take_while(|c| c.is_whitespace()).collect();
+            format!("{lead}    ")
+        };
+        // Each new arm gets an exit status nothing else in the file writes,
+        // so a run that ends with that status names exactly one arm.
+        let exits = exits::ExitMap::read(&self.source_text);
+        let mut taken: BTreeSet<u8> = BTreeSet::new();
+        let mut snippet = String::new();
+        for arm in &dag.missing_arms {
+            let status = (default_exit_code..=u8::MAX)
+                .chain(1..default_exit_code)
+                .find(|s| !exits.writes_status(*s) && !taken.contains(s))
+                .unwrap_or(default_exit_code);
+            taken.insert(status);
+            snippet.push_str(&format!("({arm}) {{ exit {status}i32; }},\n{indent}"));
+        }
         Ok(vec![TextEditHunk {
             range: LineColRange {
-                start_line: insert_line,
-                start_col: 1,
-                end_line: insert_line,
-                end_col: 1,
+                start_line: line,
+                start_col: col,
+                end_line: line,
+                end_col: col,
             },
             new_text: snippet,
         }])
@@ -380,16 +416,25 @@ mod tests {
         Ok(())
     }
     use nitpick_oracle::{discover_npkc, NpkcOracle};
-    use nitpick_proto::domain::ShadowWorkspaceSnapshot;
+    use nitpick_proto::domain::{CompilerDiagnostic, ShadowWorkspaceSnapshot};
     use nitpick_proto::ports::CompilerOraclePort;
     use std::fs;
     use std::path::Path;
 
+    /// Applies an insertion the way the editor does, at its line and column.
     fn apply_line_insert(source: &str, hunk: &TextEditHunk) -> String {
-        let mut lines: Vec<String> = source.lines().map(|l| format!("{l}\n")).collect();
-        let idx = hunk.range.start_line.saturating_sub(1) as usize;
-        lines.insert(idx.min(lines.len()), hunk.new_text.clone());
-        lines.concat()
+        let line = hunk.range.start_line.saturating_sub(1) as usize;
+        let line_start: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
+        let mut units = hunk.range.start_col.saturating_sub(1) as usize;
+        let mut at = line_start;
+        for ch in source[line_start..].chars() {
+            if units == 0 || ch == '\n' {
+                break;
+            }
+            units = units.saturating_sub(ch.len_utf16());
+            at += ch.len_utf8();
+        }
+        format!("{}{}{}", &source[..at], hunk.new_text, &source[at..])
     }
 
     #[tokio::test]
@@ -453,6 +498,345 @@ mod tests {
             second.diagnostics
         );
         Ok(())
+    }
+
+    fn same_name_source() -> &'static str {
+        "mod:main;\nmod:util;\n\nerror:EBoom;\n\nfunc:local = int32(int32:x) {\n    if (x > 5i32) { fail EBoom; }\n    pass x;\n};\n\nfunc:main = int32(cstring[]:_~argv) {\n    int32:a = util.risky(1i32) ?! util.EBoom;\n    int32:b = local(2i32) ?! EBoom;\n    exit a +% b;\n};\n\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (EBoom) {exit 9i32;\n        },\n        (StackExhausted) {exit 97i32;\n        },\n        (MachineFault) {exit 98i32;\n        },\n        (Unreachable) {exit 95i32;\n        },\n        (HeapOom) {exit 92i32;\n        },\n        (HeapBadRequest) {exit 91i32;\n        },\n        (WildLeak) {exit 96i32;\n        },\n        (*) {exit 99i32;\n        }\n    }\n    exit 99i32;\n};\n"
+    }
+
+    #[test]
+    fn an_arm_does_not_cover_a_same_named_error_the_compiler_says_is_missing() -> ProtoResult<()> {
+        let source = same_name_source();
+        let refusal = |name: &str| CompilerDiagnostic {
+            code: "NITPICK-REACH-002".to_owned(),
+            severity: "error".to_owned(),
+            message: format!(
+                "`failsafe` does not name `{name}`, which can reach it (D-179): add the arm"
+            ),
+            rel_path: "main.npk".to_owned(),
+            range: LineColRange {
+                start_line: 17,
+                start_col: 5,
+                end_line: 17,
+                end_col: 6,
+            },
+        };
+        let bundle = NpkcAnalysisBundle {
+            clean_exit: false,
+            diagnostics: vec![refusal("util.EBoom")],
+            // As the compiler's reach file lists them for this program.
+            reach_arms: [
+                "main.EBoom",
+                "util.EBoom",
+                "Unreachable",
+                "HeapOom",
+                "HeapBadRequest",
+                "WildLeak",
+                "StackExhausted",
+                "MachineFault",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            raw_escape_refs: String::new(),
+            smt_rows: Vec::new(),
+            emitted_ll_path: None,
+        };
+        let dag = FailsafeGraphAnalyzer::with_source("file:///ws/main.npk", source)
+            .compute_failsafe_dag(&bundle, None)?;
+        // `(EBoom)` covers this file's own error and not the other module's.
+        assert_eq!(dag.missing_arms, vec!["util.EBoom".to_owned()]);
+        let status = |id: &str| {
+            dag.required_arms
+                .iter()
+                .find(|a| a.error_id == id)
+                .map(|a| (a.covered_in_pick, a.exit_code))
+        };
+        assert_eq!(status("main.EBoom"), Some((true, Some(9))));
+        assert_eq!(status("util.EBoom"), Some((false, None)));
+        assert!(dag.dead_arms.is_empty(), "{:?}", dag.dead_arms);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_npkc_same_named_errors_from_two_modules_need_two_arms() -> ProtoResult<()> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        let source = same_name_source();
+        fs::write(dir.path().join("main.npk"), source).map_err(io)?;
+        fs::write(
+            dir.path().join("util.npk"),
+            "mod:util;\n\npub error:EBoom;\n\npub func:risky = int32(int32:x) {\n    if (x > 3i32) { fail EBoom; }\n    pass x;\n};\n",
+        )
+        .map_err(io)?;
+        let oracle = NpkcOracle::new("main.npk");
+        let snapshot = |unsaved: BTreeMap<String, String>| ShadowWorkspaceSnapshot {
+            workspace_root: dir.path().display().to_string(),
+            unsaved_buffers: unsaved,
+            extra_picky_no_wildx: false,
+        };
+        let first = oracle.run_npkc_analysis(&snapshot(BTreeMap::new())).await?;
+        assert!(!first.clean_exit, "{:?}", first.diagnostics);
+        let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/main.npk", source);
+        let dag = analyzer.compute_failsafe_dag(&first, None)?;
+        assert_eq!(dag.missing_arms, vec!["util.EBoom".to_owned()]);
+        // And the arm the IDE then offers is one the compiler accepts.
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        let patched = apply_line_insert(source, &edits[0]);
+        let second = oracle
+            .run_npkc_analysis(&snapshot(BTreeMap::from([(
+                "main.npk".to_owned(),
+                patched,
+            )])))
+            .await?;
+        assert!(second.clean_exit, "{:?}", second.diagnostics);
+        Ok(())
+    }
+
+    fn dag_missing(
+        source: &str,
+        missing: &[&str],
+    ) -> ProtoResult<(FailsafeGraphAnalyzer, FailsafeReachabilityDag)> {
+        let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/main.npk", source);
+        let bundle = NpkcAnalysisBundle {
+            clean_exit: false,
+            diagnostics: Vec::new(),
+            reach_arms: missing.iter().map(|m| (*m).to_owned()).collect(),
+            raw_escape_refs: String::new(),
+            smt_rows: Vec::new(),
+            emitted_ll_path: None,
+        };
+        let dag = analyzer.compute_failsafe_dag(&bundle, None)?;
+        Ok((analyzer, dag))
+    }
+
+    #[test]
+    fn new_arms_go_inside_the_pick_whatever_its_shape() -> ProtoResult<()> {
+        // No `(*)` arm: the new arm goes in front of the first arm, not after
+        // the pick's closing brace.
+        let plain = "func:failsafe = int32(Error:e) {\n    pick (e) {\n        (HeapOom) { exit 92i32; }\n    }\n    exit 99i32;\n};\n";
+        let (analyzer, dag) = dag_missing(plain, &["HeapOom", "main.EBoom"])?;
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        assert_eq!(
+            apply_line_insert(plain, &edits[0]),
+            "func:failsafe = int32(Error:e) {\n    pick (e) {\n        (main.EBoom) { exit 65i32; },\n        (HeapOom) { exit 92i32; }\n    }\n    exit 99i32;\n};\n"
+        );
+        // A pick on one line: in front of `(*)`, not in front of the `pick`.
+        let one_line = "func:failsafe = int32(Error:e) {\n    pick (e) { (HeapOom) { exit 92i32; }, (*) { exit 99i32; } }\n};\n";
+        let (analyzer, dag) = dag_missing(one_line, &["HeapOom", "main.EBoom"])?;
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        assert_eq!(
+            apply_line_insert(one_line, &edits[0]),
+            "func:failsafe = int32(Error:e) {\n    pick (e) { (HeapOom) { exit 92i32; }, (main.EBoom) { exit 65i32; },\n        (*) { exit 99i32; } }\n};\n"
+        );
+        // Non-ASCII text before the arm: the column is counted as the editor counts it.
+        let wide =
+            "func:failsafe = int32(Error:e) {\n    pick (e) { /* 🌍 */ (*) { exit 99i32; } }\n};\n";
+        let (analyzer, dag) = dag_missing(wide, &["main.EBoom"])?;
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        assert!(apply_line_insert(wide, &edits[0])
+            .contains("/* 🌍 */ (main.EBoom) { exit 65i32; },\n        (*) { exit 99i32; } }"));
+        // Nothing to put the arms in front of: say so instead of guessing.
+        let empty = "func:failsafe = int32(Error:e) {\n    exit 99i32;\n};\n";
+        let (analyzer, dag) = dag_missing(empty, &["main.EBoom"])?;
+        assert!(analyzer.synthesize_failsafe_arms(&dag, 65).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn each_new_arm_gets_an_exit_status_nothing_else_writes() -> ProtoResult<()> {
+        let source = "func:main = int32(cstring[]:_~argv) {\n    exit 66i32;\n};\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (HeapOom) { exit 65i32; },\n        (*) { exit 99i32; }\n    }\n    exit 99i32;\n};\n";
+        let (analyzer, dag) = dag_missing(source, &["HeapOom", "a.E1", "a.E2", "a.E3"])?;
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        let patched = apply_line_insert(source, &edits[0]);
+        // 65 and 66 are taken, so the three new arms get 67, 68 and 69.
+        assert!(patched.contains("        (a.E1) { exit 67i32; },\n        (a.E2) { exit 68i32; },\n        (a.E3) { exit 69i32; },\n        (*) { exit 99i32; }"), "{patched}");
+        // And each of those statuses now names its arm.
+        assert_eq!(failsafe_arm_for_exit(&patched, 68).as_deref(), Some("a.E2"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pick_nested_in_an_arm_is_not_the_error_pick() -> ProtoResult<()> {
+        // The first arm sorts a retry count with a pick of its own.
+        let nested = "func:failsafe = int32(Error:e) {\n    int32:tries = 2i32;\n    pick (e) {\n        (HeapOom) {\n            pick (tries) {\n                (1i32) { exit 91i32; },\n                (*) { exit 92i32; }\n            }\n        },\n        (*) { exit 99i32; }\n    }\n    exit 77i32;\n};\n";
+        let (analyzer, dag) = dag_missing(nested, &["HeapOom", "main.EBoom"])?;
+        // `1i32` is a retry count, not an error `failsafe` names and nothing
+        // can raise.
+        assert!(dag.dead_arms.is_empty(), "{:?}", dag.dead_arms);
+        assert_eq!(dag.missing_arms, vec!["main.EBoom".to_owned()]);
+        // The new arm goes in front of the outer `(*)`, not the inner one,
+        // and passes over 91 and 92, which the first arm already writes.
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 91)?;
+        let patched = apply_line_insert(nested, &edits[0]);
+        assert!(
+            patched.contains("            }\n        },\n        (main.EBoom) { exit 93i32; },\n        (*) { exit 99i32; }\n    }\n    exit 77i32;"),
+            "{patched}"
+        );
+        assert!(patched.contains("                (*) { exit 92i32; }\n            }"));
+        // 77 is written after the pick, so a new arm does not reuse it.
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 77)?;
+        assert!(edits[0]
+            .new_text
+            .starts_with("(main.EBoom) { exit 78i32; },"));
+        // Both statuses of the nested pick belong to the arm that holds it,
+        // and the outer `(*)` is told apart from the inner one.
+        assert_eq!(
+            failsafe_arm_for_exit(nested, 92).as_deref(),
+            Some("HeapOom")
+        );
+        let map = exits::ExitMap::read(nested);
+        assert_eq!(map.arms.len(), 2);
+        assert_eq!(map.arm_for_status(99).as_deref(), Some("*"));
+        assert_eq!(map.arm_for_status(77), None);
+        Ok(())
+    }
+
+    /// A program whose `failsafe` holds `picks`, in that order, after a
+    /// local `mode`. `ERRORS` names every error an empty `main` can reach.
+    fn two_pick_program(module: &str, picks: &[&str]) -> String {
+        format!(
+            "mod:{module};\n\nfunc:main = int32(cstring[]:_~argv) {{\n    exit 0i32;\n}};\n\nfunc:failsafe = int32(Error:e) {{\n    int32:mode = 1i32;\n{}    exit 99i32;\n}};\n",
+            picks.concat()
+        )
+    }
+    const ERRORS: &str = "    pick (e) {\n        (Unreachable) { exit 91i32; },\n        (HeapOom) { exit 92i32; },\n        (HeapBadRequest) { exit 93i32; },\n        (WildLeak) { exit 94i32; },\n        (StackExhausted) { exit 95i32; },\n        (MachineFault) { exit 96i32; },\n        (*) { exit 99i32; }\n    }\n";
+    const MODE: &str = "    pick (mode) {\n        (1i32) { mode = 2i32; },\n        (*) { mode = 3i32; }\n    }\n";
+    const MODE_IN_IF: &str = "    if (mode == 1i32) {\n        pick (mode) {\n            (1i32) { mode = 2i32; },\n            (*) { mode = 3i32; }\n        }\n    }\n";
+
+    #[test]
+    fn the_failsafe_pick_is_the_last_one_written_directly_in_the_body() -> ProtoResult<()> {
+        let reach = ["Unreachable", "HeapOom", "main.EBoom"];
+        // A pick on something else first: the arms that count are the last
+        // pick's, and a new arm goes there.
+        let last = two_pick_program("b", &[MODE, ERRORS]);
+        let (analyzer, dag) = dag_missing(&last, &reach)?;
+        assert_eq!(dag.missing_arms, vec!["main.EBoom".to_owned()]);
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        let patched = apply_line_insert(&last, &edits[0]);
+        assert!(
+            patched.contains("        (MachineFault) { exit 96i32; },\n        (main.EBoom) { exit 65i32; },\n        (*) { exit 99i32; }"),
+            "{patched}"
+        );
+        assert!(patched.contains(
+            "        (1i32) { mode = 2i32; },\n        (*) { mode = 3i32; }\n    }\n    pick (e)"
+        ));
+        // A pick inside a conditional after it is not the one.
+        let then_if = two_pick_program("c", &[ERRORS, MODE_IN_IF]);
+        let (_, dag) = dag_missing(&then_if, &reach)?;
+        assert_eq!(dag.missing_arms, vec!["main.EBoom".to_owned()]);
+        assert!(
+            dag.dead_arms.iter().all(|arm| arm != "1i32"),
+            "{:?}",
+            dag.dead_arms
+        );
+        // Written the other way round, the compiler reads the pick on `mode`
+        // as `failsafe`'s and finds no error named. So does this.
+        let first = two_pick_program("a", &[ERRORS, MODE]);
+        let (analyzer, dag) = dag_missing(&first, &reach)?;
+        assert_eq!(dag.missing_arms.len(), 3, "{:?}", dag.missing_arms);
+        let edits = analyzer.synthesize_failsafe_arms(&dag, 65)?;
+        assert!(apply_line_insert(&first, &edits[0])
+            .contains("        (1i32) { mode = 2i32; },\n        (HeapOom) {"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_npkc_reads_the_last_pick_in_the_body_as_failsafes() -> ProtoResult<()> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        // The same three programs, put to the compiler: it accepts the two
+        // whose last pick in the body names the errors, and for the third
+        // reports every error as unnamed, at the pick on `mode`.
+        for (module, picks, accepted) in [
+            ("b", [MODE, ERRORS], true),
+            ("c", [ERRORS, MODE_IN_IF], true),
+            ("a", [ERRORS, MODE], false),
+        ] {
+            let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?;
+            let name = format!("{module}.npk");
+            let source = two_pick_program(module, &picks);
+            let bundle = NpkcOracle::new(&name)
+                .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                    workspace_root: dir.path().display().to_string(),
+                    unsaved_buffers: BTreeMap::from([(name.clone(), source.clone())]),
+                    extra_picky_no_wildx: false,
+                })
+                .await?;
+            assert_eq!(
+                bundle.clean_exit, accepted,
+                "{module}: {:?}",
+                bundle.diagnostics
+            );
+            let dag = FailsafeGraphAnalyzer::with_source(format!("file:///ws/{name}"), source)
+                .compute_failsafe_dag(&bundle, None)?;
+            assert_eq!(
+                dag.missing_arms.is_empty(),
+                accepted,
+                "{module}: {:?}",
+                dag.missing_arms
+            );
+            if !accepted {
+                let unnamed: Vec<u32> = bundle
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "NITPICK-REACH-002")
+                    .map(|d| d.range.start_line)
+                    .collect();
+                assert_eq!(unnamed, vec![18; 6], "{:?}", bundle.diagnostics);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_exit_that_any_error_can_reach_names_no_arm() {
+        let failsafe = |before: &str, after: &str| {
+            format!("func:failsafe = int32(Error:e) {{\n{before}    pick (e) {{\n        (HeapOom) {{ exit 92i32; }},\n        (WildLeak) {{ cleanup(); }},\n        (*) {{ exit 99i32; }}\n    }}\n{after}}};\n")
+        };
+        // The usual shape: the closing exit repeats the catch-all's status.
+        let usual = exits::ExitMap::read(&failsafe("", "    exit 99i32;\n"));
+        assert_eq!(usual.arm_for_status(92).as_deref(), Some("HeapOom"));
+        assert_eq!(usual.arm_for_status(99).as_deref(), Some("*"));
+        // The closing exit writes a named arm's status: a run that went
+        // through `WildLeak`, which does not exit, ends with 92 as well.
+        let shared = exits::ExitMap::read(&failsafe("", "    exit 92i32;\n"));
+        assert_eq!(shared.arm_for_status(92), None);
+        assert_eq!(shared.arm_for_status(99).as_deref(), Some("*"));
+        // An exit in front of the pick runs whatever the error is, so its
+        // status names nothing, not even the catch-all.
+        let early = exits::ExitMap::read(&failsafe(
+            "    if (quiet) { exit 92i32; }\n",
+            "    exit 99i32;\n",
+        ));
+        assert_eq!(early.arm_for_status(92), None);
+        assert_eq!(early.arm_for_status(99).as_deref(), Some("*"));
+        let early_all = exits::ExitMap::read(&failsafe(
+            "    if (quiet) { exit 99i32; }\n",
+            "    exit 99i32;\n",
+        ));
+        assert_eq!(early_all.arm_for_status(99), None);
+        assert_eq!(early_all.arm_for_status(92).as_deref(), Some("HeapOom"));
+        // So does one in a pick that is not the error's.
+        let other_pick = exits::ExitMap::read(&failsafe(
+            "    pick (mode) { (1i32) { exit 92i32; }, (*) { mode = 2i32; } }\n",
+            "    exit 99i32;\n",
+        ));
+        assert_eq!(other_pick.arm_for_status(92), None);
+        assert_eq!(other_pick.arms.len(), 3);
+        // A computed exit outside the arms could be any status at all.
+        let computed = exits::ExitMap::read(&failsafe("", "    exit code;\n"));
+        assert_eq!(computed.arm_for_status(92), None);
+        // Each of these is a status the file writes, for whoever picks a new one.
+        assert!(shared.writes_status(92) && early.writes_status(92) && usual.writes_status(99));
+        assert!(!usual.writes_status(93));
     }
 
     #[test]

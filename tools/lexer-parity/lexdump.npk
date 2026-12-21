@@ -1,0 +1,78 @@
+// The compiler's own lexer, as a command: prints every token and every
+// lexical diagnostic it produces for one file.
+//
+//     lexdump <source.npk> <out.txt>
+//
+//     T <token kind number> <byte offset> <byte length>
+//     D <diagnostic code> <byte offset> <byte length>
+//
+// This file is a template. scripts/check_lexer_parity.py fills in two
+// placeholders: the path of a Nitpick checkout's `src/frontend` in the `use`
+// lines, and the `failsafe` arms that checkout's compiler asks for (read from
+// `npkc --reach`). It then builds the program in a temporary folder and
+// compares its output with the editor's lexer. Nothing is written into the
+// checkout.
+
+mod:lexdump;
+use "@FRONTEND@/source_location.npk".*;
+use "@FRONTEND@/token_kind.npk".*;
+use "@FRONTEND@/token.npk".*;
+use "@FRONTEND@/intern.npk".*;
+use "@FRONTEND@/diagnostics.npk".*;
+use "@FRONTEND@/lexer.npk".*;
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 2i32; }
+    string:inp = string_from_bytes(argv[1i64].ptr, argv[1i64].len);
+    string:outp = string_from_bytes(argv[2i64].ptr, argv[2i64].len);
+    Result<cstring>:ci = to_cstring(inp);
+    if (ci.is_error) { exit 3i32; }
+    Result<string>:tx = read_file(ci.value);
+    if (tx.is_error) { exit 4i32; }
+    InternTable:it = raw intern_init();
+    DiagList:dg = raw diaglist_init();
+    TokenList:ts = raw lex_all(0i32, tx.value, @it, @dg);
+    Sink:s = raw sink_to_buffer(65536i64);
+    int64:n = raw tokenlist_count(@ts);
+    int64:i = 0i64;
+    while (i < n) decreases n - i {
+        Token:t = raw tokenlist_at(@ts, i);
+        drop sink_write(@s, "T ");
+        drop sink_write(@s, int_to_string((t.kind =>! int32) => int64));
+        drop sink_write(@s, " ");
+        drop sink_write(@s, int_to_string(t.span.offset => int64));
+        drop sink_write(@s, " ");
+        drop sink_write(@s, int_to_string(t.span.len => int64));
+        drop sink_write(@s, "\n");
+        i = i + 1i64;
+    }
+    int64:dn = raw diaglist_count(@dg);
+    int64:j = 0i64;
+    while (j < dn) decreases dn - j {
+        Diagnostic:d = raw diaglist_at(@dg, j);
+        drop sink_write(@s, "D ");
+        drop sink_write(@s, d.code);
+        drop sink_write(@s, " ");
+        drop sink_write(@s, int_to_string(d.span.offset => int64));
+        drop sink_write(@s, " ");
+        drop sink_write(@s, int_to_string(d.span.len => int64));
+        drop sink_write(@s, "\n");
+        j = j + 1i64;
+    }
+    Result<cstring>:co = to_cstring(outp);
+    if (co.is_error) { exit 5i32; }
+    Result<NIL>:w = write_file(co.value, raw sink_into_string(move(s)));
+    if (w.is_error) { exit 6i32; }
+    // The token list and the tables are never freed, so the run ends in
+    // WildLeak once the output is written. The script reads the output file
+    // and treats exit 0 and exit 90 alike.
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+@ARMS@
+        (*) { exit 90i32; }
+    }
+    exit 90i32;
+};

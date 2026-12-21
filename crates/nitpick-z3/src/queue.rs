@@ -237,15 +237,13 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_running_job_terminates_the_solver(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
         let pid = dir.path().join("pid");
         let fake = dir.path().join("solver");
-        std::fs::write(
+        crate::tests::write_script(
             &fake,
             "#!/bin/sh\necho $$ > \"${0%/*}/pid\"\nexec sleep 30\n",
         )?;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
         let mut svc = Z3VerifierService::in_memory()?;
         svc.z3_path = Some(fake);
         let id = svc.enqueue_batches(

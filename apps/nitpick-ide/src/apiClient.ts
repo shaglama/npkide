@@ -135,6 +135,44 @@ export async function formatCode(
   }
 }
 
+/** What the daemon has to say about the token at a place: an operator's
+ *  reference row, a number in every base, or a keyword's section. */
+export interface HoverCard {
+  readonly markdown: string;
+  readonly range: {
+    readonly startLine: number;
+    readonly startCol: number;
+    readonly endLine: number;
+    readonly endCol: number;
+  };
+  readonly sectionId?: number | null;
+}
+
+/** `null` when there is nothing to show (a comment, a string, a plain name)
+ *  or the daemon cannot be asked. A hover that fails stays silent. */
+export async function fetchHover(
+  content: string,
+  line: number,
+  col: number,
+): Promise<HoverCard | null> {
+  try {
+    const res = await apiFetch(
+      "/api/workbench/hover",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content, line, col }),
+      },
+      5_000,
+    );
+    if (!res.ok) return null;
+    const card = (await res.json()) as HoverCard | null;
+    return card && typeof card.markdown === "string" && card.range ? card : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function proofProgress(job: string): Promise<ProofStatusResponse | { error: string }> {
   try {
     const response = await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`);

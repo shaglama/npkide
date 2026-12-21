@@ -92,6 +92,17 @@ fn is_binary_op_kind(kind: SyntaxKind) -> bool {
             | SyntaxKind::Percent
             | SyntaxKind::Pipe
             | SyntaxKind::Caret
+            | SyntaxKind::PlusWrap
+            | SyntaxKind::MinusWrap
+            | SyntaxKind::StarWrap
+            | SyntaxKind::PlusWrapEq
+            | SyntaxKind::MinusWrapEq
+            | SyntaxKind::StarWrapEq
+            | SyntaxKind::Spaceship
+            | SyntaxKind::QuestionQuestion
+            | SyntaxKind::QuestionQuestionBang
+            | SyntaxKind::PipeFwd
+            | SyntaxKind::PipeBack
     )
 }
 
@@ -240,6 +251,24 @@ fn is_unary_context(prev: Option<&LexToken<'_>>) -> bool {
                     | SyntaxKind::Question
                     | SyntaxKind::DotDot
                     | SyntaxKind::DotDotDot
+                    | SyntaxKind::DotDotStar
+                    | SyntaxKind::DotDotCaret
+                    | SyntaxKind::PlusWrap
+                    | SyntaxKind::MinusWrap
+                    | SyntaxKind::StarWrap
+                    | SyntaxKind::PlusWrapEq
+                    | SyntaxKind::MinusWrapEq
+                    | SyntaxKind::StarWrapEq
+                    | SyntaxKind::ShlEq
+                    | SyntaxKind::ShrEq
+                    | SyntaxKind::AmpEq
+                    | SyntaxKind::PipeEq
+                    | SyntaxKind::CaretEq
+                    | SyntaxKind::Spaceship
+                    | SyntaxKind::QuestionQuestion
+                    | SyntaxKind::QuestionQuestionBang
+                    | SyntaxKind::PipeFwd
+                    | SyntaxKind::PipeBack
             ) || (p.kind == SyntaxKind::Keyword
                 && (is_space_after_kw(p.text) || is_value_kw(p.text)))
         }
@@ -263,8 +292,8 @@ struct Role {
     inline_brace: bool,
     /// `-` with no left operand.
     unary_minus: bool,
-    /// An operator sign with no left operand (`*p`, `..^rest`, the `%` of
-    /// `+%`); the author's spacing after it stands.
+    /// An operator sign with no left operand (`*p`, `&x`); the author's
+    /// spacing after it stands.
     no_left_operand: bool,
     /// `{` or `}` of a one-line literal written flush, as in `Point{x: 1}`.
     tight_brace: bool,
@@ -513,28 +542,36 @@ fn needs_space_between(
     if matches!(prev.kind, K::Comma | K::Semi) {
         return true;
     }
-    // Member access is flush. A range or spread (`0i64...n`, `..*rest`) keeps
-    // the author's spacing.
-    if prev.kind == K::Dot {
+    // Member access is flush, optional chaining (`p?.field`) included. A
+    // range, a variadic parameter or a spread (`0i64...n`, `..*int32[]:xs`,
+    // `..^rest`) keeps the author's spacing.
+    if matches!(prev.kind, K::Dot | K::QuestionDot) {
+        return false;
+    }
+    if curr.kind == K::QuestionDot {
         return false;
     }
     if curr.kind == K::Dot {
         let after_operand = matches!(
             prev.kind,
-            K::Ident
-                | K::Keyword
-                | K::IntLit
-                | K::FloatLit
-                | K::StringLit
-                | K::TemplateString
-                | K::CharLit
-                | K::RBrace
-                | K::Question
-        ) || (prev.kind == K::RAngle && prev_role.generic);
+            K::Ident | K::Keyword | K::IntLit | K::FloatLit | K::CharLit | K::RBrace | K::Question
+        ) || prev.kind.is_string_literal()
+            || (prev.kind == K::RAngle && prev_role.generic);
         return !after_operand && had_space;
     }
-    if matches!(prev.kind, K::DotDot | K::DotDotDot)
-        || matches!(curr.kind, K::DotDot | K::DotDotDot)
+    let range_like = |kind| {
+        matches!(
+            kind,
+            K::DotDot | K::DotDotDot | K::DotDotStar | K::DotDotCaret
+        )
+    };
+    if range_like(prev.kind) || range_like(curr.kind) {
+        return had_space;
+    }
+    // `a++` and `a--` no longer parse, but they are still one token each and
+    // the author's spacing around them is left alone.
+    if matches!(prev.kind, K::PlusPlus | K::MinusMinus)
+        || matches!(curr.kind, K::PlusPlus | K::MinusMinus)
     {
         return had_space;
     }
@@ -550,8 +587,8 @@ fn needs_space_between(
     if prev_role.no_left_operand {
         return had_space;
     }
-    // Signs the author wrote flush form one operator the lexer may not know
-    // (`+%`, `|>`, `??`, `<=>`), unless the second is a prefix on the next operand.
+    // Two signs the author wrote flush stay flush (`<>` of an empty argument
+    // list, say), unless the second is a prefix on the next operand.
     if !had_space && is_operator_sign(prev.kind) && is_operator_sign(curr.kind) {
         let prefix = matches!(
             curr.kind,
@@ -601,14 +638,9 @@ fn needs_space_between(
         }
         if matches!(
             curr.kind,
-            K::Ident
-                | K::Keyword
-                | K::IntLit
-                | K::FloatLit
-                | K::StringLit
-                | K::TemplateString
-                | K::CharLit
-        ) {
+            K::Ident | K::Keyword | K::IntLit | K::FloatLit | K::CharLit
+        ) || curr.kind.is_string_literal()
+        {
             return true;
         }
         return is_binary(curr, curr_role) || had_space;
@@ -646,25 +678,20 @@ fn needs_space_between(
     if prev.kind == K::Keyword && (is_space_after_kw(prev.text) || is_value_kw(prev.text)) {
         return true;
     }
-    let word = |kind| {
+    let word = |kind: K| {
         matches!(
             kind,
-            K::Ident
-                | K::Keyword
-                | K::IntLit
-                | K::FloatLit
-                | K::StringLit
-                | K::TemplateString
-                | K::CharLit
-        )
+            K::Ident | K::Keyword | K::IntLit | K::FloatLit | K::CharLit
+        ) || kind.is_string_literal()
     };
     if word(curr.kind) && matches!(prev.kind, K::RBracket | K::RParen) {
         return true;
     }
     if word(curr.kind) && word(prev.kind) {
-        // A literal prefix stays attached: `r"raw text"`.
-        let prefixed_literal = prev.kind == K::Ident
-            && matches!(curr.kind, K::StringLit | K::TemplateString | K::CharLit);
+        // A name written flush against a literal stays flush. (`r"raw text"`
+        // is one token and never reaches here.)
+        let prefixed_literal =
+            prev.kind == K::Ident && (curr.kind.is_string_literal() || curr.kind == K::CharLit);
         return !prefixed_literal || had_space;
     }
     had_space
@@ -688,6 +715,11 @@ fn is_operator_sign(kind: SyntaxKind) -> bool {
                 | K::Dollar
                 | K::FatPtr
                 | K::DerefOp
+                | K::PlusPlus
+                | K::MinusMinus
+                | K::QuestionDot
+                | K::DotDotStar
+                | K::DotDotCaret
         )
 }
 

@@ -38,11 +38,23 @@ pub struct TrapFrame {
 pub struct TrapReport {
     /// Whether the program reached a trap at all.
     pub trapped: bool,
-    /// The program's own functions on the stack, innermost first.
+    /// The program's own functions on the stack, innermost first. A stack
+    /// deeper than [`MAX_INNER_FRAMES`] plus [`MAX_OUTER_FRAMES`] (runaway
+    /// recursion, as a rule) keeps only its innermost frames here.
     pub frames: Vec<TrapFrame>,
+    /// How many frames were left out of such a stack, between `frames` and
+    /// `outer_frames`.
+    pub omitted_frames: usize,
+    /// The outermost frames of such a stack, `main` last; empty otherwise.
+    pub outer_frames: Vec<TrapFrame>,
     /// The exit status when the program ended without trapping.
     pub exit_status: Option<i32>,
 }
+
+/// Innermost frames kept from a very deep stack: where the trap happened.
+pub const MAX_INNER_FRAMES: usize = 128;
+/// Outermost frames kept from a very deep stack: how the program got going.
+pub const MAX_OUTER_FRAMES: usize = 16;
 
 pub fn discover_lldb() -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
@@ -141,9 +153,21 @@ pub fn parse_lldb_backtrace(output: &str) -> TrapReport {
             pid.parse::<u32>().ok()?;
             rest.split_whitespace().next()?.parse().ok()
         });
+    // Runaway recursion puts the same function on the stack tens of
+    // thousands of times. All of it used to be reported: megabytes of one
+    // name for the terminal, the workbench and an agent's context to carry.
+    let mut omitted_frames = 0;
+    let mut outer_frames = Vec::new();
+    if frames.len() > MAX_INNER_FRAMES + MAX_OUTER_FRAMES {
+        outer_frames = frames.split_off(frames.len() - MAX_OUTER_FRAMES);
+        omitted_frames = frames.len() - MAX_INNER_FRAMES;
+        frames.truncate(MAX_INNER_FRAMES);
+    }
     TrapReport {
         trapped,
         frames,
+        omitted_frames,
+        outer_frames,
         exit_status,
     }
 }
@@ -206,7 +230,7 @@ pub async fn trap_backtrace(path: &str, program_args: &[String]) -> Result<TrapR
 fn locate_frames(path: &Path, source: &str, report: &mut TrapReport) {
     let declared = function_lines(source);
     let module = path.file_stem().and_then(|s| s.to_str());
-    for frame in &mut report.frames {
+    for frame in report.frames.iter_mut().chain(&mut report.outer_frames) {
         if frame
             .module
             .as_deref()
@@ -254,6 +278,61 @@ mod tests {
                 (None, "main")
             ]
         );
+    }
+
+    #[test]
+    fn a_very_deep_stack_keeps_both_ends_and_counts_the_middle() {
+        let frame = |n: usize, symbol: &str| {
+            format!("    frame #{n}: 0x0000000000202e46 prog`{symbol} + 70\n")
+        };
+        let stack = |depth: usize| {
+            let mut out =
+                String::from("(lldb) run\n* thread #1, stop reason = breakpoint 1.1\n(lldb) bt\n");
+            out.push_str(&frame(0, "npk_trap"));
+            for n in 0..depth {
+                out.push_str(&frame(n + 1, "npk.app.descend"));
+            }
+            out.push_str(&frame(depth + 1, "npk.app.start"));
+            out.push_str(&frame(depth + 2, "main"));
+            out
+        };
+        // Runaway recursion: 40,000 calls of one function.
+        let deep = parse_lldb_backtrace(&stack(40_000));
+        assert!(deep.trapped);
+        assert_eq!(deep.frames.len(), MAX_INNER_FRAMES);
+        assert_eq!(deep.outer_frames.len(), MAX_OUTER_FRAMES);
+        assert_eq!(
+            deep.omitted_frames,
+            40_002 - MAX_INNER_FRAMES - MAX_OUTER_FRAMES
+        );
+        assert_eq!(deep.frames[0].function, "descend");
+        let outer: Vec<&str> = deep
+            .outer_frames
+            .iter()
+            .rev()
+            .take(2)
+            .map(|f| f.function.as_str())
+            .collect();
+        assert_eq!(outer, ["main", "start"]);
+        // The whole report stays small enough to print or send.
+        let size = serde_json::to_string(&deep)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
+        assert!(size < 32_000, "{size} bytes");
+        // A stack at the limit is reported whole.
+        let whole = parse_lldb_backtrace(&stack(MAX_INNER_FRAMES + MAX_OUTER_FRAMES - 2));
+        assert_eq!(whole.frames.len(), MAX_INNER_FRAMES + MAX_OUTER_FRAMES);
+        assert_eq!((whole.omitted_frames, whole.outer_frames.len()), (0, 0));
+        // The declaration lines reach the outer frames too.
+        let mut located = parse_lldb_backtrace(&stack(500));
+        locate_frames(
+            Path::new("/ws/app.npk"),
+            "mod:app;\nfunc:start = int32() { pass 0i32; };\nfunc:descend = int32() { pass 0i32; };\n",
+            &mut located,
+        );
+        assert_eq!(located.frames[0].declared_at_line, Some(3));
+        let start = located.outer_frames.iter().find(|f| f.function == "start");
+        assert_eq!(start.and_then(|f| f.declared_at_line), Some(2));
     }
 
     #[test]

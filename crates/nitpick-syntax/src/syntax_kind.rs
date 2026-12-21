@@ -1,108 +1,146 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u16)]
-pub enum SyntaxKind {
+/// Defines the kinds once: the enum, each kind's stable name, and the table
+/// that turns a raw number from the syntax tree back into a kind.
+macro_rules! syntax_kinds {
+    ($($(#[$meta:meta])* $name:ident => $text:literal,)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(u16)]
+        pub enum SyntaxKind {
+            $($(#[$meta])* $name,)+
+        }
+
+        impl SyntaxKind {
+            /// Every kind, in declaration order, so a kind's number is its index.
+            pub const ALL: &'static [SyntaxKind] = &[$(SyntaxKind::$name,)+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$name => $text,)+
+                }
+            }
+        }
+    };
+}
+
+syntax_kinds! {
     // Trivia & special
-    Whitespace = 0,
-    LineComment,
-    BlockComment,
-    Error,
+    Whitespace => "WHITESPACE",
+    LineComment => "LINE_COMMENT",
+    BlockComment => "BLOCK_COMMENT",
+    Error => "ERROR",
 
     // Identifiers, keywords & literals
-    Ident,
-    Keyword,
-    IntLit,
-    FloatLit,
-    InvalidPrefixNum,
-    StringLit,
-    TemplateString,
-    CharLit,
+    Ident => "IDENT",
+    Keyword => "KEYWORD",
+    IntLit => "INT_LIT",
+    FloatLit => "FLOAT_LIT",
+    InvalidPrefixNum => "INVALID_PREFIX_NUM",
+    StringLit => "STRING_LIT",
+    RawStringLit => "RAW_STRING_LIT", // r"…"
+    BlockStringLit => "BLOCK_STRING_LIT", // """…"""
+    TemplateString => "TEMPLATE_STRING",
+    CharLit => "CHAR_LIT",
 
     // Multi-char Nitpick operators
-    DropOp,        // _?
-    RawOp,         // _!
-    DiscardOp,     // _~
-    RelayOp,       // _^
-    BorrowMut,     // $$m
-    BorrowImm,     // $$i
-    TrapPanic,     // !!!
-    TrapUnwrap,    // ?!
-    DefaultUnwrap, // ?|
-    CastUnchecked, // =>!
-    CastWide,      // =>
-    DerefOp,       // <-
-    FatPtr,        // ->
-    DotDotDot,     // ...
-    DotDot,        // ..
-    EqEq,
-    BangEq,
-    LtEq,
-    GtEq,
-    AmpAmp,
-    PipePipe,
-    Shl,
-    Shr,
-    ShlEq,
-    ShrEq,
-    PlusEq,
-    MinusEq,
-    StarEq,
-    SlashEq,
-    PercentEq,
-    AmpEq,
-    PipeEq,
-    CaretEq,
+    DropOp => "OP_DROP", // _?
+    RawOp => "OP_RAW", // _!
+    DiscardOp => "OP_DISCARD", // _~
+    RelayOp => "OP_RELAY", // _^
+    BorrowMut => "OP_BORROW_MUT", // $$m
+    BorrowImm => "OP_BORROW_IMM", // $$i
+    TrapPanic => "OP_TRAP_PANIC", // !!!
+    TrapUnwrap => "OP_TRAP_UNWRAP", // ?!
+    DefaultUnwrap => "OP_DEFAULT_UNWRAP", // ?|
+    CastUnchecked => "OP_CAST_UNCHECKED", // =>!
+    CastWide => "OP_CAST_WIDE", // =>
+    DerefOp => "OP_DEREF", // <-
+    FatPtr => "OP_FAT_PTR", // ->
+    DotDotDot => "DOT_DOT_DOT", // ...
+    DotDot => "DOT_DOT", // ..
+    DotDotStar => "DOT_DOT_STAR", // ..* (variadic parameter)
+    DotDotCaret => "DOT_DOT_CARET", // ..^ (spread)
+    EqEq => "EQ_EQ",
+    BangEq => "BANG_EQ",
+    LtEq => "LT_EQ",
+    GtEq => "GT_EQ",
+    AmpAmp => "AMP_AMP",
+    PipePipe => "PIPE_PIPE",
+    Shl => "SHL",
+    Shr => "SHR",
+    ShlEq => "SHL_EQ",
+    ShrEq => "SHR_EQ",
+    PlusEq => "PLUS_EQ",
+    MinusEq => "MINUS_EQ",
+    StarEq => "STAR_EQ",
+    SlashEq => "SLASH_EQ",
+    PercentEq => "PERCENT_EQ",
+    AmpEq => "AMP_EQ",
+    PipeEq => "PIPE_EQ",
+    CaretEq => "CARET_EQ", // Single-char punctuation & operators
+    PlusPlus => "PLUS_PLUS", // ++ (removed from the language, still one token)
+    MinusMinus => "MINUS_MINUS", // -- (removed from the language, still one token)
+    PlusWrap => "PLUS_WRAP", // +%
+    MinusWrap => "MINUS_WRAP", // -%
+    StarWrap => "STAR_WRAP", // *%
+    PlusWrapEq => "PLUS_WRAP_EQ", // +%=
+    MinusWrapEq => "MINUS_WRAP_EQ", // -%=
+    StarWrapEq => "STAR_WRAP_EQ", // *%=
+    Spaceship => "SPACESHIP", // <=>
+    QuestionDot => "QUESTION_DOT", // ?.
+    QuestionQuestion => "QUESTION_QUESTION", // ??
+    QuestionQuestionBang => "QUESTION_QUESTION_BANG", // ??!
+    PipeFwd => "PIPE_FWD", // |>
+    PipeBack => "PIPE_BACK", // <|
 
     // Single-char punctuation & operators
-    LParen,
-    RParen,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    LAngle,
-    RAngle,
-    Semi,
-    Colon,
-    Comma,
-    Dot,
-    Eq,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-    Bang,
-    Question,
-    Amp,
-    Pipe,
-    Caret,
-    Tilde,
-    At,
-    Dollar,
-    Hash,
-    Backslash,
+    LParen => "L_PAREN",
+    RParen => "R_PAREN",
+    LBrace => "L_BRACE",
+    RBrace => "R_BRACE",
+    LBracket => "L_BRACKET",
+    RBracket => "R_BRACKET",
+    LAngle => "L_ANGLE",
+    RAngle => "R_ANGLE",
+    Semi => "SEMI",
+    Colon => "COLON",
+    Comma => "COMMA",
+    Dot => "DOT",
+    Eq => "EQ",
+    Plus => "PLUS",
+    Minus => "MINUS",
+    Star => "STAR",
+    Slash => "SLASH",
+    Percent => "PERCENT",
+    Bang => "BANG",
+    Question => "QUESTION",
+    Amp => "AMP",
+    Pipe => "PIPE",
+    Caret => "CARET",
+    Tilde => "TILDE",
+    At => "AT",
+    Dollar => "DOLLAR",
+    Hash => "HASH",
 
     // Composite CST nodes
-    SourceFile,
-    ModDecl,
-    UseDecl,
-    ErrorDecl,
-    RulesDecl,
-    FuncDecl,
-    StructDecl,
-    EnumDecl,
-    TraitDecl,
-    ImplDecl,
-    ExternDecl,
-    ParamList,
-    ContractClause,
-    Block,
-    PickStmt,
-    PickArm,
-    LoopStmt,
-    IfStmt,
-    DeferStmt,
-    Stmt,
+    SourceFile => "SOURCE_FILE",
+    ModDecl => "MOD_DECL",
+    UseDecl => "USE_DECL",
+    ErrorDecl => "ERROR_DECL",
+    RulesDecl => "RULES_DECL",
+    FuncDecl => "FUNC_DECL",
+    StructDecl => "STRUCT_DECL",
+    EnumDecl => "ENUM_DECL",
+    TraitDecl => "TRAIT_DECL",
+    ImplDecl => "IMPL_DECL",
+    ExternDecl => "EXTERN_DECL",
+    ParamList => "PARAM_LIST",
+    ContractClause => "CONTRACT_CLAUSE",
+    Block => "BLOCK",
+    PickStmt => "PICK_STMT",
+    PickArm => "PICK_ARM",
+    LoopStmt => "LOOP_STMT",
+    IfStmt => "IF_STMT",
+    DeferStmt => "DEFER_STMT",
+    Stmt => "STMT",
 }
 
 impl From<SyntaxKind> for rowan::SyntaxKind {
@@ -118,102 +156,10 @@ impl rowan::Language for NitpickLanguage {
     type Kind = SyntaxKind;
 
     fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
-        match raw.0 {
-            0 => SyntaxKind::Whitespace,
-            1 => SyntaxKind::LineComment,
-            2 => SyntaxKind::BlockComment,
-            3 => SyntaxKind::Error,
-            4 => SyntaxKind::Ident,
-            5 => SyntaxKind::Keyword,
-            6 => SyntaxKind::IntLit,
-            7 => SyntaxKind::FloatLit,
-            8 => SyntaxKind::InvalidPrefixNum,
-            9 => SyntaxKind::StringLit,
-            10 => SyntaxKind::TemplateString,
-            11 => SyntaxKind::CharLit,
-            12 => SyntaxKind::DropOp,
-            13 => SyntaxKind::RawOp,
-            14 => SyntaxKind::DiscardOp,
-            15 => SyntaxKind::RelayOp,
-            16 => SyntaxKind::BorrowMut,
-            17 => SyntaxKind::BorrowImm,
-            18 => SyntaxKind::TrapPanic,
-            19 => SyntaxKind::TrapUnwrap,
-            20 => SyntaxKind::DefaultUnwrap,
-            21 => SyntaxKind::CastUnchecked,
-            22 => SyntaxKind::CastWide,
-            23 => SyntaxKind::DerefOp,
-            24 => SyntaxKind::FatPtr,
-            25 => SyntaxKind::DotDotDot,
-            26 => SyntaxKind::DotDot,
-            27 => SyntaxKind::EqEq,
-            28 => SyntaxKind::BangEq,
-            29 => SyntaxKind::LtEq,
-            30 => SyntaxKind::GtEq,
-            31 => SyntaxKind::AmpAmp,
-            32 => SyntaxKind::PipePipe,
-            33 => SyntaxKind::Shl,
-            34 => SyntaxKind::Shr,
-            35 => SyntaxKind::ShlEq,
-            36 => SyntaxKind::ShrEq,
-            37 => SyntaxKind::PlusEq,
-            38 => SyntaxKind::MinusEq,
-            39 => SyntaxKind::StarEq,
-            40 => SyntaxKind::SlashEq,
-            41 => SyntaxKind::PercentEq,
-            42 => SyntaxKind::AmpEq,
-            43 => SyntaxKind::PipeEq,
-            44 => SyntaxKind::CaretEq,
-            45 => SyntaxKind::LParen,
-            46 => SyntaxKind::RParen,
-            47 => SyntaxKind::LBrace,
-            48 => SyntaxKind::RBrace,
-            49 => SyntaxKind::LBracket,
-            50 => SyntaxKind::RBracket,
-            51 => SyntaxKind::LAngle,
-            52 => SyntaxKind::RAngle,
-            53 => SyntaxKind::Semi,
-            54 => SyntaxKind::Colon,
-            55 => SyntaxKind::Comma,
-            56 => SyntaxKind::Dot,
-            57 => SyntaxKind::Eq,
-            58 => SyntaxKind::Plus,
-            59 => SyntaxKind::Minus,
-            60 => SyntaxKind::Star,
-            61 => SyntaxKind::Slash,
-            62 => SyntaxKind::Percent,
-            63 => SyntaxKind::Bang,
-            64 => SyntaxKind::Question,
-            65 => SyntaxKind::Amp,
-            66 => SyntaxKind::Pipe,
-            67 => SyntaxKind::Caret,
-            68 => SyntaxKind::Tilde,
-            69 => SyntaxKind::At,
-            70 => SyntaxKind::Dollar,
-            71 => SyntaxKind::Hash,
-            72 => SyntaxKind::Backslash,
-            73 => SyntaxKind::SourceFile,
-            74 => SyntaxKind::ModDecl,
-            75 => SyntaxKind::UseDecl,
-            76 => SyntaxKind::ErrorDecl,
-            77 => SyntaxKind::RulesDecl,
-            78 => SyntaxKind::FuncDecl,
-            79 => SyntaxKind::StructDecl,
-            80 => SyntaxKind::EnumDecl,
-            81 => SyntaxKind::TraitDecl,
-            82 => SyntaxKind::ImplDecl,
-            83 => SyntaxKind::ExternDecl,
-            84 => SyntaxKind::ParamList,
-            85 => SyntaxKind::ContractClause,
-            86 => SyntaxKind::Block,
-            87 => SyntaxKind::PickStmt,
-            88 => SyntaxKind::PickArm,
-            89 => SyntaxKind::LoopStmt,
-            90 => SyntaxKind::IfStmt,
-            91 => SyntaxKind::DeferStmt,
-            92 => SyntaxKind::Stmt,
-            _ => SyntaxKind::Error,
-        }
+        SyntaxKind::ALL
+            .get(usize::from(raw.0))
+            .copied()
+            .unwrap_or(SyntaxKind::Error)
     }
 
     fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
@@ -232,101 +178,36 @@ impl SyntaxKind {
         )
     }
 
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Whitespace => "WHITESPACE",
-            Self::LineComment => "LINE_COMMENT",
-            Self::BlockComment => "BLOCK_COMMENT",
-            Self::Error => "ERROR",
-            Self::Ident => "IDENT",
-            Self::Keyword => "KEYWORD",
-            Self::IntLit => "INT_LIT",
-            Self::FloatLit => "FLOAT_LIT",
-            Self::InvalidPrefixNum => "INVALID_PREFIX_NUM",
-            Self::StringLit => "STRING_LIT",
-            Self::TemplateString => "TEMPLATE_STRING",
-            Self::CharLit => "CHAR_LIT",
-            Self::DropOp => "OP_DROP",
-            Self::RawOp => "OP_RAW",
-            Self::DiscardOp => "OP_DISCARD",
-            Self::RelayOp => "OP_RELAY",
-            Self::BorrowMut => "OP_BORROW_MUT",
-            Self::BorrowImm => "OP_BORROW_IMM",
-            Self::TrapPanic => "OP_TRAP_PANIC",
-            Self::TrapUnwrap => "OP_TRAP_UNWRAP",
-            Self::DefaultUnwrap => "OP_DEFAULT_UNWRAP",
-            Self::CastUnchecked => "OP_CAST_UNCHECKED",
-            Self::CastWide => "OP_CAST_WIDE",
-            Self::DerefOp => "OP_DEREF",
-            Self::FatPtr => "OP_FAT_PTR",
-            Self::DotDotDot => "DOT_DOT_DOT",
-            Self::DotDot => "DOT_DOT",
-            Self::EqEq => "EQ_EQ",
-            Self::BangEq => "BANG_EQ",
-            Self::LtEq => "LT_EQ",
-            Self::GtEq => "GT_EQ",
-            Self::AmpAmp => "AMP_AMP",
-            Self::PipePipe => "PIPE_PIPE",
-            Self::Shl => "SHL",
-            Self::Shr => "SHR",
-            Self::ShlEq => "SHL_EQ",
-            Self::ShrEq => "SHR_EQ",
-            Self::PlusEq => "PLUS_EQ",
-            Self::MinusEq => "MINUS_EQ",
-            Self::StarEq => "STAR_EQ",
-            Self::SlashEq => "SLASH_EQ",
-            Self::PercentEq => "PERCENT_EQ",
-            Self::AmpEq => "AMP_EQ",
-            Self::PipeEq => "PIPE_EQ",
-            Self::CaretEq => "CARET_EQ",
-            Self::LParen => "L_PAREN",
-            Self::RParen => "R_PAREN",
-            Self::LBrace => "L_BRACE",
-            Self::RBrace => "R_BRACE",
-            Self::LBracket => "L_BRACKET",
-            Self::RBracket => "R_BRACKET",
-            Self::LAngle => "L_ANGLE",
-            Self::RAngle => "R_ANGLE",
-            Self::Semi => "SEMI",
-            Self::Colon => "COLON",
-            Self::Comma => "COMMA",
-            Self::Dot => "DOT",
-            Self::Eq => "EQ",
-            Self::Plus => "PLUS",
-            Self::Minus => "MINUS",
-            Self::Star => "STAR",
-            Self::Slash => "SLASH",
-            Self::Percent => "PERCENT",
-            Self::Bang => "BANG",
-            Self::Question => "QUESTION",
-            Self::Amp => "AMP",
-            Self::Pipe => "PIPE",
-            Self::Caret => "CARET",
-            Self::Tilde => "TILDE",
-            Self::At => "AT",
-            Self::Dollar => "DOLLAR",
-            Self::Hash => "HASH",
-            Self::Backslash => "BACKSLASH",
-            Self::SourceFile => "SOURCE_FILE",
-            Self::ModDecl => "MOD_DECL",
-            Self::UseDecl => "USE_DECL",
-            Self::ErrorDecl => "ERROR_DECL",
-            Self::RulesDecl => "RULES_DECL",
-            Self::FuncDecl => "FUNC_DECL",
-            Self::StructDecl => "STRUCT_DECL",
-            Self::EnumDecl => "ENUM_DECL",
-            Self::TraitDecl => "TRAIT_DECL",
-            Self::ImplDecl => "IMPL_DECL",
-            Self::ExternDecl => "EXTERN_DECL",
-            Self::ParamList => "PARAM_LIST",
-            Self::ContractClause => "CONTRACT_CLAUSE",
-            Self::Block => "BLOCK",
-            Self::PickStmt => "PICK_STMT",
-            Self::PickArm => "PICK_ARM",
-            Self::LoopStmt => "LOOP_STMT",
-            Self::IfStmt => "IF_STMT",
-            Self::DeferStmt => "DEFER_STMT",
-            Self::Stmt => "STMT",
+    /// Any of the string literal forms: plain, raw, block or template.
+    pub const fn is_string_literal(self) -> bool {
+        matches!(
+            self,
+            Self::StringLit | Self::RawStringLit | Self::BlockStringLit | Self::TemplateString
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rowan::Language;
+
+    #[test]
+    fn every_kind_round_trips_through_its_raw_number_and_has_a_unique_name() {
+        let mut names = std::collections::BTreeSet::new();
+        for (index, kind) in SyntaxKind::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, index);
+            let raw = NitpickLanguage::kind_to_raw(*kind);
+            assert_eq!(NitpickLanguage::kind_from_raw(raw), *kind);
+            assert!(
+                names.insert(kind.as_str()),
+                "duplicate name {}",
+                kind.as_str()
+            );
         }
+        assert_eq!(
+            NitpickLanguage::kind_from_raw(rowan::SyntaxKind(u16::MAX)),
+            SyntaxKind::Error
+        );
     }
 }

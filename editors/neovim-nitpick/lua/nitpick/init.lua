@@ -14,7 +14,9 @@ function M.setup(opts)
       vim.lsp.start({
         name = "nitpickd",
         cmd = opts.cmd or { "nitpickd", "--lsp" },
-        root_dir = vim.fs.root(path, { "nitpick.toml", ".git" }) or vim.fs.dirname(path),
+        -- `.nitpick` holds a project's `ide.toml`, so it marks a project
+        -- that has neither a manifest nor a repository yet.
+        root_dir = vim.fs.root(path, { "nitpick.toml", ".nitpick", ".git" }) or vim.fs.dirname(path),
         -- Compiler diagnostics on open and save; `compiler_diagnostics = false` keeps
         -- the server to lexical checks.
         init_options = { compilerDiagnostics = opts.compiler_diagnostics ~= false },
@@ -30,7 +32,7 @@ local function request(method, params, render)
     vim.notify("No nitpickd client attached", vim.log.levels.WARN)
     return
   end
-  client:request(method, params, function(err, result)
+  local function handler(err, result)
     if err then
       vim.notify(err.message, vim.log.levels.ERROR)
     elseif result then
@@ -38,7 +40,19 @@ local function request(method, params, render)
     else
       vim.notify("No matching Nitpick documentation")
     end
-  end, 0)
+  end
+  -- Neovim 0.11 made `request` a method (`client:request`). In 0.10 it is a
+  -- plain function field, and calling it with a colon would pass the client
+  -- where the method name belongs.
+  -- The buffer goes by its own number, not 0: Neovim sends an edit that is
+  -- still waiting ahead of a request only when it knows which buffer the
+  -- request is about, and otherwise the server answers about the old text.
+  local bufnr = vim.api.nvim_get_current_buf()
+  if vim.fn.has("nvim-0.11") == 1 then
+    client:request(method, params, handler, bufnr)
+  else
+    client.request(method, params, handler, bufnr)
+  end
 end
 
 function M.show_failsafe()
@@ -59,9 +73,10 @@ function M.open_docs()
 end
 
 function M.format_buffer()
-  -- Async with a real timeout: the synchronous default (1s) could abandon
-  -- formatting on a larger buffer with nothing to show for it.
-  vim.lsp.buf.format({ async = true, name = "nitpickd", timeout_ms = 10000 })
+  -- Asynchronous, so a large buffer is not abandoned at the synchronous
+  -- default of one second: the edit is applied when the server answers.
+  -- (`timeout_ms` only applies to a synchronous request, so none is given.)
+  vim.lsp.buf.format({ async = true, name = "nitpickd" })
 end
 
 return M
