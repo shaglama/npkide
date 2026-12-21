@@ -129,6 +129,7 @@ fn print_trap_report(path: &str, report: &TrapReport, as_json: bool) {
     if as_json {
         let doc = json!({
             "file": path, "trapped": report.trapped, "exitStatus": report.exit_status, "frames": report.frames,
+            "omittedFrames": report.omitted_frames, "outerFrames": report.outer_frames,
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         return;
@@ -144,16 +145,22 @@ fn print_trap_report(path: &str, report: &TrapReport, as_json: bool) {
     let width = report
         .frames
         .iter()
+        .chain(&report.outer_frames)
         .map(|f| f.function.len())
         .max()
         .unwrap_or(0);
-    for frame in &report.frames {
+    let print = |frame: &nitpick_dap::trap::TrapFrame| {
         let place = match (frame.declared_at_line, &frame.module) {
             (Some(line), _) => format!("{path}:{line}"),
             (None, Some(module)) => format!("module {module}"),
             (None, None) => String::new(),
         };
         println!("  {:width$}  {place}", frame.function);
+    };
+    report.frames.iter().for_each(print);
+    if report.omitted_frames > 0 {
+        println!("  ... {} more frames ...", report.omitted_frames);
+        report.outer_frames.iter().for_each(print);
     }
     println!("Lines are where each function is declared: npkc emits no debug information yet,");
     println!("so the line inside the function is not known.");

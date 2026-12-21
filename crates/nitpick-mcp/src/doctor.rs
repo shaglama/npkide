@@ -172,8 +172,20 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Writes an executable script that this process never holds open for
+    /// writing. Tests run on threads of one process: a child that another
+    /// test forks while a script is being written inherits that open file
+    /// until it execs, and running the script in that moment fails with
+    /// "text file busy". So the text goes to a draft, and `cp` makes the
+    /// script from it as a file of its own.
     fn script(path: &Path, body: &str) -> std::io::Result<()> {
-        fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
+        let draft = path.with_extension("draft");
+        fs::write(&draft, format!("#!/bin/sh\n{body}\n"))?;
+        let _ = fs::remove_file(path);
+        let copied = Command::new("cp").arg(&draft).arg(path).status()?;
+        if !copied.success() {
+            return Err(std::io::Error::other("cp could not write the script"));
+        }
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
     }
 

@@ -423,18 +423,25 @@ export interface OptLegOutcome {
   readonly trappedFailsafeError: string | null;
 }
 
+export interface TrapFrame {
+  readonly symbol: string;
+  readonly function: string;
+  readonly module: string | null;
+  readonly declaredAtLine: number | null;
+  readonly declaredInFile?: string | null;
+  readonly moduleLine?: number | null;
+}
+
 /** First trap in a saved build. Lines are entry-file declarations (one based). */
 export interface TrapReport {
   readonly trapped: boolean;
   readonly exitStatus: number | null;
-  readonly frames: readonly {
-    readonly symbol: string;
-    readonly function: string;
-    readonly module: string | null;
-    readonly declaredAtLine: number | null;
-    readonly declaredInFile?: string | null;
-    readonly moduleLine?: number | null;
-  }[];
+  /** Innermost first. A very deep stack keeps only its innermost frames here. */
+  readonly frames: readonly TrapFrame[];
+  /** Frames left out of a very deep stack, between `frames` and `outerFrames`. */
+  readonly omittedFrames?: number;
+  /** The outermost frames of a very deep stack, `main` last; empty otherwise. */
+  readonly outerFrames?: readonly TrapFrame[];
 }
 
 export interface DualOptDiffResponse {

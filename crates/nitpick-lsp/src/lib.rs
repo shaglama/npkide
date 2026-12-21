@@ -20,7 +20,7 @@ use lsp_types::{
     TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
 };
 use nitpick_borrow::BorrowAnalyzer;
-use nitpick_docs_index::OfflineDocsIndex;
+use nitpick_docs_index::{OfflineDocsIndex, TokenCard};
 use nitpick_failsafe::FailsafeGraphAnalyzer;
 use nitpick_fmt::NitpickFormatter;
 use nitpick_hir::{build_item_tree, WorkspaceManifestService};
@@ -205,11 +205,30 @@ fn open_uris(state: &LspState) -> BTreeSet<String> {
 
 /// Where the name under the cursor is declared: in this document first, then
 /// as an item in another open document, then as an item in a workspace file.
+/// Whether the word at the position is in a comment or in the text of a
+/// string, where a word is prose and names nothing.
+///
+/// The word is judged by where it starts, so the end of a line comment is
+/// still the comment and the place just after a name is still the name.
+/// Code inside a template literal's `&{ ... }` is code.
+fn in_prose(text: &str, params: &Value) -> bool {
+    let word = word_range_at(text, params);
+    nitpick_syntax::token_holding(text, word.start).is_some_and(|t| {
+        matches!(
+            t.kind,
+            SyntaxKind::LineComment | SyntaxKind::BlockComment | SyntaxKind::CharLit
+        ) || t.kind.is_string_literal()
+    })
+}
+
 fn definitions(state: &LspState, params: &Value) -> Vec<Symbol> {
     let uri = uri_of(params);
     let Some(text) = state.buffers.get(uri) else {
         return Vec::new();
     };
+    if in_prose(text, params) {
+        return Vec::new();
+    }
     let word = word_at(text, params);
     if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return Vec::new();
@@ -383,96 +402,41 @@ fn format_config(state: &LspState) -> Result<FormatConfig, String> {
     }
 }
 
-fn word_at<'a>(text: &'a str, params: &Value) -> &'a str {
+/// The bytes of the word at a position: the run of letters, digits and `_`
+/// that holds the position or ends at it. Empty when there is none.
+fn word_range_at(text: &str, params: &Value) -> std::ops::Range<usize> {
+    // A line past the end of the text holds no word. (`offset_at` gives the
+    // end of the text for it, which may be the end of the last word.)
     let line = params
         .pointer("/position/line")
         .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let col = params
-        .pointer("/position/character")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let line = text.lines().nth(line).unwrap_or_default();
-    let mut width = 0;
-    let offset = line
-        .char_indices()
-        .find_map(|(i, ch)| {
-            width += ch.len_utf16();
-            (width > col).then_some(i)
-        })
-        .unwrap_or(line.len());
-    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_';
-    let start = line[..offset].rfind(separator).map_or(0, |pos| {
-        pos + line[pos..].chars().next().map_or(0, char::len_utf8)
-    });
-    let end = line[offset..]
-        .find(separator)
-        .map_or(line.len(), |pos| offset + pos);
-    &line[start..end]
+        .unwrap_or(0);
+    if usize::try_from(line).map_or(true, |line| line >= text.split('\n').count()) {
+        return text.len()..text.len();
+    }
+    let offset = offset_at(text, params);
+    let bytes = text.as_bytes();
+    let in_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let start = offset
+        - bytes[..offset]
+            .iter()
+            .rev()
+            .take_while(|b| in_word(b))
+            .count();
+    let end = offset + bytes[offset..].iter().take_while(|b| in_word(b)).count();
+    start..end
 }
 
-/// Recognizes diagnostic codes (`NITPICK-...`), decision IDs (`D-147`),
-/// Nitpick sigils (`$$m`, `$$i`, `?!`, `??!`, `=>!`, `_!`, etc.), or a plain word.
-fn token_or_code_at<'a>(text: &'a str, params: &Value) -> &'a str {
-    let line_idx = params
-        .pointer("/position/line")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let col = params
-        .pointer("/position/character")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let line = text.lines().nth(line_idx).unwrap_or_default();
-    let mut width = 0;
-    let offset = line
-        .char_indices()
-        .find_map(|(i, ch)| {
-            width += ch.len_utf16();
-            (width > col).then_some(i)
-        })
-        .unwrap_or(line.len());
-
-    // 1. Check hyphenated diagnostic/decision code spanning `offset`.
-    let code_sep = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-';
-    let cs = line[..offset].rfind(code_sep).map_or(0, |pos| {
-        pos + line[pos..].chars().next().map_or(0, char::len_utf8)
-    });
-    let ce = line[offset..]
-        .find(code_sep)
-        .map_or(line.len(), |pos| offset + pos);
-    let candidate = &line[cs..ce];
-    if candidate.starts_with("NITPICK-")
-        || candidate
-            .strip_prefix("D-")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return candidate;
-    }
-
-    // 2. Check Nitpick multi-character sigils at or overlapping `offset`.
-    const SIGILS: &[&str] = &[
-        "$$m", "$$i", "??!", "=>!", "!!!", "+%=", "-%=", "*%=", "<=>", "..*", "..^", "?!", "?|",
-        "??", "?.", "=>", "<-", "->", "_?", "_!", "_~", "_^", "+%", "-%", "*%", "|>", "<|",
-    ];
-    for &sigil in SIGILS {
-        let lo = offset.saturating_sub(sigil.len().saturating_sub(1));
-        let hi = (offset + 1).min(line.len());
-        for start in lo..hi {
-            if line.is_char_boundary(start)
-                && line[start..].starts_with(sigil)
-                && offset < start + sigil.len()
-            {
-                return &line[start..start + sigil.len()];
-            }
-        }
-    }
-
-    word_at(text, params)
+fn word_at<'a>(text: &'a str, params: &Value) -> &'a str {
+    &text[word_range_at(text, params)]
 }
 
+/// The reference card for the word at a position, by full-text search: the
+/// answer to an explicit request for documentation, where the best match is
+/// wanted even when no section is about the word alone.
 fn doc_at(state: &LspState, params: &Value) -> Option<nitpick_proto::domain::DocCard> {
     let uri = params.pointer("/textDocument/uri")?.as_str()?;
-    let query = token_or_code_at(state.buffers.get(uri)?, params);
+    let query = word_at(state.buffers.get(uri)?, params);
     if query.is_empty() {
         return None;
     }
@@ -625,6 +589,62 @@ fn to_lsp_text_edit(edit: nitpick_proto::domain::TextEditHunk) -> TextEdit {
     }
 }
 
+/// What the editor shows for the place the pointer rests on.
+///
+/// - An operator shows its row of the Operator Reference, and an integer
+///   literal its value in every base.
+/// - A name the workspace declares shows its declaration.
+/// - A keyword, or a word the reference has a section about, shows the start
+///   of that section.
+/// - A comment, a string and a name nobody declared show nothing.
+fn hover(state: &LspState, params: &Value) -> Value {
+    let Some(text) = state.buffers.get(uri_of(params)) else {
+        return Value::Null;
+    };
+    let docs = state
+        .docs
+        .get_or_init(|| OfflineDocsIndex::from_bundled().ok())
+        .as_ref();
+    let offset = offset_at(text, params);
+    let token = docs.map_or(
+        TokenCard::Word {
+            start: offset,
+            end: offset,
+        },
+        |index| index.token_card(text, offset),
+    );
+    match token {
+        TokenCard::Quiet | TokenCard::Nothing => Value::Null,
+        TokenCard::Card {
+            markdown,
+            start,
+            end,
+        } => {
+            let lines = LineIndex::new(text);
+            json!({
+                "contents": {"kind": "markdown", "value": markdown},
+                "range": Range::new(position_in(&lines, start), position_in(&lines, end)),
+            })
+        }
+        TokenCard::Word { .. } => {
+            if let Some(decl) = definitions(state, params).into_iter().next() {
+                return json!({"contents": {
+                    "kind": "markdown",
+                    "value": format!("```nitpick\n{}\n```", decl.signature),
+                }});
+            }
+            let word = word_at(text, params);
+            docs.and_then(|index| index.word_card(word).ok().flatten())
+                .map_or(Value::Null, |card| {
+                    json!({"contents": {
+                        "kind": "markdown",
+                        "value": nitpick_docs_index::closed_fences(&card.markdown_excerpt),
+                    }})
+                })
+        }
+    }
+}
+
 pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
     let syntax = SyntaxEngine::new();
     let fmt = NitpickFormatter::new();
@@ -704,23 +724,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             }
             Ok(Value::Array(items))
         }
-        // A name the user declared shows its declaration; any other word
-        // (a keyword, a built-in, a diagnostic code, or a Nitpick sigil) shows its reference card.
-        "textDocument/hover" => Ok(definitions(state, &req.params)
-            .into_iter()
-            .next()
-            .map(|decl| {
-                json!({"contents":{
-                    "kind": "markdown",
-                    "value": format!("```nitpick\n{}\n```", decl.signature),
-                }})
-            })
-            .or_else(|| {
-                doc_at(state, &req.params).map(
-                    |card| json!({"contents":{"kind":"markdown","value":card.markdown_excerpt}}),
-                )
-            })
-            .unwrap_or(Value::Null)),
+        "textDocument/hover" => Ok(hover(state, &req.params)),
         "textDocument/definition" => {
             let locations: Vec<Value> = definitions(state, &req.params)
                 .into_iter()
@@ -760,6 +764,13 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .map(|i| {
                     use nitpick_hir::ItemKind;
                     let range = Range::new(position_in(&lines, i.start_byte as usize), position_in(&lines, i.end_byte as usize));
+                    // Where the name is written, so that choosing the entry
+                    // puts the cursor on the name and not on a comment above it.
+                    let selection = if i.name_start_byte < i.name_end_byte {
+                        Range::new(position_in(&lines, i.name_start_byte as usize), position_in(&lines, i.name_end_byte as usize))
+                    } else {
+                        range
+                    };
                     let kind = match i.kind {
                         ItemKind::Func | ItemKind::Extern => 12,
                         ItemKind::Struct => 23,
@@ -768,7 +779,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                         ItemKind::Impl => 5,
                         ItemKind::Error | ItemKind::Rules | ItemKind::Unit | ItemKind::Macro => 14,
                     };
-                    json!({ "name": i.name, "kind": kind, "detail": format!("{:?}", i.kind), "range": range, "selectionRange": range })
+                    json!({ "name": i.name, "kind": kind, "detail": format!("{:?}", i.kind), "range": range, "selectionRange": selection })
                 })
                 .collect();
             Ok(Value::Array(syms))
@@ -1291,6 +1302,171 @@ mod tests {
             ),
         );
         assert!(state.buffers.is_empty());
+    }
+
+    #[test]
+    fn hover_explains_operators_and_numbers_and_stays_out_of_prose() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        let text = "mod:a;\n// see twice and ?! below\nfunc:scale = int32(int32:value) {\n    string:s = \"twice ?! pass\";\n    int32:total = twice(value) ?! EBoom;\n    tryte:t = 1T01t;\n    pass total +% unknown_name;\n};\nfunc:twice = int32(int32:n) { pass n + n; };\n";
+        state.buffers.insert(uri.to_owned(), text.to_owned());
+        let ask = |method: &str, line: u32, needle: &str| {
+            let row = text.lines().nth(line as usize).unwrap_or_default();
+            let character = row
+                .find(needle)
+                .map_or(0, |at| row[..at].encode_utf16().count());
+            handle_request_sync(
+                &state,
+                &make_test_request(
+                    1,
+                    method,
+                    json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+                ),
+            )
+            .result
+            .unwrap_or_default()
+        };
+        let shown = |line: u32, needle: &str| {
+            ask("textDocument/hover", line, needle)["contents"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        // An operator: its row of the Operator Reference, with the range of
+        // the operator so the editor underlines exactly it.
+        let unwrap = ask("textDocument/hover", 4, "?!");
+        assert_eq!(unwrap["contents"]["kind"], "markdown");
+        assert!(
+            shown(4, "?!").starts_with("**`?!`** — Emphatic Unwrap"),
+            "{unwrap}"
+        );
+        assert_eq!(
+            unwrap["range"],
+            json!({"start": {"line": 4, "character": 31}, "end": {"line": 4, "character": 33}})
+        );
+        assert!(shown(6, "+%").starts_with("**`+%`** — Add, wrapping"));
+        // A number: its value in every base.
+        let number = shown(5, "1T01t");
+        assert!(number.contains("| decimal | `19` |"), "{number}");
+        assert!(number.contains("| balanced nonary | `21n` |"), "{number}");
+        // A declared name still shows its declaration, a keyword its section.
+        assert!(shown(4, "twice").contains("func:twice = int32(int32:n)"));
+        assert!(!shown(6, "pass").is_empty());
+        // The same words in a comment or a string are prose: no hover, and
+        // no jump to a definition either.
+        for (line, needle) in [
+            (1, "twice"),
+            (1, "?!"),
+            (3, "twice"),
+            (3, "?!"),
+            (3, "pass"),
+        ] {
+            assert_eq!(
+                ask("textDocument/hover", line, needle),
+                Value::Null,
+                "{line} {needle}"
+            );
+            assert_eq!(
+                ask("textDocument/definition", line, needle),
+                json!([]),
+                "{line} {needle}"
+            );
+        }
+        assert_eq!(
+            ask("textDocument/definition", 4, "twice")[0]["range"]["start"]["line"],
+            8
+        );
+        // A name nobody declared and the reference has no section about
+        // shows nothing, instead of whichever section mentions the word.
+        assert_eq!(ask("textDocument/hover", 6, "unknown_name"), Value::Null);
+    }
+
+    #[test]
+    fn names_inside_a_template_interpolation_are_code_and_comment_ends_are_prose() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/t.npk";
+        let text = "mod:t;\nfunc:twice = int32(int32:n) { pass n + n; };\nfunc:show = string(int32:count) {\n    // twice\n    pass `twice is &{twice(count) +% 1i32} here`;\n};\n";
+        state.buffers.insert(uri.to_owned(), text.to_owned());
+        let ask = |method: &str, line: u32, character: usize| {
+            handle_request_sync(
+                &state,
+                &make_test_request(
+                    1,
+                    method,
+                    json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+                ),
+            )
+            .result
+            .unwrap_or_default()
+        };
+        let row = text.lines().nth(4).unwrap_or_default();
+        let col = |needle: &str| row.find(needle).unwrap_or(usize::MAX);
+        // `twice` inside `&{ ... }` is the function: it has a definition and
+        // shows its declaration. So does a parameter, and the operator and
+        // the number beside them get their cards.
+        let call = col("twice(count)");
+        assert_eq!(
+            ask("textDocument/definition", 4, call)[0]["range"]["start"]["line"],
+            1
+        );
+        let hover = ask("textDocument/hover", 4, call);
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .is_some_and(|v| v.contains("func:twice = int32(int32:n)")),
+            "{hover}"
+        );
+        assert_eq!(
+            ask("textDocument/definition", 4, col("count"))[0]["range"]["start"]["line"],
+            2
+        );
+        let wrapping = ask("textDocument/hover", 4, col("+%"));
+        assert!(
+            wrapping["contents"]["value"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("**`+%`**")),
+            "{wrapping}"
+        );
+        let number = ask("textDocument/hover", 4, col("1i32"));
+        assert!(number["contents"]["value"]
+            .as_str()
+            .is_some_and(|v| v.contains("| decimal | `1` |")));
+        // The same word in the template's own text is text.
+        let words = col("twice is");
+        assert_eq!(ask("textDocument/hover", 4, words), Value::Null);
+        assert_eq!(ask("textDocument/definition", 4, words), json!([]));
+        assert_eq!(ask("textDocument/hover", 4, col("here")), Value::Null);
+        // The end of a line comment is still the comment: with the cursor
+        // just after its last word, there is nothing to jump to.
+        let comment = text.lines().nth(3).unwrap_or_default();
+        assert_eq!(ask("textDocument/definition", 3, comment.len()), json!([]));
+        // Just after a name in code, the name is still found.
+        assert_eq!(
+            ask("textDocument/definition", 4, call + "twice".len())[0]["range"]["start"]["line"],
+            1
+        );
+        // A position past the last line means no word, not the last one.
+        let mut ends_in_a_name = LspState::default();
+        let bare = "file:///ws/bare.npk";
+        ends_in_a_name.buffers.insert(
+            bare.to_owned(),
+            "func:twice = int32() { pass 2i32; };\ntwice".to_owned(),
+        );
+        let beyond = |line: u32| {
+            handle_request_sync(
+                &ends_in_a_name,
+                &make_test_request(
+                    1,
+                    "textDocument/definition",
+                    json!({"textDocument":{"uri":bare},"position":{"line":line,"character":0}}),
+                ),
+            )
+            .result
+            .unwrap_or_default()
+        };
+        assert_eq!(beyond(1)[0]["range"]["start"]["line"], 0);
+        assert_eq!(beyond(2), json!([]));
+        assert_eq!(beyond(u32::MAX), json!([]));
     }
 
     #[test]

@@ -834,23 +834,43 @@ mod tests {
         Ok(())
     }
 
+    /// Writes an executable script that this process never holds open for
+    /// writing. Tests run on threads of one process: a child that another
+    /// test forks while a script is being written inherits that open file
+    /// until it execs, and running the script in that moment fails with
+    /// "text file busy". So the text goes to a draft, and `cp` makes the
+    /// script from it as a file of its own.
+    #[cfg(unix)]
+    pub(crate) fn write_script(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let draft = path.with_extension("draft");
+        std::fs::write(&draft, text)?;
+        let _ = std::fs::remove_file(path);
+        let copied = std::process::Command::new("cp")
+            .arg(&draft)
+            .arg(path)
+            .status()?;
+        if !copied.success() {
+            return Err(std::io::Error::other("cp could not write the script"));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    }
+
     /// A stand-in for an old Z3: refuses `lp.dio=false`, answers otherwise.
     #[cfg(unix)]
     #[tokio::test]
     async fn retries_without_the_flag_an_old_z3_refuses() -> ProtoResult<()> {
-        use std::os::unix::fs::PermissionsExt;
         let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
             detail: e.to_string(),
         };
         let dir = std::env::temp_dir().join(format!("nitpick-z3-old-{}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(io)?;
         let fake = dir.join("z3");
-        std::fs::write(
+        write_script(
             &fake,
             "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"lp.dio=false\" ]; then\n    echo \"ERROR: invalid parameter, unknown module 'lp'\"\n    exit 110\n  fi\ndone\ncat >/dev/null\necho unsat\n",
         )
         .map_err(io)?;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
 
         let mut svc = Z3VerifierService::in_memory()?;
         svc.z3_path = Some(fake);

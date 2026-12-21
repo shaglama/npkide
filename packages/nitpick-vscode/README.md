@@ -13,7 +13,7 @@ The extension starts `nitpickd --lsp` over stdio. If startup fails, the message 
 
 ## Find and edit code
 
-- Press **F12** to go to a declaration, or **Shift+F12** to find workspace references. Hover to see a declaration's signature or a Markdown card from the bundled reference (including sigils like `_!`, `?!`, `$$m`, and diagnostic/decision codes like `D-179`).
+- Press **F12** to go to a declaration, or **Shift+F12** to find workspace references. Hover a name to see its signature, a keyword to see its reference section, an operator such as `?!` or `+%` to see its row of the Operator Reference and its precedence, or an integer literal to see its value in every base (balanced ternary and nonary included).
 - Press **Ctrl+T** (**Cmd+T** on macOS) to search for workspace symbols by part of a name. These include functions, modules, types, errors and rule sets, including unsaved changes in open files. Narrow a broad query to see beyond the first 250 results.
 - Use **Ctrl+Shift+O** (**Cmd+Shift+O** on macOS) for the current file's outline, and code folding on braced blocks and block comments.
 - Completion offers all 170 Nitpick keywords, all 22 `SystemFailsafeError` names, and declarations across open and indexed workspace files.

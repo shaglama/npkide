@@ -62,87 +62,16 @@ impl IntInterval {
     }
 }
 
-fn parse_balanced_ternary(digits: &str) -> Option<i128> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut acc: i128 = 0;
-    for b in digits.bytes() {
-        let d = match b {
-            b'0' => 0,
-            b'1' => 1,
-            b'T' | b't' => -1,
-            _ => return None,
-        };
-        acc = acc.checked_mul(3)?.checked_add(d)?;
-    }
-    Some(acc)
-}
-
-fn parse_balanced_nonary(digits: &str) -> Option<i128> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut acc: i128 = 0;
-    for b in digits.bytes() {
-        let d = match b {
-            b'0'..=b'4' => i128::from(b - b'0'),
-            b'a'..=b'd' => -i128::from(b - b'a' + 1),
-            b'A'..=b'D' => -i128::from(b - b'A' + 1),
-            _ => return None,
-        };
-        acc = acc.checked_mul(9)?.checked_add(d)?;
-    }
-    Some(acc)
-}
-
+/// The value of an integer written in a rule: a literal as the compiler
+/// reads it (`100`, `1_000i64`, `0FFhex`, `1T0t`), with an optional sign.
 pub fn parse_nitpick_int(raw: &str) -> Option<i128> {
-    let trimmed = raw.trim();
-    let (negative, rest) = match trimmed.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, trimmed),
+    let text = raw.trim();
+    let (negative, literal) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, text),
     };
-    let s = rest.replace('_', "");
-    if s.is_empty() {
-        return None;
-    }
-    let stripped = [
-        "i4096", "i2048", "i1024", "i512", "i256", "i128", "i64", "i32", "i16", "i8", "u4096",
-        "u2048", "u1024", "u512", "u256", "u128", "u64", "u32", "u16", "u8",
-    ]
-    .iter()
-    .find_map(|sfx| {
-        let head = s.strip_suffix(sfx)?;
-        (!head.is_empty()).then_some(head)
-    })
-    .unwrap_or(&s);
-
-    let val = if let Some(digits) = stripped.strip_suffix("hex") {
-        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 16).ok())?
-    } else if let Some(digits) = stripped.strip_suffix("oct") {
-        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 8).ok())?
-    } else if let Some(digits) = stripped.strip_suffix("bin") {
-        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 2).ok())?
-    } else if let Some(digits) = stripped
-        .strip_suffix("tri")
-        .or_else(|| stripped.strip_suffix("ter"))
-        .or_else(|| stripped.strip_suffix('t'))
-    {
-        parse_balanced_ternary(digits)
-    } else if let Some(digits) = stripped
-        .strip_suffix("non")
-        .or_else(|| stripped.strip_suffix('n'))
-    {
-        parse_balanced_nonary(digits)
-    } else {
-        stripped.parse::<i128>().ok()
-    }?;
-
-    if negative {
-        val.checked_neg()
-    } else {
-        Some(val)
-    }
+    let value = i128::from(nitpick_syntax::int_literal(literal)?.value);
+    Some(if negative { -value } else { value })
 }
 
 fn parse_nitpick_float(raw: &str) -> Option<f64> {
@@ -238,7 +167,9 @@ fn eval_clause_value(
         if k == 0 {
             return None;
         }
-        let equal = v.rem_euclid(k) == r;
+        // Nitpick's `%` keeps the dividend's sign: `-7 % 2` is `-1`
+        // (Operator Reference §1; confirmed by running a built program).
+        let equal = v.checked_rem(k)? == r;
         return Some(equal != negated);
     }
     // `$.len` comparison clauses against vacant zero (length 0).
@@ -1047,27 +978,23 @@ impl LimitRuleAnalyzer {
         for (i, tok) in tokens.iter().enumerate() {
             // A loop header runs from the keyword to its body's `{`, over as
             // many lines as the author used. Allow statement boundaries,
-            // labelled loops (`label: while`), and attributed loops (`#[...] while`).
-            let starts_statement = i.checked_sub(1).is_none_or(|p| {
-                matches!(
-                    tokens[p].kind,
-                    SyntaxKind::Semi
-                        | SyntaxKind::LBrace
-                        | SyntaxKind::RBrace
-                        | SyntaxKind::RBracket
-                ) || (tokens[p].kind == SyntaxKind::Colon
-                    && p >= 1
-                    && tokens[p - 1].kind == SyntaxKind::Ident
-                    && p.checked_sub(2).is_none_or(|pp| {
-                        matches!(
-                            tokens[pp].kind,
-                            SyntaxKind::Semi
-                                | SyntaxKind::LBrace
-                                | SyntaxKind::RBrace
-                                | SyntaxKind::RBracket
-                        )
-                    }))
-            });
+            // labelled loops (`outer: while`), and attributed loops (`#[...] while`).
+            let after_boundary = |at: usize| {
+                at.checked_sub(1).is_none_or(|p| {
+                    matches!(
+                        tokens[p].kind,
+                        SyntaxKind::Semi
+                            | SyntaxKind::LBrace
+                            | SyntaxKind::RBrace
+                            | SyntaxKind::RBracket
+                    )
+                })
+            };
+            let labelled = i >= 2
+                && tokens[i - 1].kind == SyntaxKind::Colon
+                && tokens[i - 2].kind == SyntaxKind::Ident
+                && after_boundary(i - 2);
+            let starts_statement = after_boundary(i) || labelled;
             let is_loop = tok.kind == SyntaxKind::Keyword
                 && matches!(tok.text, "while" | "when")
                 && starts_statement
@@ -1339,6 +1266,74 @@ mod tests {
         assert_eq!(samples("EvenIdx", &["3i32", "4i32"]), [false, true]);
         // A misspelled rule passes nothing.
         assert_eq!(samples("r_smal", &["1i32"]), [false]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remainder_rules_keep_the_dividends_sign_and_read_every_base() -> ProtoResult<()> {
+        // `-7 % 2` is `-1` in Nitpick, so an odd negative number does not
+        // satisfy `$ % 2 == 1`, and does satisfy `$ % 2 == -1`.
+        let src = "Rules<int32>:OddUp = { $ % 2i32 == 1i32 };\nRules<int32>:OddDown = { $ % 2i32 == -1i32 };\nRules<int32>:Byte = { $ >= 0i32, $ <= 0FFhex };\nRules<int32>:Tern = { $ >= 0TTt, $ <= 11t };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        let samples = |rule: &str, lits: &[&str]| -> Vec<bool> {
+            analyzer
+                .evaluate_samples(
+                    rule,
+                    &lits.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                )
+                .into_iter()
+                .map(|(_, ok)| ok)
+                .collect()
+        };
+        assert_eq!(
+            samples("OddUp", &["7i32", "-7i32", "4i32"]),
+            [true, false, false]
+        );
+        assert_eq!(
+            samples("OddDown", &["7i32", "-7i32", "-4i32"]),
+            [false, true, false]
+        );
+        // Bounds written in another base are read as the compiler reads them.
+        assert_eq!(
+            samples("Byte", &["0FFhex", "100hex", "255", "256", "-1"]),
+            [true, false, true, false, false]
+        );
+        assert_eq!(
+            samples("Tern", &["0TTt", "11t", "-5", "5", "0"]),
+            [true, true, false, false, true]
+        );
+        let rep = analyzer
+            .analyze_rules(&SyntaxEngine::new().parse_cst(src), &empty_bundle())
+            .await?;
+        let summary = |name: &str| {
+            rep.rules
+                .iter()
+                .find(|r| r.rule_name == name)
+                .map(|r| r.interval_summary.clone())
+        };
+        assert_eq!(summary("Byte").as_deref(), Some("[0, 255]"));
+        assert_eq!(summary("Tern").as_deref(), Some("[-4, 4]"));
+        // Text that is not one literal is not a number.
+        for not_a_number in ["", "x", "1 + 1", "--1", "0x10", "9223372036854775808"] {
+            assert_eq!(parse_nitpick_int(not_a_number), None, "{not_a_number}");
+        }
+        assert_eq!(parse_nitpick_int(" -1_000i64 "), Some(-1000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_labelled_loop_without_a_bound_is_flagged_like_any_other() -> ProtoResult<()> {
+        let src = "func:run = int32(int32:start) {\n    int32:n = start;\n    outer: while (n > 0i32) {\n        n -= 1i32;\n    }\n    inner: when (n > 0i32) unbounded { n = 0i32; }\n    bounded: while (n > 0i32) decreases n { n -= 1i32; }\n    is (n > 0i32) : 1i32 : 2i32;\n    pass n;\n};\n";
+        let rep = LimitRuleAnalyzer::new()
+            .analyze_rules(&SyntaxEngine::new().parse_cst(src), &empty_bundle())
+            .await?;
+        let lines: Vec<u32> = rep
+            .unbounded_or_missing_decreases
+            .iter()
+            .map(|d| d.range.start_line)
+            .collect();
+        // Only the first loop: the other two say why they end.
+        assert_eq!(lines, [3], "{:?}", rep.unbounded_or_missing_decreases);
         Ok(())
     }
 

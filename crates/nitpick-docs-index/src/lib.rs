@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -9,6 +10,9 @@ use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::DocsIndexPort;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+
+mod cards;
+pub use cards::{closed_fences, literal_in, number_card, OperatorCard, TokenCard, NO_LITERAL};
 
 const BUNDLED_DOCS_JSON: &str = include_str!("../../../assets/docs-bundle/docs_bundle.json");
 
@@ -62,11 +66,14 @@ pub struct OfflineDocsIndex {
     /// Every section in bundle order; a section's id is its position here.
     sections: Vec<BundleEntry>,
     examples: Vec<RunnableExample>,
+    /// The Operator Reference's table rows, by the operator's spelling.
+    operators: BTreeMap<String, OperatorCard>,
 }
 
 impl std::fmt::Debug for OfflineDocsIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OfflineDocsIndex")
+            .field("operator_count", &self.operators.len())
             .field("section_count", &self.sections.len())
             .field("example_count", &self.examples.len())
             .finish()
@@ -130,10 +137,68 @@ impl OfflineDocsIndex {
             .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
             })?;
+        let operators =
+            cards::read_operator_cards(bundle.entries.iter().enumerate().map(|(id, entry)| {
+                (
+                    id,
+                    entry.rel_path.as_str(),
+                    entry.title.as_str(),
+                    entry.markdown.as_str(),
+                )
+            }));
         Ok(Self {
             conn: Mutex::new(conn),
             sections: bundle.entries,
             examples: bundle.examples,
+            operators,
+        })
+    }
+
+    /// The Operator Reference's row for an operator as written, such as `?!`.
+    pub fn operator_card(&self, spelling: &str) -> Option<&OperatorCard> {
+        self.operators.get(spelling)
+    }
+
+    /// What the token at byte `offset` of `source` has to show: an
+    /// operator's reference row, a number's value in every base, nothing
+    /// inside a comment or a string, or a word for the caller to look up.
+    pub fn token_card(&self, source: &str, offset: usize) -> TokenCard {
+        let levels = self
+            .operators
+            .values()
+            .filter_map(|card| card.precedence.as_ref().map(|(level, _)| *level))
+            .max()
+            .unwrap_or(0);
+        cards::token_card(source, offset, |spelling| {
+            self.operator_card(spelling)
+                .map(|card| card.markdown(levels))
+        })
+    }
+
+    /// The reference card for a word of source. A keyword always has one. Any
+    /// other word has one only when a section is about it, which is to say
+    /// its title names the word as code (`` `exit` ``, `` `limit<Rules>` ``):
+    /// a full-text search finds some section for almost any word, and showing
+    /// that under a local variable called `total` is noise.
+    pub fn word_card(&self, word: &str) -> ProtoResult<Option<DocCard>> {
+        let word = word.trim();
+        if word.is_empty() {
+            return Ok(None);
+        }
+        let names_it = |card: &DocCard| {
+            card.title.split('`').skip(1).step_by(2).any(|code| {
+                code.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|part| part == word)
+            })
+        };
+        let mut hits = self.query_fts(word, 24)?;
+        if let Some(at) = hits.iter().position(names_it) {
+            return Ok(Some(hits.swap_remove(at)));
+        }
+        Ok(if nitpick_syntax::is_keyword(word) && !hits.is_empty() {
+            Some(hits.swap_remove(0))
+        } else {
+            None
         })
     }
 
@@ -304,6 +369,106 @@ impl DocsIndexPort for OfflineDocsIndex {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn every_operator_the_reference_tabulates_has_a_card() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        // The sigils a reader is most likely to stop on, with the name the
+        // bundled Operator Reference gives each.
+        for (spelling, name) in [
+            ("?!", "Emphatic Unwrap"),
+            ("?|", "Result Fallback"),
+            ("??", "Null Coalesce"),
+            ("??!", "Emphatic Coalesce"),
+            ("?.", "Safe Navigation"),
+            ("_?", "Drop"),
+            ("_!", "Raw"),
+            ("_^", "Relay"),
+            ("_~", "Discard"),
+            ("!!!", "Failsafe Shorthand"),
+            ("=>", "Safe Cast"),
+            ("=>!", "Unchecked Cast"),
+            ("+%", "Add, wrapping"),
+            ("*%=", "Multiply wrapping & Assign"),
+            ("<=>", "Spaceship"),
+            ("@", "Address-Of"),
+            ("$$i", "Shared claim"),
+            ("$$m", "Exclusive claim"),
+            ("<-", "Dereference"),
+            ("..", "Inclusive Range"),
+            ("...", "Exclusive Range"),
+            ("||", "Logical OR"),
+            ("|=", "Bitwise OR & Assign"),
+            ("%", "Modulo"),
+        ] {
+            let card = idx.operator_card(spelling);
+            assert_eq!(card.map(|c| c.name.as_str()), Some(name), "{spelling}");
+        }
+        let unwrap = idx
+            .operator_card("?!")
+            .map(|c| c.markdown(19))
+            .unwrap_or_default();
+        assert!(
+            unwrap.starts_with("**`?!`** — Emphatic Unwrap\n\nUnwraps a Result."),
+            "{unwrap}"
+        );
+        assert!(
+            unwrap.contains("Example: `val = fn() ?! Timeout;`"),
+            "{unwrap}"
+        );
+        assert!(
+            unwrap.contains("Precedence: level 17 of 19, Null Coalescing / Emphatic Unwrap."),
+            "{unwrap}"
+        );
+        assert!(
+            unwrap.contains("*Operator Reference: 5. Result & Safety (Error Handling)*"),
+            "{unwrap}"
+        );
+        // A row's bars arrive unescaped, and no card is cut inside a code span.
+        let fallback = idx
+            .operator_card("?|")
+            .map(|c| c.markdown(19))
+            .unwrap_or_default();
+        assert!(
+            fallback.contains("Example: `val = fn() ?| 0i32;`"),
+            "{fallback}"
+        );
+        for card in idx.operators.values() {
+            let shown = card.markdown(19);
+            assert_eq!(shown.matches('`').count() % 2, 0, "{}", card.spelling);
+            assert!(!card.name.is_empty(), "{}", card.spelling);
+            // Every card can be opened whole in the Docs pane.
+            assert!(idx.section(card.section_id).is_some(), "{}", card.spelling);
+        }
+        // Through the lexer: the operator in code has the card, the same
+        // characters in a comment do not.
+        let src = "int32:v = f() ?! E9; // ?!";
+        let code = src.find("?!").unwrap_or(0);
+        assert!(
+            matches!(idx.token_card(src, code), TokenCard::Card { start, end, .. } if (start, end) == (code, code + 2))
+        );
+        assert_eq!(idx.token_card(src, src.len() - 1), TokenCard::Quiet);
+        assert_eq!(idx.token_card(src, 0), TokenCard::Word { start: 0, end: 5 });
+        Ok(())
+    }
+
+    #[test]
+    fn a_word_has_a_card_only_when_the_reference_is_about_it() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        // Every keyword has something to show.
+        for keyword in nitpick_syntax::KEYWORDS {
+            assert!(idx.word_card(keyword)?.is_some(), "{keyword}");
+        }
+        for keyword in ["failsafe", "defer", "pick", "wild"] {
+            let title = idx.word_card(keyword)?.map(|c| c.title).unwrap_or_default();
+            assert!(title.contains(keyword), "{keyword}: {title}");
+        }
+        // A local name that merely occurs in some section's prose has none.
+        for name in ["total", "counter", "my_buffer", "tmp", "result_code", ""] {
+            assert_eq!(idx.word_card(name)?.map(|c| c.title), None, "{name}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn offline_fts5_searches_under_10ms() -> ProtoResult<()> {

@@ -18,10 +18,9 @@ import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
 import {
   CONDITIONAL_TRAP_ERRORS,
   UNCONDITIONAL_FLOOR_ERRORS,
-  type DocCard,
   type TextEditHunk,
 } from "@nitpick/protocol";
-import { formatCode, searchDocs, type AnalyzePayload } from "./apiClient.js";
+import { fetchHover, formatCode, type AnalyzePayload } from "./apiClient.js";
 import { ALL_170_KEYWORDS, NITPICK_MONARCH } from "./nitpickMonarch.js";
 
 type Quickfix = AnalyzePayload["quickfixes"][number];
@@ -45,8 +44,6 @@ export function publishQuickfixes(
 ): void {
   publishedFixes = model ? { model, fixes, armEdits } : null;
 }
-
-const hoverDocCache = new Map<string, DocCard | null>();
 
 interface LocalDecl {
   name: string;
@@ -273,37 +270,11 @@ export function ensureNitpickMonacoRegistered(): void {
     },
   });
 
-  monaco.languages.registerHoverProvider("nitpick", {
-    async provideHover(model, position) {
-      const found = tokenAtPosition(model, position);
-      if (!found) return null;
-      const local = collectLocalDecls(model).find((d) => d.name === found.token);
-      if (local) {
-        return {
-          range: found.range,
-          contents: [{ value: `\`\`\`nitpick\n${local.signature}\n\`\`\`` }],
-        };
-      }
-      if (!hoverDocCache.has(found.token)) {
-        const res = await searchDocs(found.token);
-        const top = res?.hits?.[0] ?? null;
-        if (hoverDocCache.size > 120) hoverDocCache.clear();
-        hoverDocCache.set(found.token, top);
-      }
-      const card = hoverDocCache.get(found.token);
-      if (!card) return null;
-      return {
-        range: found.range,
-        contents: [
-          { value: `**${card.title}**` },
-          { value: card.markdownExcerpt },
-        ],
-      };
-    },
-  });
-
   monaco.languages.setLanguageConfiguration("nitpick", {
     comments: { lineComment: "//", blockComment: ["/*", "*/"] },
+    // `<` and `>` are not listed: they are comparisons, and halves of
+    // `->`, `<-`, `=>` and `<=>`, far more often than they enclose a type
+    // argument, and a bracket matcher cannot tell which.
     brackets: [
       ["{", "}"],
       ["[", "]"],
@@ -322,6 +293,22 @@ export function ensureNitpickMonacoRegistered(): void {
     "nitpick",
     NITPICK_MONARCH as monaco.languages.IMonarchLanguage,
   );
+
+  // Resting the pointer on an operator shows its row of the Operator
+  // Reference, on an integer literal its value in every base, and on a
+  // keyword the start of its reference section. The daemon decides from the
+  // token, so a `?!` inside a comment or a string shows nothing.
+  monaco.languages.registerHoverProvider("nitpick", {
+    async provideHover(model, position) {
+      const card = await fetchHover(model.getValue(), position.lineNumber, position.column);
+      if (!card) return null;
+      const { startLine, startCol, endLine, endCol } = card.range;
+      return {
+        range: new monaco.Range(startLine, startCol, endLine, endCol),
+        contents: [{ value: card.markdown }],
+      };
+    },
+  });
 
   // Format Document (Shift+Alt+F) runs the same npkfmt as the toolbar.
   monaco.languages.registerDocumentFormattingEditProvider("nitpick", {

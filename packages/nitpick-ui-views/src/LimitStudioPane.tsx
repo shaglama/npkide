@@ -1,5 +1,6 @@
 import type { LimitInferenceResponse } from "@nitpick/protocol";
 import { useState } from "react";
+import { parseSignedNitpickInt } from "./literals.js";
 
 export interface SubsumptionOutcome {
   readonly subsumed: boolean;
@@ -15,51 +16,10 @@ export interface LimitStudioPaneProps {
   ) => Promise<SubsumptionOutcome | null>;
 }
 
-function parseBalancedTernary(digits: string): bigint | null {
-  if (!digits.length) return null;
-  let acc = 0n;
-  for (const ch of digits) {
-    if (ch === "0") acc = acc * 3n;
-    else if (ch === "1") acc = acc * 3n + 1n;
-    else if (ch === "T" || ch === "t") acc = acc * 3n - 1n;
-    else return null;
-  }
-  return acc;
-}
-
-function parseBalancedNonary(digits: string): bigint | null {
-  if (!digits.length) return null;
-  let acc = 0n;
-  for (const ch of digits) {
-    if (ch >= "0" && ch <= "4") acc = acc * 9n + BigInt(ch.charCodeAt(0) - 48);
-    else if (ch >= "a" && ch <= "d") acc = acc * 9n - BigInt(ch.charCodeAt(0) - 96);
-    else if (ch >= "A" && ch <= "D") acc = acc * 9n - BigInt(ch.charCodeAt(0) - 64);
-    else return null;
-  }
-  return acc;
-}
-
+/** A number as a rule or a sample writes it: a Nitpick integer literal in
+ *  any base, with an optional minus sign. */
 export function parseSimpleLiteral(raw: string): bigint | null {
-  const trimmed = raw.trim().replace(/_/g, "");
-  if (!trimmed) return null;
-  const neg = trimmed.startsWith("-");
-  const body = neg ? trimmed.slice(1) : trimmed;
-  const literal = body.replace(/[iu](4096|2048|1024|512|256|128|64|32|16|8)$/, "");
-  if (!literal) return null;
-  let val: bigint | null = null;
-  if (/^\d+$/.test(literal)) val = BigInt(literal);
-  else if (/^\d[\da-fA-F]*hex$/.test(literal)) val = BigInt("0x" + literal.slice(0, -3));
-  else if (/^[01]+bin$/.test(literal)) val = BigInt("0b" + literal.slice(0, -3));
-  else if (/^[0-7]+oct$/.test(literal)) val = BigInt("0o" + literal.slice(0, -3));
-  else if (/^[01][01Tt]*(?:tri|ter|t)$/.test(literal)) {
-    const digits = literal.replace(/(?:tri|ter|t)$/, "");
-    val = parseBalancedTernary(digits);
-  } else if (/^[0-4][0-4A-Da-d]*(?:non|n)$/.test(literal)) {
-    const digits = literal.replace(/(?:non|n)$/, "");
-    val = parseBalancedNonary(digits);
-  }
-  if (val === null) return null;
-  return neg ? -val : val;
+  return parseSignedNitpickInt(raw.replace(/\s+/g, ""));
 }
 
 function compareOp(op: string, lhs: bigint, rhs: bigint): boolean | null {
@@ -103,7 +63,8 @@ export function evalClause(
     const k = parseSimpleLiteral(mod[1]);
     const r = parseSimpleLiteral(mod[3]);
     if (k === null || r === null || k === 0n) return null;
-    const rem = ((val % k) + k) % k;
+    // Nitpick's `%` keeps the dividend's sign, as BigInt's does: -7 % 2 is -1.
+    const rem = val % k;
     return mod[2] === "==" ? rem === r : rem !== r;
   }
   const match = /^\s*\$\s*(>=|<=|==|!=|>|<)\s*(\S+)\s*$/.exec(clause);

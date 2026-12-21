@@ -179,9 +179,9 @@ fn is_assign_op(kind: SyntaxKind) -> bool {
             | SyntaxKind::StarEq
             | SyntaxKind::SlashEq
             | SyntaxKind::PercentEq
-            | SyntaxKind::PlusPercentEq
-            | SyntaxKind::MinusPercentEq
-            | SyntaxKind::StarPercentEq
+            | SyntaxKind::PlusWrapEq
+            | SyntaxKind::MinusWrapEq
+            | SyntaxKind::StarWrapEq
     )
 }
 

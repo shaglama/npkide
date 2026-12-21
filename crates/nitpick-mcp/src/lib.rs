@@ -215,6 +215,93 @@ mod tests {
             StatusCode::OK
         );
 
+        // Every answer, page, asset, API or refusal, forbids framing and sniffing.
+        std::fs::create_dir_all(dist.path().join("assets"))?;
+        std::fs::write(dist.path().join("assets/app.js"), "export {};\n")?;
+        for (uri, token) in [
+            ("/", None),
+            ("/assets/app.js", None),
+            ("/api/workbench/files", Some(ui_token.clone())),
+            ("/api/workbench/files", None),
+            ("/mcp", None),
+        ] {
+            let mut request = Request::builder().method("GET").uri(uri);
+            if let Some(token) = token {
+                request = request.header(UI_TOKEN_HEADER, token);
+            }
+            let res = app.clone().oneshot(request.body(Body::empty())?).await?;
+            let header = |name: &str| {
+                res.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            assert_eq!(header("x-frame-options"), "DENY", "{uri}");
+            assert_eq!(
+                header("content-security-policy"),
+                "frame-ancestors 'none'",
+                "{uri}"
+            );
+            assert_eq!(header("x-content-type-options"), "nosniff", "{uri}");
+            assert_eq!(header("referrer-policy"), "no-referrer", "{uri}");
+            if uri == "/assets/app.js" {
+                // `nosniff` makes the declared type the one that counts.
+                assert!(header("content-type").starts_with("application/javascript"));
+            }
+        }
+
+        // Hover: an operator's reference row, a number in every base, a
+        // keyword's section, and nothing inside a comment.
+        let source =
+            "int32:v = f() ?! E9; // ?! here\ntryte:t = 0T10t;\nstring:s = `n &{v +% 1i32} x`;\n";
+        let mut answers = Vec::new();
+        for (line, col) in [(1, 15), (1, 26), (2, 11), (1, 1), (2, 1), (3, 19), (3, 13)] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/workbench/hover")
+                        .header(UI_TOKEN_HEADER, ui_token.clone())
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"content": source, "line": line, "col": col}).to_string(),
+                        ))?,
+                )
+                .await?;
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+            answers.push(serde_json::from_slice::<Value>(&bytes)?);
+        }
+        let text = |v: &Value| v["markdown"].as_str().unwrap_or_default().to_owned();
+        assert!(
+            text(&answers[0]).starts_with("**`?!`** — Emphatic Unwrap"),
+            "{}",
+            answers[0]
+        );
+        assert_eq!(
+            answers[0]["range"],
+            json!({"startLine": 1, "startCol": 15, "endLine": 1, "endCol": 17})
+        );
+        assert_eq!(answers[1], Value::Null, "inside the comment");
+        assert!(
+            text(&answers[2]).contains("| decimal | `-6` |"),
+            "{}",
+            answers[2]
+        );
+        // `int32` is a keyword the reference documents; `tryte` likewise.
+        assert!(!text(&answers[3]).is_empty(), "{}", answers[3]);
+        assert!(answers[3]["sectionId"].is_number());
+        assert!(!text(&answers[4]).is_empty(), "{}", answers[4]);
+        // Code inside a template's `&{ ... }` is code; its words are text.
+        assert!(text(&answers[5]).starts_with("**`+%`**"), "{}", answers[5]);
+        assert_eq!(
+            answers[5]["range"],
+            json!({"startLine": 3, "startCol": 19, "endLine": 3, "endCol": 21})
+        );
+        assert_eq!(answers[6], Value::Null, "the template's own text");
+
         // The served page carries the token the API then accepts.
         let page = app
             .oneshot(

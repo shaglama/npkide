@@ -200,6 +200,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(api_read_file).post(api_write_file),
             )
             .route("/api/workbench/format", post(api_format))
+            .route("/api/workbench/hover", post(api_hover))
             // Analysis includes the active file and all unsaved modules.
             // Keep the ordinary per-request limit on the other routes.
             .route(
@@ -243,7 +244,30 @@ pub fn build_router(state: AppState) -> Router {
         app = app.merge(api).fallback(handle_static_ui);
     }
     app.layer(axum::middleware::from_fn(loopback_only))
+        .layer(axum::middleware::from_fn(browser_guards))
         .with_state(state)
+}
+
+/// Headers that tell a browser how far to trust what this daemon serves.
+///
+/// The workbench page carries the token that approves diffs and saves files.
+/// Another site cannot read it, but it could show the page inside an
+/// invisible frame and get a click on **Approve**; refusing to be framed
+/// closes that. `nosniff` keeps a browser from running a workspace file it was
+/// sent as plain bytes. Nothing here limits the page's own scripts.
+async fn browser_guards(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::HeaderValue;
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    for (name, value) in [
+        ("x-frame-options", "DENY"),
+        ("content-security-policy", "frame-ancestors 'none'"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    res
 }
 
 async fn loopback_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -555,6 +579,53 @@ async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HoverReq {
+    content: String,
+    /// One-based line and one-based UTF-16 column, as the editor counts.
+    line: u32,
+    col: u32,
+}
+
+/// What the editor shows when the pointer rests on a token: an operator's
+/// row of the Operator Reference, an integer literal's value in every base,
+/// or the reference section about a keyword. `null` in a comment, in a
+/// string, and on anything the reference has nothing about.
+async fn api_hover(State(state): State<AppState>, Json(req): Json<HoverReq>) -> Json<Value> {
+    use nitpick_docs_index::TokenCard;
+    let lines = nitpick_syntax::LineIndex::new(&req.content);
+    let offset = lines.offset_utf16(req.line.saturating_sub(1), req.col.saturating_sub(1));
+    let range = |start: usize, end: usize| {
+        let (start_line, start_col) = lines.line_col(start);
+        let (end_line, end_col) = lines.line_col(end);
+        json!({"startLine": start_line, "startCol": start_col, "endLine": end_line, "endCol": end_col})
+    };
+    Json(match state.docs.token_card(&req.content, offset) {
+        TokenCard::Card {
+            markdown,
+            start,
+            end,
+        } => json!({"markdown": markdown, "range": range(start, end)}),
+        TokenCard::Word { start, end } => req
+            .content
+            .get(start..end)
+            .and_then(|word| state.docs.word_card(word).ok().flatten())
+            .map_or(Value::Null, |card| {
+                json!({
+                    "markdown": format!(
+                        "**{}**\n\n{}",
+                        card.title.trim(),
+                        nitpick_docs_index::closed_fences(&card.markdown_excerpt)
+                    ),
+                    "sectionId": card.section_id,
+                    "range": range(start, end),
+                })
+            }),
+        TokenCard::Quiet | TokenCard::Nothing => Value::Null,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1293,12 +1364,15 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("js" | "mjs") => "application/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
         Some("wasm") => "application/wasm",
         Some("ttf") => "font/ttf",
+        Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

@@ -22,7 +22,7 @@ For a quick check without a client, run the following from the extracted Linux a
 JSON
 ```
 
-Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. If the daemon restarts while a bridge is connected, the bridge re-reads the workspace endpoint file and retries once automatically. The daemon removes its endpoint and token files when stopped cleanly; keep session files and tokens private.
+Expect an initialization reply and a documentation result. The bridge finds the daemon through a session file in the runtime directory (`$XDG_RUNTIME_DIR/nitpick`, or `nitpick-<uid>` in the temporary directory), which only you can write. If discovery fails, check that the daemon is running for the same workspace path and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. The workspace's own `.nitpick/mcp-endpoint.json` is a copy for you to look at; the bridge does not go by it, so a file of that name that arrives with a checkout cannot decide where your token is sent. Restart the bridge after restarting the daemon. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so check for a stale session if a daemon was interrupted. Keep session files and tokens private.
 
 ## Tools (16)
 

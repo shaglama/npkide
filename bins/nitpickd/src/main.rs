@@ -82,9 +82,47 @@ fn http_options(args: &[String]) -> Result<(PathBuf, u16, Option<PathBuf>), Stri
         .unwrap_or("0")
         .parse::<u16>()
         .map_err(|_| "invalid --port value")?;
-    let ui =
-        (serve_ui == Some(true)).then(|| PathBuf::from(dist.unwrap_or("apps/nitpick-ide/dist")));
+    let ui = match (serve_ui, dist) {
+        (Some(true), Some(dist)) => Some(PathBuf::from(dist)),
+        (Some(true), None) => {
+            let exe =
+                env::current_exe().map_err(|e| format!("cannot find nitpickd itself: {e}"))?;
+            Some(bundled_ui_dist(&exe).ok_or(
+                "no UI bundle found beside nitpickd; pass --ui-dist PATH (a source checkout builds one with `npm run build`)",
+            )?)
+        }
+        _ => None,
+    };
     Ok((PathBuf::from(workspace.unwrap_or(".")), port, ui))
+}
+
+/// The UI bundle that belongs to this program, for `--serve-ui` without
+/// `--ui-dist`: `share/nitpick-ide/ui-dist` beside an installed `bin/`, or
+/// `apps/nitpick-ide/dist` in the source checkout whose `target/` holds the
+/// program.
+///
+/// It is never looked for under the current directory. The page it holds is
+/// served with the token that saves files and approves diffs, so a folder
+/// someone cloned and started the IDE in must not be able to supply it.
+fn bundled_ui_dist(exe: &std::path::Path) -> Option<PathBuf> {
+    let exe = exe.canonicalize().ok()?;
+    let bin_dir = exe.parent()?;
+    let installed = bin_dir.parent()?.join("share/nitpick-ide/ui-dist");
+    let profile_dir = bin_dir
+        .file_name()
+        .is_some_and(|name| name == "debug" || name == "release");
+    let target_dir = bin_dir.parent()?;
+    let checkout = (profile_dir && target_dir.file_name().is_some_and(|name| name == "target"))
+        .then(|| {
+            target_dir
+                .parent()
+                .map(|root| root.join("apps/nitpick-ide/dist"))
+        })
+        .flatten();
+    [Some(installed), checkout]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.join("index.html").is_file())
 }
 
 async fn run_http_server(
@@ -181,7 +219,7 @@ async fn run_http_server(
 
 fn bind_socket() -> std::io::Result<(tempfile::TempDir, tokio::net::UnixListener)> {
     use std::os::unix::fs::PermissionsExt;
-    let runtime = nitpick_mcp::auth::ensure_secure_runtime_dir()
+    let runtime = nitpick_mcp::auth::private_runtime_dir()
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let dir = tempfile::Builder::new()
         .prefix("s-")
@@ -197,13 +235,7 @@ async fn serve_socket(
 ) -> std::io::Result<()> {
     use hyper_util::{rt::TokioIo, service::TowerToHyperService};
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
-            }
-        };
+        let (stream, _) = listener.accept().await?;
         let service = TowerToHyperService::new(app.clone());
         tokio::spawn(async move {
             let _ = hyper::server::conn::http1::Builder::new()
@@ -341,6 +373,50 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_ui_bundle_is_found_beside_the_program_not_in_the_current_folder(
+    ) -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let root_path = root.path().canonicalize()?;
+        let page = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("index.html"), "<html></html>")
+        };
+        let program = |path: &std::path::Path| {
+            std::fs::create_dir_all(path.parent().unwrap_or(path))?;
+            std::fs::write(path, "")
+        };
+        // An installed tree: bin/nitpickd and share/nitpick-ide/ui-dist.
+        let installed = root_path.join("opt/bin/nitpickd");
+        program(&installed)?;
+        assert_eq!(bundled_ui_dist(&installed), None);
+        page(&root_path.join("opt/share/nitpick-ide/ui-dist"))?;
+        assert_eq!(
+            bundled_ui_dist(&installed),
+            Some(root_path.join("opt/share/nitpick-ide/ui-dist"))
+        );
+        // A source checkout: target/debug/nitpickd and apps/nitpick-ide/dist.
+        let built = root_path.join("src/target/debug/nitpickd");
+        program(&built)?;
+        page(&root_path.join("src/apps/nitpick-ide/dist"))?;
+        assert_eq!(
+            bundled_ui_dist(&built),
+            Some(root_path.join("src/apps/nitpick-ide/dist"))
+        );
+        // A program that merely sits two folders below an `apps/` tree is
+        // not a checkout's build, so that tree is not trusted.
+        let stray = root_path.join("src/tools/bin/nitpickd");
+        program(&stray)?;
+        assert_eq!(bundled_ui_dist(&stray), None);
+        // `--ui-dist` still names any folder, and `--mcp` serves no page.
+        let serve =
+            |args: &[&str]| http_options(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
+        let explicit = serve(&["--serve-ui", "--ui-dist", "some/where"]);
+        assert_eq!(explicit.map(|o| o.2), Ok(Some(PathBuf::from("some/where"))));
+        assert_eq!(serve(&["--mcp"]).map(|o| o.2), Ok(None));
+        Ok(())
+    }
 
     #[test]
     fn doctor_report_checks_working_status() {

@@ -153,6 +153,11 @@ fn map_diagnostics(
 ) {
     let mut by_file: BTreeMap<&str, Vec<&mut LineColRange>> = BTreeMap::new();
     for diag in diagnostics {
+        if diag.rel_path.is_empty() {
+            // No place in any file: shown at the top of the entry file.
+            entry_rel_path.clone_into(&mut diag.rel_path);
+            continue;
+        }
         diag.rel_path = workspace_rel_path(shadow_root, entry_rel_path, &diag.rel_path);
         if validate_safe_rel_path(&diag.rel_path).is_ok() {
             by_file
@@ -227,38 +232,103 @@ pub fn discover_npkc(configured: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Parses real `npkc` stderr format captured in Q2-npkc-shadow.md:
-/// `<CODE> <path>:<line>:<col>: <message>`
+/// The line to show when the compiler refused a program and called nothing
+/// an error.
+///
+/// npkc can stop with a failing status after printing only warnings and
+/// notes. Shown as they are, those read as a program that built with a
+/// remark or two, and nothing says that there is no build. This adds the
+/// missing statement at the top of the entry file.
+fn unexplained_stop(
+    status: &std::process::ExitStatus,
+    diagnostics: &[CompilerDiagnostic],
+    entry_rel_path: &str,
+) -> Option<CompilerDiagnostic> {
+    if status.success() || diagnostics.iter().any(|d| d.severity == "error") {
+        return None;
+    }
+    let how = status.code().map_or_else(
+        || "was stopped by a signal".to_owned(),
+        |code| format!("stopped with exit status {code}"),
+    );
+    Some(CompilerDiagnostic {
+        code: NO_ERROR_LINE_CODE.to_owned(),
+        severity: "error".to_owned(),
+        message: format!(
+            "npkc {how} and reported no error, so nothing was built; the warnings and notes it gave are all it said"
+        ),
+        rel_path: entry_rel_path.to_owned(),
+        range: LineColRange {
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: 1,
+        },
+    })
+}
+
+/// The code on the line this crate adds when npkc fails without an error.
+pub const NO_ERROR_LINE_CODE: &str = "NPKC-NO-ERROR-LINE";
+
+/// Parses the one line format `npkc` writes for every diagnostic
+/// (`diag_line` in the compiler's `diagnostics.npk`):
+///
+/// ```text
+/// NITPICK-TYPE-001 main.npk:3:9: message          an error
+/// warning NITPICK-RESOLVE-014 main.npk:7:5: ...   a warning
+/// note NITPICK-RESOLVE-009 lib/a.npk:2:1: ...     a note ("declared here")
+/// NITPICK-DRIVER-002 <no span>: message           no place in any file
+/// ```
+///
+/// A diagnostic without a place gets an empty `rel_path` and line 1; the
+/// caller puts it at the top of the entry file so that it is still shown.
 pub fn parse_stderr_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
     let mut diags = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with("NITPICK-") {
+        let (severity, body) = if let Some(rest) = trimmed.strip_prefix("warning ") {
+            ("warning", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("note ") {
+            ("info", rest)
+        } else {
+            ("error", trimmed)
+        };
+        if !body.starts_with("NITPICK-") {
             continue;
         }
-        let Some((code, rest)) = trimmed.split_once(' ') else {
+        let Some((code, rest)) = body.split_once(' ') else {
             continue;
         };
         let Some((loc, message)) = rest.split_once(": ") else {
             continue;
         };
         let parts: Vec<&str> = loc.rsplitn(3, ':').collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let col = parts[0].parse::<u32>().unwrap_or(1);
-        let line_no = parts[1].parse::<u32>().unwrap_or(1);
-        let rel_path = parts[2].to_owned();
+        let placed = match parts.as_slice() {
+            [col, line_no, path] if *path != "<unknown file>" => {
+                match (line_no.parse::<u32>(), col.parse::<u32>()) {
+                    (Ok(line_no), Ok(col)) => Some(((*path).to_owned(), line_no, col)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let (rel_path, line_no, col) = match placed {
+            Some(place) => place,
+            // `<no span>`, `<unknown file>:l:c`, or a place this parser does
+            // not understand: keep the message rather than lose it.
+            None if loc.starts_with('<') => (String::new(), 1, 1),
+            None => continue,
+        };
         diags.push(CompilerDiagnostic {
             code: code.to_owned(),
-            severity: "error".to_owned(),
+            severity: severity.to_owned(),
             message: message.to_owned(),
             rel_path,
             range: LineColRange {
-                start_line: line_no,
-                start_col: col,
-                end_line: line_no,
-                end_col: col.saturating_add(1),
+                start_line: line_no.max(1),
+                start_col: col.max(1),
+                end_line: line_no.max(1),
+                end_col: col.max(1).saturating_add(1),
             },
         });
     }
@@ -453,6 +523,10 @@ impl NpkcOracle {
             });
         }
         let clean_exit = output.status.success();
+        if let Some(stopped) = unexplained_stop(&output.status, &diagnostics, &self.entry_rel_path)
+        {
+            diagnostics.insert(0, stopped);
+        }
         let (reach_arms, raw_escape_refs) = sidecars::read_analysis(tmp.path(), clean_exit)?;
         // A failed compile may have produced only part of a proof batch.
         let (smt_rows, scripts) = if with_obligations && clean_exit {
@@ -656,6 +730,132 @@ mod tests {
         let arms = parse_reach_file(reach)?;
         assert_eq!(arms, vec!["hello.E9", "Unreachable", "HeapOom"]);
         Ok(())
+    }
+
+    #[test]
+    fn warnings_notes_and_placeless_diagnostics_are_kept() {
+        // The first two lines are what npkc prints, word for word, when an
+        // import exports a name the file also declares.
+        let stderr = "\
+warning NITPICK-RESOLVE-008 main.npk:2:1: `helper` is declared in this file and also exported by `./util.npk`; the local declaration wins
+note NITPICK-RESOLVE-008 main.npk:4:1: `helper` is declared here
+NITPICK-TYPE-001 lib/a.npk:7:12: an error: with a colon in it
+note NITPICK-DIAG-001 <no span>: further diagnostics suppressed
+NITPICK-DRIVER-002 <unknown file>:3:4: a file the compiler lost
+NITPICK-TYPE-001 broken-place: not a diagnostic line
+some other line the linker printed
+";
+        let mut diags = parse_stderr_diagnostics(stderr);
+        let seen: Vec<_> = diags
+            .iter()
+            .map(|d| {
+                (
+                    d.severity.as_str(),
+                    d.code.as_str(),
+                    d.rel_path.as_str(),
+                    d.range.start_line,
+                    d.range.start_col,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("warning", "NITPICK-RESOLVE-008", "main.npk", 2, 1),
+                ("info", "NITPICK-RESOLVE-008", "main.npk", 4, 1),
+                ("error", "NITPICK-TYPE-001", "lib/a.npk", 7, 12),
+                ("info", "NITPICK-DIAG-001", "", 1, 1),
+                ("error", "NITPICK-DRIVER-002", "", 1, 1),
+            ]
+        );
+        assert_eq!(diags[2].message, "an error: with a colon in it");
+        assert_eq!(diags[3].message, "further diagnostics suppressed");
+        // A diagnostic with no place is shown at the top of the entry file.
+        map_diagnostics(Path::new("/tmp/shadow"), "src/main.npk", &mut diags);
+        assert_eq!(diags[0].rel_path, "src/main.npk");
+        assert_eq!(diags[2].rel_path, "src/lib/a.npk");
+        assert_eq!(diags[3].rel_path, "src/main.npk");
+        assert_eq!(diags[4].rel_path, "src/main.npk");
+    }
+
+    #[test]
+    fn real_npkc_warning_only_refusal_is_reported_not_called_a_crash(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("util.npk"),
+            "mod:util;\n\npub func:helper = int32() never fails {\n    pass 1i32;\n};\n",
+        )?;
+        let main = "mod:main;\nuse \"./util.npk\".*;\n\nfunc:helper = int32() never fails {\n    pass 2i32;\n};\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit raw helper();\n};\n\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (*) {exit 99i32;\n        }\n    }\n    exit 99i32;\n};\n";
+        fs::write(root.path().join("main.npk"), main)?;
+        // npkc refuses this program and prints only a warning and a note.
+        // Dropping those two lines used to turn the refusal into "npkc
+        // exited with 1", with nothing in the editor to say why.
+        let bundle = NpkcOracle::new("main.npk").run_sync(
+            &ShadowWorkspaceSnapshot {
+                workspace_root: root.path().display().to_string(),
+                unsaved_buffers: BTreeMap::new(),
+                extra_picky_no_wildx: false,
+            },
+            false,
+        )?;
+        let shadowed: Vec<_> = bundle
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "NITPICK-RESOLVE-008")
+            .map(|d| (d.severity.as_str(), d.range.start_line))
+            .collect();
+        assert_eq!(shadowed, vec![("warning", 2), ("info", 4)]);
+        // Two remarks alone would read as a program that built. The first
+        // line says that it did not.
+        assert!(!bundle.clean_exit);
+        let first = &bundle.diagnostics[0];
+        assert_eq!(
+            (first.code.as_str(), first.severity.as_str()),
+            (NO_ERROR_LINE_CODE, "error")
+        );
+        assert_eq!(
+            (first.rel_path.as_str(), first.range.start_line),
+            ("main.npk", 1)
+        );
+        assert!(first.message.contains("exit status 1"), "{}", first.message);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_run_with_no_error_line_gets_one() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        let passed = std::process::ExitStatus::from_raw(0);
+        let diag = |severity: &str| CompilerDiagnostic {
+            code: "NITPICK-RESOLVE-008".to_owned(),
+            severity: severity.to_owned(),
+            message: "m".to_owned(),
+            rel_path: "a.npk".to_owned(),
+            range: LineColRange {
+                start_line: 2,
+                start_col: 1,
+                end_line: 2,
+                end_col: 1,
+            },
+        };
+        let only_remarks = [diag("warning"), diag("info")];
+        let stopped = unexplained_stop(&failed, &only_remarks, "src/main.npk");
+        assert_eq!(
+            stopped
+                .as_ref()
+                .map(|d| (d.rel_path.as_str(), d.severity.as_str())),
+            Some(("src/main.npk", "error"))
+        );
+        // A run that names its error, and a run that passed, get nothing.
+        assert!(unexplained_stop(&failed, &[diag("warning"), diag("error")], "a.npk").is_none());
+        assert!(unexplained_stop(&passed, &only_remarks, "a.npk").is_none());
+        let killed = std::process::ExitStatus::from_raw(9);
+        let by_signal = unexplained_stop(&killed, &only_remarks, "a.npk");
+        assert!(by_signal.is_some_and(|d| d.message.contains("signal")));
     }
 
     #[test]

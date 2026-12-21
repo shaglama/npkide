@@ -22,12 +22,15 @@ fn storage(detail: impl ToString) -> NitpickProtoError {
 
 pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
     // Canonical spelling also prevents aliases in the buffer and proposal maps.
-    if rel_path
-        .split('/')
-        .any(|c| matches!(c, "" | "." | ".." | ".git" | ".nitpick"))
-        || !Path::new(rel_path)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
+    // `.git` and `.nitpick` are refused in any letter case: on a file system
+    // that ignores case, `.GIT/config` is the same file as `.git/config`.
+    if rel_path.split('/').any(|c| {
+        matches!(c, "" | "." | "..")
+            || c.eq_ignore_ascii_case(".git")
+            || c.eq_ignore_ascii_case(".nitpick")
+    }) || !Path::new(rel_path)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(NitpickProtoError::UnsafePath {
             path: rel_path.to_owned(),
@@ -81,6 +84,174 @@ pub fn sha256_hex(content: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Applies a unified diff exactly where its hunk headers say it goes.
+///
+/// `diffy::apply` follows GNU patch: when a hunk's lines are not at the line
+/// its header names, it looks for the nearest place where they are. In a
+/// file with repeated lines that can be a different statement from the one
+/// the header points at, so a person could approve a change to "line 40"
+/// and have line 12 rewritten. Proposals are applied to a file whose hash
+/// the agent already knows, so there is no reason to search: a hunk either
+/// matches at its stated line or the proposal is refused.
+///
+/// A hunk with lines of the file in it is placed by those lines, at the line
+/// the old side of its header names; the new side's numbers follow from that
+/// and are not consulted, since a wrong running offset there changes
+/// nothing. A hunk that only adds lines has nothing but its header to place
+/// it, so there the two sides must agree.
+pub fn apply_at_stated_lines(current: &str, unified_diff: &str) -> Result<String, String> {
+    let unified_diff = checked_diff_text(unified_diff)?;
+    let patch = diffy::Patch::from_str(&unified_diff).map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = current.split_inclusive('\n').collect();
+    let mut out = Patched {
+        text: String::with_capacity(current.len() + unified_diff.len()),
+        open_line: false,
+    };
+    let mut cursor = 0usize;
+    // Lines the hunks so far have added, less those they removed.
+    let mut grown = 0i64;
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    for (index, hunk) in patch.hunks().iter().enumerate() {
+        let number = index + 1;
+        let (old, new) = (hunk.old_range(), hunk.new_range());
+        // `-5,0` names the line the new text follows; any other range names
+        // the first line it reads.
+        let start = if old.is_empty() {
+            old.start()
+        } else {
+            old.start().saturating_sub(1)
+        };
+        if start < cursor {
+            return Err(format!(
+                "hunk {number} starts at line {}, inside or before the hunk above it",
+                old.start()
+            ));
+        }
+        if old.is_empty() && !new.is_empty() {
+            let begins = count(old.start()) + 1 + grown;
+            if count(new.start()) != begins {
+                return Err(format!(
+                    "hunk {number} only adds lines, and its header gives two places for them: `-{},0` says after line {}, where they would begin at line {begins} of the result, and `+{}` says line {}; make the two agree",
+                    old.start(),
+                    old.start(),
+                    new.start(),
+                    new.start()
+                ));
+            }
+        }
+        grown += count(new.len()) - count(old.len());
+        let before: Vec<&str> = hunk
+            .lines()
+            .iter()
+            .filter_map(|line| match line {
+                diffy::Line::Context(text) | diffy::Line::Delete(text) => Some(*text),
+                diffy::Line::Insert(_) => None,
+            })
+            .collect();
+        let matches_at = |at: usize| {
+            at.checked_add(before.len())
+                .and_then(|end| lines.get(at..end))
+                .is_some_and(|found| found == before.as_slice())
+        };
+        if !matches_at(start) {
+            let elsewhere: Vec<String> = if before.is_empty() {
+                Vec::new()
+            } else {
+                (0..lines.len())
+                    .filter(|&at| matches_at(at))
+                    .take(4)
+                    .map(|at| (at + 1).to_string())
+                    .collect()
+            };
+            let hint = match elsewhere.len() {
+                0 => "those lines are not in the file".to_owned(),
+                1 => format!("those lines are at line {}", elsewhere[0]),
+                _ => format!("those lines are at lines {}", elsewhere.join(", ")),
+            };
+            return Err(format!(
+                "hunk {number} does not match the file at line {}, where its header puts it; {hint}",
+                old.start()
+            ));
+        }
+        for kept in &lines[cursor..start] {
+            out.push(kept, number)?;
+        }
+        cursor = start;
+        for line in hunk.lines() {
+            match line {
+                diffy::Line::Context(text) => {
+                    out.push(text, number)?;
+                    cursor += 1;
+                }
+                diffy::Line::Delete(_) => cursor += 1,
+                diffy::Line::Insert(text) => out.push(text, number)?,
+            }
+        }
+    }
+    let last = patch.hunks().len();
+    for kept in &lines[cursor..] {
+        out.push(kept, last)?;
+    }
+    Ok(out.text)
+}
+
+/// The patched text as it is put together, line by line.
+struct Patched {
+    text: String,
+    /// The line added last had no line ending, as only a file's last line
+    /// may. An added line that is empty and marked `\ No newline at end of
+    /// file` counts: it adds nothing, and still says the file ends there.
+    open_line: bool,
+}
+
+impl Patched {
+    /// Adds one line. Text arriving after a line that has no ending would
+    /// be glued onto it and make one statement out of two. That happens
+    /// when a diff adds lines after a last line that has no ending without
+    /// replacing it, or marks a line in the middle as the end of the file.
+    fn push(&mut self, line: &str, hunk_number: usize) -> Result<(), String> {
+        if self.open_line {
+            return Err(format!(
+                "hunk {hunk_number} puts text after a line that has no line ending, which would join the two; replace that line in the diff to give it one"
+            ));
+        }
+        self.open_line = !line.ends_with('\n');
+        self.text.push_str(line);
+        Ok(())
+    }
+}
+
+/// The diff text as the parser should see it.
+///
+/// A diff whose own last line has no line ending is the same diff: only the
+/// `\ No newline at end of file` marker says a line of the file has none.
+/// Without this the parser reads that last line as one. A hunk header with
+/// a line number no file can have is refused here, before arithmetic on it.
+pub fn checked_diff_text(unified_diff: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+    for line in unified_diff.lines() {
+        // Only the ranges, between the two `@@`. What git prints after the
+        // second one is a line of the file, and may hold any number.
+        let Some(ranges) = line
+            .strip_prefix("@@")
+            .map(|rest| rest.split("@@").next().unwrap_or_default())
+        else {
+            continue;
+        };
+        let mut run = 0usize;
+        for b in ranges.bytes() {
+            run = if b.is_ascii_digit() { run + 1 } else { 0 };
+            if run > 9 {
+                return Err("a hunk header names a line number too large for any file".to_owned());
+            }
+        }
+    }
+    if unified_diff.is_empty() || unified_diff.ends_with('\n') {
+        Ok(std::borrow::Cow::Borrowed(unified_diff))
+    } else {
+        Ok(std::borrow::Cow::Owned(format!("{unified_diff}\n")))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredDiffProposal {
@@ -116,6 +287,26 @@ pub struct ViewReport {
 /// The longest selection kept for an agent to read.
 const MAX_SELECTION_BYTES: usize = 8 * 1024;
 
+/// Open tabs remembered for `ide.workbench.get_context`.
+const MAX_OPEN_TABS: usize = 64;
+
+/// Proposals that may wait for the person at once. An agent that keeps
+/// proposing without an answer is told to stop instead of growing the list.
+pub const MAX_PENDING_PROPOSALS: usize = 32;
+
+/// Proposals kept in all. Past this, the oldest answered ones are dropped.
+pub const MAX_KEPT_PROPOSALS: usize = 128;
+
+fn remember_tab(tabs: &mut Vec<String>, rel_path: &str) {
+    if tabs.iter().any(|t| t == rel_path) {
+        return;
+    }
+    if tabs.len() >= MAX_OPEN_TABS {
+        tabs.remove(0);
+    }
+    tabs.push(rel_path.to_owned());
+}
+
 #[derive(Debug)]
 struct InnerState {
     reveal: Option<RevealRequest>,
@@ -124,6 +315,9 @@ struct InnerState {
     analysis_generation: u64,
     pane_snapshots: BTreeMap<String, serde_json::Value>,
     proposals: BTreeMap<String, StoredDiffProposal>,
+    /// Proposal ids, oldest first. The ids are random, so the map alone
+    /// cannot say which proposal came first.
+    proposal_order: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -158,6 +352,7 @@ impl WorkbenchStateStore {
                 analysis_generation: 0,
                 pane_snapshots: BTreeMap::new(),
                 proposals: BTreeMap::new(),
+                proposal_order: Vec::new(),
             }),
             next_id: AtomicU64::new(1),
         }
@@ -218,9 +413,7 @@ impl WorkbenchStateStore {
                 detail: "wb mutex poisoned".to_owned(),
             })?;
         guard.unsaved_buffers.insert(rel_path.to_owned(), content);
-        if !guard.context.open_tabs.iter().any(|t| t == rel_path) {
-            guard.context.open_tabs.push(rel_path.to_owned());
-        }
+        remember_tab(&mut guard.context.open_tabs, rel_path);
         Ok(())
     }
 
@@ -263,7 +456,7 @@ impl WorkbenchStateStore {
         let safe = |path: &String| self.resolve(path).is_ok();
         let active = view.active_file_rel_path.filter(safe);
         let mut tabs: Vec<String> = view.open_tabs.into_iter().filter(safe).collect();
-        tabs.truncate(64);
+        tabs.truncate(MAX_OPEN_TABS);
         let selection = view.selection_text.filter(|s| !s.is_empty()).map(|mut s| {
             if s.len() > MAX_SELECTION_BYTES {
                 let mut cut = MAX_SELECTION_BYTES;
@@ -324,10 +517,16 @@ impl WorkbenchStateStore {
         }
     }
 
+    /// Every kept proposal, oldest first.
     pub fn list_proposals(&self) -> Vec<StoredDiffProposal> {
         self.inner
             .lock()
-            .map(|g| g.proposals.values().cloned().collect())
+            .map(|g| {
+                g.proposal_order
+                    .iter()
+                    .filter_map(|id| g.proposals.get(id).cloned())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -390,9 +589,17 @@ impl WorkbenchStateStore {
                     actual,
                 });
             }
-            let patch = diffy::Patch::from_str(&hunk.unified_diff).map_err(storage)?;
-            let patched = diffy::apply(&current, &patch).map_err(storage)?;
+            // Neither of these can succeed on a second try, so the proposal
+            // is closed and does not stay in the list as waiting for review.
+            let patched = match apply_at_stated_lines(&current, &hunk.unified_diff) {
+                Ok(patched) => patched,
+                Err(why) => {
+                    prop.status = DiffProposalStatus::Conflict;
+                    return Err(storage(format!("{}: {why}", hunk.rel_path)));
+                }
+            };
             if patched == current {
+                prop.status = DiffProposalStatus::Conflict;
                 return Err(storage("proposal contains no changes"));
             }
             let staged = staged_file(&target, &patched)?;
@@ -454,9 +661,7 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
         guard.context.active_file_rel_path = Some(rel_path.to_owned());
         guard.context.cursor_line = line.max(1);
         guard.context.cursor_col = col.max(1);
-        if !guard.context.open_tabs.iter().any(|t| t == rel_path) {
-            guard.context.open_tabs.push(rel_path.to_owned());
-        }
+        remember_tab(&mut guard.context.open_tabs, rel_path);
         // The UI picks this up on its next poll and moves the editor there.
         let seq = guard.reveal.as_ref().map_or(1, |r| r.seq + 1);
         guard.reveal = Some(RevealRequest {
@@ -493,9 +698,20 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
             if !paths.insert(&hunk.rel_path) {
                 return Err(storage("group all hunks for a file in one unified diff"));
             }
-            let patch = diffy::Patch::from_str(&hunk.unified_diff).map_err(storage)?;
+            let text = checked_diff_text(&hunk.unified_diff).map_err(storage)?;
+            let patch = diffy::Patch::from_str(&text).map_err(storage)?;
             if patch.hunks().is_empty() {
                 return Err(storage("missing unified diff hunks"));
+            }
+            // When the file still is the base the agent read, a hunk that
+            // does not sit where its header says can be refused now, while
+            // the agent is there to correct it, and not at approval time.
+            let target = self.resolve(&hunk.rel_path)?;
+            if let Ok(current) = fs::read_to_string(&target) {
+                if sha256_hex(&current) == hunk.expected_base_sha256 {
+                    apply_at_stated_lines(&current, &hunk.unified_diff)
+                        .map_err(|why| storage(format!("{}: {why}", hunk.rel_path)))?;
+                }
             }
         }
         let id = new_proposal_id(self.next_id.fetch_add(1, Ordering::SeqCst));
@@ -505,6 +721,29 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
             .map_err(|_| NitpickProtoError::StorageOrIo {
                 detail: "wb mutex poisoned".to_owned(),
             })?;
+        let pending = guard
+            .proposals
+            .values()
+            .filter(|p| p.status == DiffProposalStatus::PendingUserApproval)
+            .count();
+        if pending >= MAX_PENDING_PROPOSALS {
+            return Err(storage(format!(
+                "{pending} proposals are already waiting for review; wait for an answer before proposing more"
+            )));
+        }
+        // Drop the oldest answered proposals once the list is full.
+        while guard.proposal_order.len() >= MAX_KEPT_PROPOSALS {
+            let answered = guard.proposal_order.iter().position(|id| {
+                guard
+                    .proposals
+                    .get(id)
+                    .is_none_or(|p| p.status != DiffProposalStatus::PendingUserApproval)
+            });
+            let Some(at) = answered else { break };
+            let dropped = guard.proposal_order.remove(at);
+            guard.proposals.remove(&dropped);
+        }
+        guard.proposal_order.push(id.clone());
         guard.proposals.insert(
             id.clone(),
             StoredDiffProposal {
@@ -648,14 +887,324 @@ mod tests {
                 ],
             })
             .await?;
-        // `sub/` becomes unwritable, so staging the second file fails:
-        // the first file must stay exactly as it was.
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).map_err(storage)?;
+        // The second file becomes read-only, so staging it fails: the first
+        // file must stay exactly as it was. (A read-only file, not a
+        // read-only directory: the directory would not stop a test run as
+        // root, and then this test could not fail for the right reason.)
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o444)).map_err(storage)?;
         let outcome = store.approve_and_apply_diff(&id);
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).map_err(storage)?;
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o644)).map_err(storage)?;
         assert!(outcome.is_err());
         assert_eq!(fs::read_to_string(&a).map_err(storage)?, original_a);
         assert_eq!(fs::read_to_string(&b).map_err(storage)?, original_b);
+        Ok(())
+    }
+
+    #[test]
+    fn protected_directories_are_refused_in_any_letter_case() {
+        for path in [
+            ".git/config",
+            ".GIT/config",
+            "src/.Git/hooks/pre-commit",
+            ".nitpick/mcp-endpoint.json",
+            ".NitPick/mcp-endpoint.json",
+        ] {
+            assert!(validate_safe_rel_path(path).is_err(), "{path}");
+        }
+        for path in [
+            "src/main.npk",
+            ".gitignore",
+            "git/notes.npk",
+            "a/.nitpickrc",
+        ] {
+            assert!(validate_safe_rel_path(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_hunk_lands_only_on_the_line_its_header_names() {
+        // The same statement twice: only the header says which one changes.
+        let base = "x = 1;\ny = 0;\nx = 1;\nz = 0;\n";
+        let second = "@@ -3,1 +3,1 @@\n-x = 1;\n+x = 2;\n";
+        assert_eq!(
+            apply_at_stated_lines(base, second).as_deref(),
+            Ok("x = 1;\ny = 0;\nx = 2;\nz = 0;\n")
+        );
+        let first = "@@ -1,1 +1,1 @@\n-x = 1;\n+x = 2;\n";
+        assert_eq!(
+            apply_at_stated_lines(base, first).as_deref(),
+            Ok("x = 2;\ny = 0;\nx = 1;\nz = 0;\n")
+        );
+        // A header that points at another line is refused, and the message
+        // says where the lines really are. (`diffy::apply` would quietly
+        // rewrite line 1 or 3 here.)
+        let wrong = "@@ -2,1 +2,1 @@\n-x = 1;\n+x = 2;\n";
+        let why = apply_at_stated_lines(base, wrong).err().unwrap_or_default();
+        assert!(
+            why.contains("hunk 1 does not match the file at line 2"),
+            "{why}"
+        );
+        assert!(why.contains("at lines 1, 3"), "{why}");
+        let absent = "@@ -2,1 +2,1 @@\n-q = 9;\n+q = 8;\n";
+        let why = apply_at_stated_lines(base, absent)
+            .err()
+            .unwrap_or_default();
+        assert!(why.contains("not in the file"), "{why}");
+    }
+
+    #[test]
+    fn exact_placement_handles_the_usual_diff_shapes() {
+        let base = "a\nb\nc\nd\ne\n";
+        // Two hunks, with context, the second shifted by the first.
+        let two = "@@ -1,2 +1,3 @@\n a\n+a2\n b\n@@ -4,2 +5,1 @@\n d\n-e\n";
+        assert_eq!(
+            apply_at_stated_lines(base, two).as_deref(),
+            Ok("a\na2\nb\nc\nd\n")
+        );
+        // An insertion with no context names the line it follows.
+        let insert = "@@ -2,0 +3,1 @@\n+new\n";
+        assert_eq!(
+            apply_at_stated_lines(base, insert).as_deref(),
+            Ok("a\nb\nnew\nc\nd\ne\n")
+        );
+        // A new file.
+        let create = "@@ -0,0 +1,2 @@\n+one\n+two\n";
+        assert_eq!(
+            apply_at_stated_lines("", create).as_deref(),
+            Ok("one\ntwo\n")
+        );
+        // A last line without a line ending, kept and then given one.
+        let bare = "a\nb";
+        let keep = "@@ -1,2 +1,2 @@\n-a\n+A\n b\n\\ No newline at end of file\n";
+        assert_eq!(apply_at_stated_lines(bare, keep).as_deref(), Ok("A\nb"));
+        let end = "@@ -2,1 +2,1 @@\n-b\n\\ No newline at end of file\n+b\n";
+        assert_eq!(apply_at_stated_lines(bare, end).as_deref(), Ok("a\nb\n"));
+        // Hunks out of order, or past the end of the file, are refused.
+        let backwards = "@@ -4,1 +4,1 @@\n-d\n+D\n@@ -1,1 +1,1 @@\n-a\n+A\n";
+        assert!(apply_at_stated_lines(base, backwards).is_err());
+        let beyond = "@@ -9,1 +9,1 @@\n-a\n+A\n";
+        assert!(apply_at_stated_lines(base, beyond).is_err());
+        // Wherever both accept a diff, the result is the one `diffy` gives.
+        for diff in [two, insert] {
+            let patch = diffy::Patch::from_str(diff).ok();
+            let theirs = patch.and_then(|p| diffy::apply(base, &p).ok());
+            assert_eq!(apply_at_stated_lines(base, diff).ok(), theirs, "{diff}");
+        }
+    }
+
+    fn one_line_proposal(rel: &str, base: &str, diff: &str) -> McpChatProposeDiffRequest {
+        McpChatProposeDiffRequest {
+            thread_id: Some("default".to_owned()),
+            agent_badge: "Codex".to_owned(),
+            title: "Change".to_owned(),
+            rationale_markdown: "Test".to_owned(),
+            hunks: vec![DiffHunkInput {
+                rel_path: rel.to_owned(),
+                expected_base_sha256: sha256_hex(base),
+                unified_diff: diff.to_owned(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misplaced_hunk_is_refused_when_proposed_and_when_approved() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(storage)?;
+        let file = dir.path().join("a.npk");
+        let base = "x = 1;\ny = 0;\nx = 1;\n";
+        fs::write(&file, base).map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        let wrong = "@@ -2,1 +2,1 @@\n-x = 1;\n+x = 2;\n";
+        // The file is the base the agent read, so the agent hears at once.
+        let refused = store
+            .propose_diff(&one_line_proposal("a.npk", base, wrong))
+            .await;
+        assert!(format!("{refused:?}").contains("does not match the file at line 2"));
+        assert!(store.list_proposals().is_empty());
+        // Proposed against a base the file does not have yet, the same diff
+        // is kept, and refused at approval once the file is that base.
+        fs::write(&file, "other\n").map_err(storage)?;
+        let id = store
+            .propose_diff(&one_line_proposal("a.npk", base, wrong))
+            .await?;
+        fs::write(&file, base).map_err(storage)?;
+        let outcome = store.approve_and_apply_diff(&id);
+        assert!(format!("{outcome:?}").contains("does not match the file at line 2"));
+        assert_eq!(fs::read_to_string(&file).map_err(storage)?, base);
+        // A hunk that cannot apply to its own base never will, so the
+        // proposal is closed and leaves the list of those waiting.
+        assert_eq!(
+            store.get_diff_status(&id).await?,
+            DiffProposalStatus::Conflict
+        );
+        let again = store.approve_and_apply_diff(&id);
+        assert!(format!("{again:?}").contains("no longer pending"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_diff_never_joins_two_lines_into_one() {
+        let base = "a\nb\nc\n";
+        // The diff text itself may arrive without its last line ending.
+        // That says nothing about the file: `+B` is still a whole line.
+        let cut = "@@ -2,1 +2,1 @@\n-b\n+B";
+        assert_eq!(apply_at_stated_lines(base, cut).as_deref(), Ok("a\nB\nc\n"));
+        // A marker in the middle of the file would glue `B` to `c`.
+        let marked = "@@ -2,1 +2,1 @@\n-b\n+B\n\\ No newline at end of file\n";
+        let why = apply_at_stated_lines(base, marked)
+            .err()
+            .unwrap_or_default();
+        assert!(why.contains("no line ending"), "{why}");
+        // A last line with no ending: adding after it without replacing it
+        // would give `bc`, one statement where the diff shows two.
+        let bare = "a\nb";
+        let after = "@@ -2,0 +3,1 @@\n+c\n";
+        let why = apply_at_stated_lines(bare, after).err().unwrap_or_default();
+        assert!(why.contains("hunk 1") && why.contains("join"), "{why}");
+        let kept = "@@ -2,1 +2,2 @@\n b\n\\ No newline at end of file\n+c\n";
+        assert!(apply_at_stated_lines(bare, kept).is_err());
+        // The right way to write that change is accepted.
+        let replaced = "@@ -2,1 +2,2 @@\n-b\n\\ No newline at end of file\n+b\n+c\n";
+        assert_eq!(
+            apply_at_stated_lines(bare, replaced).as_deref(),
+            Ok("a\nb\nc\n")
+        );
+        // So is ending the file without a line ending on purpose.
+        let strip = "@@ -3,1 +3,1 @@\n-c\n+c\n\\ No newline at end of file\n";
+        assert_eq!(apply_at_stated_lines(base, strip).as_deref(), Ok("a\nb\nc"));
+        // An added line that is empty and marked as the end of the file
+        // adds nothing, and is still the end: more text after it is refused,
+        // where it used to be dropped and the marker with it.
+        let empty_mid = "@@ -1,1 +1,1 @@\n-a\n+\n\\ No newline at end of file\n";
+        assert!(apply_at_stated_lines(base, empty_mid).is_err());
+        let empty_end = "@@ -3,1 +3,1 @@\n-c\n+\n\\ No newline at end of file\n";
+        assert_eq!(
+            apply_at_stated_lines(base, empty_end).as_deref(),
+            Ok("a\nb\n")
+        );
+    }
+
+    #[test]
+    fn a_header_with_an_impossible_line_number_is_refused_before_any_arithmetic() {
+        let base = "a\n";
+        for header in [
+            "@@ -18446744073709551615,1 +1,1 @@",
+            "@@ -1,18446744073709551615 +1,1 @@",
+            "@@ -1,1 +99999999999999999999,1 @@",
+            "@@ -4294967296000,1 +1,1 @@",
+        ] {
+            let diff = format!("{header}\n-a\n+b\n");
+            let why = apply_at_stated_lines(base, &diff).err().unwrap_or_default();
+            assert!(why.contains("too large"), "{header}: {why}");
+        }
+        // Digits in the lines of the diff are not a header, and neither is
+        // the line of the file that git prints after the second `@@`.
+        let long = "@@ -1,1 +1,1 @@\n-a\n+12345678901234567890\n";
+        assert_eq!(
+            apply_at_stated_lines(base, long).as_deref(),
+            Ok("12345678901234567890\n")
+        );
+        let with_context = "@@ -1,1 +1,1 @@ const LIMIT:int64 = 10000000000;\n-a\n+b\n";
+        assert_eq!(
+            apply_at_stated_lines(base, with_context).as_deref(),
+            Ok("b\n")
+        );
+    }
+
+    #[test]
+    fn lines_added_with_no_context_go_where_both_sides_of_the_header_say() {
+        let base = "x = 1;\ny = 2;\n";
+        // After line 1, which makes the new line line 2.
+        let after_first = "@@ -1,0 +2,1 @@\n+guard();\n";
+        assert_eq!(
+            apply_at_stated_lines(base, after_first).as_deref(),
+            Ok("x = 1;\nguard();\ny = 2;\n")
+        );
+        // At the top.
+        let at_top = "@@ -0,0 +1 @@\n+guard();\n";
+        assert_eq!(
+            apply_at_stated_lines(base, at_top).as_deref(),
+            Ok("guard();\nx = 1;\ny = 2;\n")
+        );
+        // "After line 1" and "at line 1" are two places, and nothing in the
+        // hunk says which was meant: a reader of `+1` expects the top.
+        let both = "@@ -1,0 +1,1 @@\n+guard();\n";
+        let why = apply_at_stated_lines(base, both).err().unwrap_or_default();
+        assert!(
+            why.contains("hunk 1 only adds lines") && why.contains("line 2 of the result"),
+            "{why}"
+        );
+        // The second hunk's place counts the line the first one added.
+        let two = "@@ -0,0 +1,1 @@\n+top();\n@@ -2,0 +4,1 @@\n+end();\n";
+        assert_eq!(
+            apply_at_stated_lines(base, two).as_deref(),
+            Ok("top();\nx = 1;\ny = 2;\nend();\n")
+        );
+        let stale = "@@ -0,0 +1,1 @@\n+top();\n@@ -2,0 +3,1 @@\n+end();\n";
+        assert!(apply_at_stated_lines(base, stale).is_err());
+        // A hunk with lines of the file in it is placed by those lines; a
+        // wrong running offset on its new side changes nothing.
+        let offset = "@@ -0,0 +1,1 @@\n+top();\n@@ -2,1 +2,1 @@\n-y = 2;\n+y = 3;\n";
+        assert_eq!(
+            apply_at_stated_lines(base, offset).as_deref(),
+            Ok("top();\nx = 1;\ny = 3;\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_proposals_are_capped_and_old_answers_are_dropped() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(storage)?;
+        let base = "x = 1;\n";
+        fs::write(dir.path().join("a.npk"), base).map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        let diff = "@@ -1,1 +1,1 @@\n-x = 1;\n+x = 2;\n";
+        let request = one_line_proposal("a.npk", base, diff);
+        let mut ids = Vec::new();
+        for _ in 0..MAX_PENDING_PROPOSALS {
+            ids.push(store.propose_diff(&request).await?);
+        }
+        let full = store.propose_diff(&request).await;
+        assert!(format!("{full:?}").contains("already waiting for review"));
+        // Listed in the order they were made, though the ids are random.
+        let listed: Vec<String> = store
+            .list_proposals()
+            .into_iter()
+            .map(|p| p.proposal_id)
+            .collect();
+        assert_eq!(listed, ids);
+        // Answering makes room, and answered proposals do not pile up.
+        for round in 0..(MAX_KEPT_PROPOSALS * 2) {
+            let id = store.propose_diff(&request).await;
+            if let Ok(id) = id {
+                store.reject_diff(&id, None)?;
+            } else {
+                let oldest = store
+                    .list_proposals()
+                    .into_iter()
+                    .find(|p| p.status == DiffProposalStatus::PendingUserApproval)
+                    .map(|p| p.proposal_id)
+                    .unwrap_or_default();
+                store.reject_diff(&oldest, None)?;
+            }
+            assert!(
+                store.list_proposals().len() <= MAX_KEPT_PROPOSALS,
+                "round {round}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_tabs_stay_bounded_however_many_places_an_agent_opens() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        for n in 0..(MAX_OPEN_TABS * 3) {
+            store.open_location(&format!("src/f{n}.npk"), 1, 1).await?;
+        }
+        let tabs = store.get_context().await?.open_tabs;
+        assert_eq!(tabs.len(), MAX_OPEN_TABS);
+        // The newest are the ones kept.
+        let last = format!("src/f{}.npk", MAX_OPEN_TABS * 3 - 1);
+        assert_eq!(tabs.last(), Some(&last));
         Ok(())
     }
 

@@ -310,6 +310,35 @@ def main() -> None:
             )
             assert st == 400, f"expected 400 for empty chat message, got {st}"
 
+            # Hover: an operator's reference row, a number in every base, and
+            # nothing for the same characters inside a comment.
+            hover_src = "int32:v = f() ?! E9; // ?! again\ntryte:t = 0T10t;\n"
+            def hover(line: int, col: int) -> dict | None:
+                st, txt = http_req(f"{base_url}/api/workbench/hover", "POST", {
+                    "content": hover_src, "line": line, "col": col,
+                })
+                assert st == 200, txt
+                return json.loads(txt)
+            card = hover(1, 15)
+            assert card and card["markdown"].startswith("**`?!`** — Emphatic Unwrap"), card
+            assert card["range"] == {"startLine": 1, "startCol": 15, "endLine": 1, "endCol": 17}
+            assert hover(1, 26) is None
+            assert "| decimal | `-6` |" in hover(2, 11)["markdown"]
+
+            # Every answer tells the browser not to frame the page or guess a type.
+            for path in ("/", "/api/workbench/files", "/assets/missing.js"):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"{base_url}{path}", headers={"x-nitpick-ui-token": UI_TOKEN},
+                    ), timeout=15) as resp:
+                        hdrs = resp.headers
+                except urllib.error.HTTPError as e:
+                    assert path == "/assets/missing.js" and e.code == 404, (path, e.code)
+                    hdrs = e.headers
+                assert hdrs["x-frame-options"] == "DENY", path
+                assert hdrs["content-security-policy"] == "frame-ancestors 'none'", path
+                assert hdrs["x-content-type-options"] == "nosniff", path
+
             if have_npkc:
                 # 4. Real npkc shadow analysis (clean + unsaved LEX-003 overlay without mutating disk)
                 st, ok_txt = http_req(
@@ -581,6 +610,25 @@ def main() -> None:
             assert st == 200 and json.loads(app_txt)["status"] == "applied"
             assert "// approved by E2E" in hello_file.read_text(encoding="utf-8")
 
+            # A hunk that is not at the line its header names is refused when
+            # it is proposed, with where its lines really are, and changes nothing.
+            applied_text = hello_file.read_text(encoding="utf-8")
+            wrong_line = applied_text.splitlines()[1]
+            st, refused_txt = http_req(f"{base_url}/mcp", "POST", {
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "ide.chat.propose_diff", "arguments": {
+                    "agentBadge": "Codex", "title": "Misplaced", "rationaleMarkdown": "E2E",
+                    "hunks": [{
+                        "relPath": "hello.npk",
+                        "expectedBaseSha256": hashlib.sha256(applied_text.encode("utf-8")).hexdigest(),
+                        "unifiedDiff": f"@@ -5,1 +5,1 @@\n-{wrong_line}\n+// moved\n",
+                    }],
+                }},
+            }, {"Authorization": f"Bearer {token}"})
+            assert "does not match the file at line 5" in refused_txt, refused_txt
+            assert "those lines are at line 2" in refused_txt, refused_txt
+            assert hello_file.read_text(encoding="utf-8") == applied_text
+
             st, info = http_req(f"{base_url}/api/workbench/file?relPath=hello.npk")
             assert st == 200 and not json.loads(info)["isDirty"]
             assert json.loads(info)["content"] == "// approved by E2E\n" + hello_text
@@ -656,6 +704,33 @@ def main() -> None:
                 nested_report = json.loads(response)
                 assert st == 200 and nested_report["diagnostics"], nested_report
                 assert {d["relPath"] for d in nested_report["diagnostics"]} == {"src/main.npk"}
+
+            if have_npkc:
+                # A refusal the compiler words as a warning and a note reaches the
+                # editor as those, instead of "npkc exited with 1".
+                (ws / "src" / "util.npk").write_text(
+                    "mod:util;\n\npub func:helper = int32() never fails {\n    pass 1i32;\n};\n",
+                    encoding="utf-8",
+                )
+                shadowing = (
+                    "mod:main;\nuse \"./util.npk\".*;\n\nfunc:helper = int32() never fails {\n    pass 2i32;\n};\n\n"
+                    "func:main = int32(cstring[]:_~argv) {\n    exit raw helper();\n};\n\n"
+                    "func:failsafe = int32(Error:e) {\n    pick (e) {\n        (*) {exit 99i32;\n        }\n    }\n    exit 99i32;\n};\n"
+                )
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": "src/main.npk", "content": shadowing, "includeSemanticTokens": False,
+                })
+                shadow_report = json.loads(response)
+                kinds = [
+                    (d["severity"], d["range"]["startLine"])
+                    for d in shadow_report["diagnostics"] if d["code"] == "NITPICK-RESOLVE-008"
+                ]
+                assert st == 200 and kinds == [("warning", 2), ("info", 4)], shadow_report
+                # And since npkc called nothing an error, the first line says
+                # that there is no build.
+                first = shadow_report["diagnostics"][0]
+                assert (first["code"], first["severity"]) == ("NPKC-NO-ERROR-LINE", "error"), first
+                assert first["relPath"] == "src/main.npk" and first["range"]["startLine"] == 1, first
 
             # 9. A stopped server exits cleanly and leaves no endpoint or token behind.
             token_file = Path(session["bearerTokenFile"])

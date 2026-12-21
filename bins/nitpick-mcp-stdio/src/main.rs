@@ -7,17 +7,20 @@ use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-fn session_file_path(workspace: Option<&str>) -> PathBuf {
-    if let Some(ws) = workspace {
-        return PathBuf::from(ws).join(".nitpick").join("mcp-endpoint.json");
+/// The session file to read: always one in the runtime directory, which
+/// only this user can write. The workspace's own `.nitpick/mcp-endpoint.json`
+/// is not read: a checkout can ship a file of that name, and the session
+/// says where the bearer token is sent.
+fn session_file_path(workspace: Option<&Path>) -> PathBuf {
+    match workspace {
+        Some(root) => nitpick_mcp::auth::workspace_session_path(root),
+        None => nitpick_mcp::auth::runtime_dir().join("ide-session.json"),
     }
-    nitpick_mcp::auth::runtime_dir().join("ide-session.json")
 }
 
 fn print_client_config(client: &str) {
@@ -32,58 +35,13 @@ fn print_client_config(client: &str) {
     println!("{cmd}");
 }
 
-#[derive(Debug, Clone)]
-struct LoadedSession {
-    session: Value,
-    token: String,
-}
-
-fn load_session_and_token(session_path: &Path, ws: Option<&str>) -> Result<LoadedSession, String> {
-    let session_text = fs::read_to_string(session_path)
-        .map_err(|e| format!("could not read {}: {e}", session_path.display()))?;
-    let session = serde_json::from_str::<Value>(&session_text)
-        .map_err(|_| "invalid session JSON".to_owned())?;
-    if let Some(workspace) = ws {
-        let root = PathBuf::from(workspace).canonicalize();
-        let recorded = session
-            .get("workspaceRoot")
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
-        if root.is_err() || root.ok() != recorded {
-            return Err("session belongs to a different workspace".to_owned());
-        }
-    }
-    let token_file = session
-        .get("bearerTokenFile")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing bearerTokenFile".to_owned())?;
-    let path = Path::new(token_file);
-    if path.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
-        || path.is_symlink()
-        || !path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.starts_with("token-") && s.ends_with(".secret"))
-    {
-        return Err("invalid token location".to_owned());
-    }
-    let token = fs::read_to_string(token_file)
-        .map_err(|e| format!("could not read token file: {e}"))?
-        .trim()
-        .to_owned();
-    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid bearer token".to_owned());
-    }
-    Ok(LoadedSession { session, token })
-}
-
 async fn forward_post(session: &Value, token: &str, body: &str) -> Result<(u16, String), String> {
     if let Some(socket) = session.get("unixSocket").and_then(Value::as_str) {
         let path = Path::new(socket);
         let dir = path.parent().ok_or("missing socket directory")?;
         if dir.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
-            || dir.is_symlink()
-            || path.is_symlink()
+            || !nitpick_mcp::auth::owned_by_this_user(dir)
+            || !nitpick_mcp::auth::owned_by_this_user(path)
             || !path.ends_with("mcp.sock")
             || !dir
                 .file_name()
@@ -119,9 +77,8 @@ async fn post_to(
     token: &str,
     body: &str,
 ) -> Result<(u16, String), String> {
-    // HTTP/1.0 avoids chunked transfer-encoding framing on responses.
     let req = format!(
-        "POST /mcp HTTP/1.0\r\nHost: {host_port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nMCP-Protocol-Version: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nMCP-Protocol-Version: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         nitpick_proto::constants::MCP_VERSION_2026_07_28,
         body.len()
     );
@@ -145,29 +102,6 @@ async fn post_to(
         status,
         raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned(),
     ))
-}
-
-async fn forward_with_reconnect(
-    shared: &Arc<Mutex<LoadedSession>>,
-    session_path: &Path,
-    ws: Option<&str>,
-    body: &str,
-) -> Result<(u16, String), String> {
-    let cur = shared
-        .lock()
-        .map_err(|_| "session lock poisoned".to_owned())?
-        .clone();
-    let first = forward_post(&cur.session, &cur.token, body).await;
-    let should_retry = matches!(&first, Ok((401, _)) | Err(_));
-    if should_retry {
-        if let Ok(fresh) = load_session_and_token(session_path, ws) {
-            if let Ok(mut guard) = shared.lock() {
-                *guard = fresh.clone();
-            }
-            return forward_post(&fresh.session, &fresh.token, body).await;
-        }
-    }
-    first
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -197,96 +131,163 @@ async fn main() -> ExitCode {
     let ws = match args.as_slice() {
         [] => None,
         [flag, value] if flag == "--workspace" && !value.is_empty() && !value.starts_with("--") => {
-            Some(value.to_owned())
+            Some(value.as_str())
         }
         _ => {
             eprintln!("usage: nitpick-mcp-stdio [--workspace PATH]");
             return ExitCode::from(2);
         }
     };
-    let session_path = Arc::new(session_file_path(ws.as_deref()));
-    let loaded = match load_session_and_token(&session_path, ws.as_deref()) {
-        Ok(loaded) => loaded,
+    let root = match ws.map(|workspace| PathBuf::from(workspace).canonicalize()) {
+        Some(Ok(root)) => Some(root),
+        Some(Err(e)) => {
+            eprintln!(
+                "nitpick-mcp-stdio: cannot open workspace {}: {e}",
+                ws.unwrap_or_default()
+            );
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
+    // The session, the token and the socket all live in the runtime
+    // directory. If another user owns that directory or can write to it,
+    // they could have put their own session or socket there to be handed
+    // the token, so nothing is read from it.
+    let runtime_dir = nitpick_mcp::auth::runtime_dir();
+    if fs::symlink_metadata(&runtime_dir).is_ok() && !nitpick_mcp::auth::runtime_dir_is_private() {
+        eprintln!("nitpick-mcp-stdio: the runtime directory is not private to this user");
+        return ExitCode::FAILURE;
+    }
+    let session_path = session_file_path(root.as_deref());
+    // The directory is private now, but an older version may have made it
+    // open to others, and a file planted then would still be there. The
+    // server's own files are this user's.
+    if fs::symlink_metadata(&session_path).is_ok()
+        && !nitpick_mcp::auth::owned_by_this_user(&session_path)
+    {
+        eprintln!(
+            "nitpick-mcp-stdio: {} was not written by this user",
+            session_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let session_text = match fs::read_to_string(&session_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let whose = root.as_ref().map_or_else(
+                || "found".to_owned(),
+                |root| format!("for {}", root.display()),
+            );
+            eprintln!(
+                "nitpick-mcp-stdio: no nitpickd session {whose} ({} does not exist); start nitpickd for this workspace, with the same XDG_RUNTIME_DIR",
+                session_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
-            eprintln!("nitpick-mcp-stdio: {e}");
+            eprintln!(
+                "nitpick-mcp-stdio: could not read {}: {e}",
+                session_path.display()
+            );
             return ExitCode::FAILURE;
         }
     };
-    let shared_session = Arc::new(Mutex::new(loaded));
-    let stdout = Arc::new(Mutex::new(io::stdout()));
-    let ws = Arc::new(ws);
-
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
+    let Ok(session) = serde_json::from_str::<Value>(&session_text) else {
+        eprintln!("nitpick-mcp-stdio: invalid session JSON");
+        return ExitCode::FAILURE;
+    };
+    if let Some(root) = &root {
+        let recorded = session
+            .get("workspaceRoot")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        if recorded.as_ref() != Some(root) {
+            eprintln!("nitpick-mcp-stdio: session belongs to a different workspace");
+            return ExitCode::FAILURE;
         }
-    });
+    }
+    let Some(token_file) = session.get("bearerTokenFile").and_then(Value::as_str) else {
+        eprintln!("nitpick-mcp-stdio: missing bearerTokenFile");
+        return ExitCode::FAILURE;
+    };
+    let path = Path::new(token_file);
+    // A workspace's session names that workspace's token and no other.
+    let names_its_own_token = root
+        .as_ref()
+        .is_none_or(|root| path == nitpick_mcp::auth::workspace_token_path(root));
+    if path.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
+        || !names_its_own_token
+        || !nitpick_mcp::auth::owned_by_this_user(path)
+        || !path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("token-") && s.ends_with(".secret"))
+    {
+        eprintln!("nitpick-mcp-stdio: invalid token location");
+        return ExitCode::FAILURE;
+    }
+    let token = match fs::read_to_string(token_file) {
+        Ok(t) => t.trim().to_owned(),
+        Err(e) => {
+            eprintln!("nitpick-mcp-stdio: could not read token file: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let mut handles = Vec::new();
-    while let Some(line) = rx.recv().await {
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        eprintln!("nitpick-mcp-stdio: invalid bearer token");
+        return ExitCode::FAILURE;
+    }
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
+        // Every request gets a reply carrying its own id — including when
+        // the daemon answers with an HTTP error or nothing at all, which
+        // used to leave the client waiting forever.
         let parsed = match serde_json::from_str::<Value>(&line) {
             Ok(v) => v,
-            Err(err) => {
-                let reply = json!({
+            Err(e) => {
+                let err_reply = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 })
                 .to_string();
-                if let Ok(mut out) = stdout.lock() {
-                    if writeln!(out, "{reply}").is_err() || out.flush().is_err() {
-                        break;
-                    }
+                if writeln!(stdout, "{err_reply}").is_err() || stdout.flush().is_err() {
+                    break;
                 }
                 continue;
             }
         };
         let request_id = parsed.get("id").cloned();
         let is_notification = request_id.is_none();
-        let shared = Arc::clone(&shared_session);
-        let session_path = Arc::clone(&session_path);
-        let ws = Arc::clone(&ws);
-        let stdout = Arc::clone(&stdout);
-
-        handles.push(tokio::spawn(async move {
-            let rpc_error = |message: String| {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": request_id.clone().unwrap_or(Value::Null),
-                    "error": { "code": -32000, "message": message }
-                })
-                .to_string()
-            };
-            let reply =
-                match forward_with_reconnect(&shared, &session_path, ws.as_deref(), &line).await {
-                    Ok((200, body)) if !body.trim().is_empty() => body,
-                    Ok((200, _)) => rpc_error("empty response from nitpickd".to_owned()),
-                    Ok((status, body)) => {
-                        let detail = body.trim().chars().take(300).collect::<String>();
-                        rpc_error(format!("nitpickd answered HTTP {status}: {detail}"))
-                    }
-                    Err(err) => rpc_error(err),
-                };
-            if is_notification {
-                return;
+        let rpc_error = |message: String| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": request_id.clone().unwrap_or(Value::Null),
+                "error": { "code": -32000, "message": message }
+            })
+            .to_string()
+        };
+        let reply = match forward_post(&session, &token, &line).await {
+            Ok((200, body)) if !body.trim().is_empty() => body,
+            Ok((200, _)) => rpc_error("empty response from nitpickd".to_owned()),
+            Ok((status, body)) => {
+                let detail = body.trim().chars().take(300).collect::<String>();
+                rpc_error(format!("nitpickd answered HTTP {status}: {detail}"))
             }
-            if let Ok(mut out) = stdout.lock() {
-                let _ = writeln!(out, "{reply}");
-                let _ = out.flush();
-            }
-        }));
-    }
-
-    for handle in handles {
-        let _ = handle.await;
+            Err(err) => rpc_error(err),
+        };
+        if is_notification {
+            continue;
+        }
+        if writeln!(stdout, "{reply}").is_err() || stdout.flush().is_err() {
+            break;
+        }
     }
     ExitCode::SUCCESS
 }

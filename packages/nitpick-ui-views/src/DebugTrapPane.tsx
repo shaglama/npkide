@@ -1,5 +1,6 @@
-import type { TrapReport } from "@nitpick/protocol";
+import type { TrapFrame, TrapReport } from "@nitpick/protocol";
 import { useState } from "react";
+import { type LiteralBase, NO_LITERAL, literalIn, parseSignedNitpickInt } from "./literals.js";
 
 export interface DebugTrapPaneProps {
   readonly lldbDapAvailable?: boolean;
@@ -11,51 +12,50 @@ export interface DebugTrapPaneProps {
   readonly onJumpToFile?: (relPath: string, line: number) => void;
 }
 
-const I64_MIN = -(1n << 63n);
-const I64_MAX = (1n << 63n) - 1n;
-
-export function toBalancedTernary(num: bigint): string {
-  if (num === 0n) return "0tri";
-  let n = num;
-  const digits: string[] = [];
-  while (n !== 0n) {
-    let rem = ((n % 3n) + 3n) % 3n;
-    n = (n - rem) / 3n;
-    if (rem === 2n) {
-      rem = -1n;
-      n += 1n;
-    }
-    digits.push(rem === 1n ? "1" : rem === -1n ? "T" : "0");
-  }
-  const s = digits.reverse().join("");
-  return s.startsWith("T") ? `0${s}tri` : `${s}tri`;
+/** The rows of the converter: one value as a literal of each base. */
+export function literalRows(value: bigint): readonly (readonly [string, string])[] {
+  const row = (label: string, base: LiteralBase) =>
+    [label, literalIn(value, base) ?? NO_LITERAL] as const;
+  return [
+    row("Decimal", "decimal"),
+    row("Hexadecimal", "hex"),
+    row("Binary", "binary"),
+    row("Octal", "octal"),
+    row("Balanced ternary", "ternary"),
+    row("Balanced nonary", "nonary"),
+  ];
 }
 
-export function toBalancedNonary(num: bigint): string {
-  if (num === 0n) return "0non";
-  let n = num;
-  const digits: string[] = [];
-  while (n !== 0n) {
-    let rem = ((n % 9n) + 9n) % 9n;
-    n = (n - rem) / 9n;
-    if (rem > 4n) {
-      rem -= 9n;
-      n += 1n;
-    }
-    if (rem >= 0n) digits.push(String(rem));
-    else if (rem === -1n) digits.push("A");
-    else if (rem === -2n) digits.push("B");
-    else if (rem === -3n) digits.push("C");
-    else digits.push("D");
-  }
-  const s = digits.reverse().join("");
-  return /^[A-D]/.test(s) ? `0${s}non` : `${s}non`;
-}
-
-function formatHexLiteral(n: bigint): string {
-  const hex = n.toString(16).toUpperCase();
-  const sfx = n <= 0xffffffffn ? "hexu32" : "hexu64";
-  return /^[A-F]/.test(hex) ? `0${hex}${sfx}` : `${hex}${sfx}`;
+function frameRow(
+  frame: TrapFrame,
+  index: number,
+  onJumpToLine: ((line: number) => void) | undefined,
+  onJumpToFile: ((relPath: string, line: number) => void) | undefined,
+) {
+  const line = frame.declaredAtLine;
+  const name = frame.module ? `${frame.module}.${frame.function}` : frame.function;
+  const extFile = frame.declaredInFile;
+  const extLine = frame.moduleLine;
+  return (
+    <div className="npk-inline-row npk-mono" key={index}>
+      <span className="npk-sub">#{index}</span>
+      {line && onJumpToLine ? (
+        <button type="button" className="npk-link-btn" onClick={() => onJumpToLine(line)}>
+          {name}:{line}
+        </button>
+      ) : extFile && extLine && onJumpToFile ? (
+        <button
+          type="button"
+          className="npk-link-btn"
+          onClick={() => onJumpToFile(extFile, extLine)}
+        >
+          {name} ({extFile}:{extLine})
+        </button>
+      ) : (
+        <span>{name}</span>
+      )}
+    </div>
+  );
 }
 
 export function DebugTrapPane({
@@ -69,12 +69,8 @@ export function DebugTrapPane({
 }: DebugTrapPaneProps) {
   const [decInput, setDecInput] = useState("5");
   const [argsInput, setArgsInput] = useState("");
-  const trimmed = decInput.trim();
-  const parsed = /^[+-]?\d+$/.test(trimmed) ? BigInt(trimmed) : null;
-  const valid = parsed !== null && parsed >= I64_MIN && parsed <= I64_MAX;
-  const intSuffix =
-    parsed !== null && parsed >= -2147483648n && parsed <= 2147483647n ? "i32" : "i64";
-  const unsignedSuffix = parsed !== null && parsed <= 0xffffffffn ? "u32" : "u64";
+  // Any literal can go in, in any base: `-6`, `0FFhex`, `1T01t`, `0D4n`.
+  const parsed = parseSignedNitpickInt(decInput.replace(/\s+/g, ""));
 
   return (
     <div className="npk-pane">
@@ -123,36 +119,24 @@ export function DebugTrapPane({
           <div className="npk-section">
             <div className="npk-section-label">Call chain · innermost first</div>
             {report.frames.length === 0 && <p>LLDB stopped without named Nitpick frames.</p>}
-            {report.frames.map((frame, index) => {
-              const line = frame.declaredAtLine;
-              const name = frame.module ? `${frame.module}.${frame.function}` : frame.function;
-              const extFile = frame.declaredInFile;
-              const extLine = frame.moduleLine;
-              return (
-                <div className="npk-inline-row npk-mono" key={index}>
-                  <span className="npk-sub">#{index}</span>
-                  {line && onJumpToLine ? (
-                    <button
-                      type="button"
-                      className="npk-link-btn"
-                      onClick={() => onJumpToLine(line)}
-                    >
-                      {name}:{line}
-                    </button>
-                  ) : extFile && extLine && onJumpToFile ? (
-                    <button
-                      type="button"
-                      className="npk-link-btn"
-                      onClick={() => onJumpToFile(extFile, extLine)}
-                    >
-                      {name} ({extFile}:{extLine})
-                    </button>
-                  ) : (
-                    <span>{name}</span>
-                  )}
+            {report.frames.map((frame, index) =>
+              frameRow(frame, index, onJumpToLine, onJumpToFile),
+            )}
+            {(report.omittedFrames ?? 0) > 0 && (
+              <>
+                <div className="npk-inline-row npk-sub">
+                  … {report.omittedFrames!.toLocaleString("en-US")} more frames …
                 </div>
-              );
-            })}
+                {(report.outerFrames ?? []).map((frame, index) =>
+                  frameRow(
+                    frame,
+                    report.frames.length + report.omittedFrames! + index,
+                    onJumpToLine,
+                    onJumpToFile,
+                  ),
+                )}
+              </>
+            )}
           </div>
         ) : (
           <div className="npk-card">No trap · exit {report.exitStatus}</div>
@@ -166,55 +150,31 @@ export function DebugTrapPane({
       </details>
 
       <div className="npk-section">
-        <div className="npk-section-label">Nitpick literals, balanced ternary &amp; nonary</div>
+        <div className="npk-section-label">One value as a literal of every base</div>
         <input
           type="text"
           className="npk-input npk-mono"
-          aria-label="Decimal integer to convert"
+          aria-label="Integer literal to convert"
           value={decInput}
           onChange={(e) => setDecInput(e.target.value)}
-          placeholder="Enter signed 64-bit integer (e.g. 5, -6, 255)"
+          placeholder="A number in any base, e.g. 19, -6, 0FFhex, 1T01t or 0D4n"
         />
-        {valid && parsed !== null ? (
+        {parsed !== null ? (
           <table className="npk-table">
             <tbody>
-              <tr>
-                <th scope="row">Decimal</th>
-                <td className="npk-mono">
-                  {String(parsed)}
-                  {intSuffix}
-                </td>
-              </tr>
-              <tr>
-                <th scope="row">Hex suffix</th>
-                <td className="npk-mono">
-                  {parsed >= 0n ? formatHexLiteral(parsed) : "signed"}
-                </td>
-              </tr>
-              <tr>
-                <th scope="row">Binary suffix</th>
-                <td className="npk-mono">
-                  {parsed >= 0n ? `${parsed.toString(2)}bin${unsignedSuffix}` : "signed"}
-                </td>
-              </tr>
-              <tr>
-                <th scope="row">Octal suffix</th>
-                <td className="npk-mono">
-                  {parsed >= 0n ? `${parsed.toString(8)}oct${unsignedSuffix}` : "signed"}
-                </td>
-              </tr>
-              <tr>
-                <th scope="row">Balanced Ternary</th>
-                <td className="npk-mono">{toBalancedTernary(parsed)}</td>
-              </tr>
-              <tr>
-                <th scope="row">Balanced Nonary</th>
-                <td className="npk-mono">{toBalancedNonary(parsed)}</td>
-              </tr>
+              {literalRows(parsed).map(([label, literal]) => (
+                <tr key={label}>
+                  <th scope="row">{label}</th>
+                  <td className="npk-mono">{literal}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         ) : (
-          <span className="npk-sub">Enter a signed 64-bit decimal integer.</span>
+          <span className="npk-sub">
+            Enter an integer literal: digits, then hex, bin, oct, t or n for the base. A literal
+            starts with a digit, so write 0FFhex and 0T10t.
+          </span>
         )}
       </div>
     </div>
