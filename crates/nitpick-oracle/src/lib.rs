@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
@@ -14,6 +16,96 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::CompilerOraclePort;
+
+/// How long one compiler run may take: `NITPICK_NPKC_TIMEOUT_SECS`, else two minutes.
+fn compiler_deadline() -> Duration {
+    let secs = env::var("NITPICK_NPKC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
+/// Runs a command to completion or kills it at the deadline. `None` means it
+/// was killed. Output is drained on threads so a full pipe cannot stall the child.
+fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    Ok(status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+/// The workspace-relative path of a file the compiler named. `npkc` names
+/// files relative to the entry file's folder (`main.npk`, `lib/util.npk`), so a
+/// diagnostic for `src/main.npk` has to be put back under `src/` before the
+/// editor can match it to an open file.
+fn workspace_rel_path(shadow_root: &Path, entry_rel_path: &str, reported: &str) -> String {
+    let reported_path = Path::new(reported);
+    let from_root = match reported_path.strip_prefix(shadow_root) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) if reported_path.is_absolute() => return reported.to_owned(),
+        Err(_) => Path::new(entry_rel_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(reported_path),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in from_root.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // An import that climbs out of the workspace keeps the compiler's name.
+                if parts.pop().is_none() {
+                    return reported.to_owned();
+                }
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    parts.join("/")
+}
 
 pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
     let p = Path::new(rel_path);
@@ -353,17 +445,21 @@ impl NpkcOracle {
             cmd.arg("--extra-picky=no-wildx");
         }
 
-        let output = cmd
-            .output()
+        let deadline = compiler_deadline();
+        let output = run_with_deadline(&mut cmd, deadline)
             .map_err(|e| NitpickProtoError::OracleExecFailed {
                 detail: format!("failed to spawn {}: {e}", npkc.display()),
+            })?
+            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+                detail: format!(
+                    "npkc did not finish within {}s and was stopped (set NITPICK_NPKC_TIMEOUT_SECS to allow longer)",
+                    deadline.as_secs()
+                ),
             })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let mut diagnostics = parse_stderr_diagnostics(&stderr);
         for diag in &mut diagnostics {
-            if let Ok(rel) = Path::new(&diag.rel_path).strip_prefix(tmp.path()) {
-                diag.rel_path = rel.display().to_string();
-            }
+            diag.rel_path = workspace_rel_path(tmp.path(), &self.entry_rel_path, &diag.rel_path);
         }
         if !output.status.success() && diagnostics.is_empty() {
             return Err(NitpickProtoError::OracleExecFailed {
@@ -427,6 +523,88 @@ impl CompilerOraclePort for NpkcOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_command_is_stopped_at_the_deadline() -> std::io::Result<()> {
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let done = run_with_deadline(&mut quick, Duration::from_secs(20))?;
+        let done = done.ok_or_else(|| std::io::Error::other("stopped early"))?;
+        assert_eq!(done.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&done.stdout), "out\n");
+        assert_eq!(String::from_utf8_lossy(&done.stderr), "err\n");
+
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        assert!(run_with_deadline(&mut hung, Duration::from_millis(150))?.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[test]
+    fn puts_compiler_file_names_back_under_the_entry_folder() {
+        let shadow = Path::new("/tmp/shadow");
+        let at = |entry, reported| workspace_rel_path(shadow, entry, reported);
+        assert_eq!(at("main.npk", "main.npk"), "main.npk");
+        assert_eq!(at("src/main.npk", "main.npk"), "src/main.npk");
+        assert_eq!(at("src/main.npk", "lib/util.npk"), "src/lib/util.npk");
+        assert_eq!(
+            at("src/app/main.npk", "../lib/util.npk"),
+            "src/lib/util.npk"
+        );
+        assert_eq!(at("src/main.npk", "./main.npk"), "src/main.npk");
+        assert_eq!(
+            at("src/main.npk", "/tmp/shadow/src/main.npk"),
+            "src/main.npk"
+        );
+        // Outside the workspace: left as the compiler wrote it.
+        assert_eq!(at("main.npk", "../shared/x.npk"), "../shared/x.npk");
+        assert_eq!(at("main.npk", "/opt/npk/std.npk"), "/opt/npk/std.npk");
+    }
+
+    #[tokio::test]
+    async fn real_npkc_diagnostics_in_a_subfolder_name_the_workspace_path() -> ProtoResult<()> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        fs::create_dir_all(dir.path().join("src/lib")).map_err(io)?;
+        fs::write(
+            dir.path().join("src/main.npk"),
+            "mod:main;\nuse \"./lib/helper.npk\".*;\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit missing_here;\n};\n",
+        )
+        .map_err(io)?;
+        fs::write(
+            dir.path().join("src/lib/helper.npk"),
+            "mod:helper;\npub func:twice = int32(int32:n) never fails { pass n + missing_there; };\n",
+        )
+        .map_err(io)?;
+        let bundle = NpkcOracle::new("src/main.npk")
+            .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                workspace_root: dir.path().display().to_string(),
+                unsaved_buffers: BTreeMap::new(),
+                extra_picky_no_wildx: false,
+            })
+            .await?;
+        let files: std::collections::BTreeSet<&str> = bundle
+            .diagnostics
+            .iter()
+            .map(|d| d.rel_path.as_str())
+            .collect();
+        assert!(!files.is_empty());
+        for file in files {
+            assert!(
+                matches!(file, "src/main.npk" | "src/lib/helper.npk"),
+                "unexpected diagnostic path {file}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_real_stderr_and_reach_samples() {

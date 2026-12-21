@@ -4,6 +4,7 @@
 pub mod ir_map;
 pub mod launcher;
 pub mod repl;
+pub mod trap;
 
 use std::collections::BTreeMap;
 use std::fs;

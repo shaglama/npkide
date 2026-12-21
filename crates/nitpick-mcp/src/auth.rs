@@ -99,6 +99,35 @@ pub fn write_session_and_token_files(
     Ok((session_path, token_path))
 }
 
+/// Removes the session, endpoint and token files a server wrote at startup.
+///
+/// A file is removed only while it still names this server's own endpoint,
+/// so a newer server that replaced it keeps its files.
+pub fn remove_session_and_token_files(
+    workspace_root: &Path,
+    http_endpoint: &str,
+    session_path: &Path,
+    token_path: &Path,
+) {
+    let is_ours = |path: &Path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|session| {
+                session.get("httpEndpoint").and_then(|v| v.as_str()) == Some(http_endpoint)
+            })
+    };
+    let endpoint_path = workspace_root.join(".nitpick").join("mcp-endpoint.json");
+    if is_ours(&endpoint_path) {
+        // The token file is per workspace, so it goes with the workspace's endpoint file.
+        let _ = fs::remove_file(token_path);
+        let _ = fs::remove_file(&endpoint_path);
+    }
+    if is_ours(session_path) {
+        let _ = fs::remove_file(session_path);
+    }
+}
+
 pub fn verify_bearer_constant_time(auth_header: Option<&str>, expected_token: &str) -> bool {
     let Some(raw) = auth_header else {
         return false;

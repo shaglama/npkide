@@ -69,8 +69,34 @@ pub struct StoredDiffProposal {
     pub user_feedback: Option<String>,
 }
 
+/// A place an agent asked the workbench to show. `seq` grows with each
+/// request so the UI can tell a new one from the one it already followed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevealRequest {
+    pub seq: u64,
+    pub rel_path: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// What the person has in front of them, as the UI reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ViewReport {
+    pub active_file_rel_path: Option<String>,
+    pub cursor_line: u32,
+    pub cursor_col: u32,
+    pub selection_text: Option<String>,
+    pub open_tabs: Vec<String>,
+}
+
+/// The longest selection kept for an agent to read.
+const MAX_SELECTION_BYTES: usize = 8 * 1024;
+
 #[derive(Debug)]
 struct InnerState {
+    reveal: Option<RevealRequest>,
     context: WorkbenchContext,
     unsaved_buffers: BTreeMap<String, String>,
     pane_snapshots: BTreeMap<String, serde_json::Value>,
@@ -89,6 +115,7 @@ impl WorkbenchStateStore {
         Self {
             workspace_root: workspace_root.into(),
             inner: Mutex::new(InnerState {
+                reveal: None,
                 context: WorkbenchContext {
                     active_file_rel_path: None,
                     cursor_line: 1,
@@ -202,6 +229,41 @@ impl WorkbenchStateStore {
             .lock()
             .map(|g| g.unsaved_buffers.clone())
             .unwrap_or_default()
+    }
+
+    /// Records what the UI says the person is looking at, so that
+    /// `ide.workbench.get_context` answers with the real editor state. Paths
+    /// that are not safe workspace paths are dropped, not stored.
+    pub fn report_view(&self, view: ViewReport) {
+        let safe = |path: &String| self.resolve(path).is_ok();
+        let active = view.active_file_rel_path.filter(safe);
+        let mut tabs: Vec<String> = view.open_tabs.into_iter().filter(safe).collect();
+        tabs.truncate(64);
+        let selection = view.selection_text.filter(|s| !s.is_empty()).map(|mut s| {
+            if s.len() > MAX_SELECTION_BYTES {
+                let mut cut = MAX_SELECTION_BYTES;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                s.truncate(cut);
+            }
+            s
+        });
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.context.active_file_rel_path = active;
+            guard.context.cursor_line = view.cursor_line.max(1);
+            guard.context.cursor_col = view.cursor_col.max(1);
+            guard.context.selection_text = selection;
+            guard.context.open_tabs = tabs;
+        }
+    }
+
+    /// The latest place an agent asked to be shown, if any.
+    pub fn pending_reveal(&self) -> Option<RevealRequest> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.reveal.clone())
     }
 
     pub fn set_pane_snapshot(&self, pane_kind: &str, snapshot: serde_json::Value) {
@@ -321,6 +383,14 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
         if !guard.context.open_tabs.iter().any(|t| t == rel_path) {
             guard.context.open_tabs.push(rel_path.to_owned());
         }
+        // The UI picks this up on its next poll and moves the editor there.
+        let seq = guard.reveal.as_ref().map_or(1, |r| r.seq + 1);
+        guard.reveal = Some(RevealRequest {
+            seq,
+            rel_path: rel_path.to_owned(),
+            line: line.max(1),
+            col: col.max(1),
+        });
         Ok(())
     }
 

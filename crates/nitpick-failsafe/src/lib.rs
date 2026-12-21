@@ -9,7 +9,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::FailsafeGraphPort;
-use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
+use nitpick_syntax::{declared_func_name, lex, parse_syntax_tree, LineIndex, SyntaxKind};
 
 fn classify_error_id(error_id: &str) -> FailsafeArmCategory {
     let quoted = format!("\"{error_id}\"");
@@ -24,9 +24,34 @@ fn classify_error_id(error_id: &str) -> FailsafeArmCategory {
     }
 }
 
-fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
-    let capped = byte_offset.min(source.len());
-    u32::try_from(source[..capped].bytes().filter(|&b| b == b'\n').count() + 1).unwrap_or(1)
+/// Whether a statement divides by something that could be zero. A division
+/// by a non-zero literal cannot trap, and a `/` inside a string or comment is
+/// not a division.
+fn has_risky_division(statement: &str) -> bool {
+    let (tokens, _) = lex(statement);
+    let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+    code.iter().enumerate().any(|(i, tok)| {
+        tok.kind == SyntaxKind::Slash
+            && i > 0
+            && code.get(i + 1).is_none_or(|divisor| {
+                let digits: String = divisor
+                    .text
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '_')
+                    .filter(char::is_ascii_digit)
+                    .collect();
+                let nonzero_literal =
+                    matches!(divisor.kind, SyntaxKind::IntLit) && digits.chars().any(|c| c != '0');
+                !nonzero_literal
+            })
+    })
+}
+
+fn has_trap_operator(statement: &str) -> bool {
+    lex(statement)
+        .0
+        .iter()
+        .any(|t| matches!(t.kind, SyntaxKind::TrapUnwrap | SyntaxKind::TrapPanic))
 }
 
 #[derive(Debug, Default)]
@@ -77,16 +102,17 @@ impl FailsafeGraphAnalyzer {
         }
 
         let root = parse_syntax_tree(&self.source_text);
+        let lines = LineIndex::new(&self.source_text);
         for node in root.children() {
             if node.kind() != SyntaxKind::FuncDecl {
                 continue;
             }
             let text = node.text().to_string();
-            let start_line =
-                byte_to_line(&self.source_text, usize::from(node.text_range().start()));
-            let end_line = byte_to_line(&self.source_text, usize::from(node.text_range().end()));
+            let start_line = lines.line(usize::from(node.text_range().start()));
+            let end_line = lines.line(usize::from(node.text_range().end()));
+            let declared = declared_func_name(&text);
 
-            if text.contains("func:failsafe") {
+            if declared.as_deref() == Some("failsafe") {
                 failsafe_span = FileSpan {
                     uri: self.source_uri.clone(),
                     start_line,
@@ -95,8 +121,7 @@ impl FailsafeGraphAnalyzer {
                 for sub in node.descendants() {
                     if sub.kind() == SyntaxKind::PickArm {
                         let arm_text = sub.text().to_string();
-                        let arm_line =
-                            byte_to_line(&self.source_text, usize::from(sub.text_range().start()));
+                        let arm_line = lines.line(usize::from(sub.text_range().start()));
                         if let Some(open) = arm_text.find('(') {
                             if let Some(close) = arm_text[open..].find(')') {
                                 let pat = arm_text[open + 1..open + close].trim();
@@ -123,35 +148,22 @@ impl FailsafeGraphAnalyzer {
                 }
             } else {
                 // Detect defer hazards & trap sites
-                let fn_name = text
-                    .find("func:")
-                    .map(|p| {
-                        text[p + 5..]
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .collect::<String>()
-                    })
-                    .unwrap_or_else(|| "fn".to_owned());
+                let fn_name = declared.unwrap_or_else(|| "fn".to_owned());
                 let mut defer_line: Option<u32> = None;
                 let mut trap_site: Option<(u32, String)> = None;
                 for sub in node.descendants() {
                     if sub.kind() == SyntaxKind::DeferStmt && defer_line.is_none() {
-                        defer_line = Some(byte_to_line(
-                            &self.source_text,
-                            usize::from(sub.text_range().start()),
-                        ));
+                        defer_line = Some(lines.line(usize::from(sub.text_range().start())));
                     }
                     if sub.kind() == SyntaxKind::Stmt {
                         let st = sub.text().to_string();
-                        if st.contains("?!") || st.contains("!!!") || st.contains(" / ") {
-                            let ln = byte_to_line(
-                                &self.source_text,
-                                usize::from(sub.text_range().start()),
-                            );
+                        let divides = has_risky_division(&st);
+                        if divides || has_trap_operator(&st) {
+                            let ln = lines.line(usize::from(sub.text_range().start()));
                             if trap_site.is_none() {
                                 trap_site = Some((ln, st.trim().to_owned()));
                             }
-                            if st.contains(" / ") {
+                            if divides {
                                 witness_paths.push(WitnessChain {
                                     error_id: "DivByZero".to_owned(),
                                     hops: vec![WitnessHop {
@@ -312,6 +324,32 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_function_names_and_divisions_by_token() -> ProtoResult<()> {
+        // `failsafe_log` is not the failsafe; only `b / d` can divide by zero.
+        let src = "func:failsafe_log = int32(Error:e) {\n    pick (e) { (Ghost) { exit 3i32; }, (*) { exit 4i32; } }\n};\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (E9) { exit 9i32; },\n        (*) { exit 99i32; }\n    }\n};\nfunc:work = int32(int32:b, int32:d) {\n    int32:half = b / 2i32;\n    string:s = \"a / b\";\n    int32:q = b / d;\n    pass q;\n};\n";
+        let bundle = NpkcAnalysisBundle {
+            clean_exit: true,
+            diagnostics: Vec::new(),
+            reach_arms: vec!["E9".to_owned()],
+            raw_escape_refs: String::new(),
+            smt_rows: Vec::new(),
+            emitted_ll_path: None,
+        };
+        let dag = FailsafeGraphAnalyzer::with_source("file:///a.npk", src)
+            .compute_failsafe_dag(&bundle, None)?;
+        assert_eq!(dag.failsafe_span.start_line, 4);
+        assert!(dag.missing_arms.is_empty());
+        assert!(dag.dead_arms.is_empty());
+        let division_lines: Vec<u32> = dag
+            .witness_paths
+            .iter()
+            .flat_map(|w| w.hops.iter().map(|h| h.line))
+            .collect();
+        assert_eq!(division_lines, vec![13]);
+        Ok(())
+    }
     use nitpick_oracle::{discover_npkc, NpkcOracle};
     use nitpick_proto::domain::ShadowWorkspaceSnapshot;
     use nitpick_proto::ports::CompilerOraclePort;

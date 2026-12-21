@@ -11,6 +11,14 @@ export function DiffOptLocksPane({
   packageGraph,
   onRunDualOpt,
 }: DiffOptLocksPaneProps) {
+  const { legO0, legO2 } = diffOpt;
+  // Say what differs, so a mismatch in stderr alone is not a puzzle.
+  const differing = [
+    legO0.exitCode !== legO2.exitCode ? "exit code" : null,
+    legO0.stdout !== legO2.stdout ? "stdout" : null,
+    legO0.stderr !== legO2.stderr ? "stderr" : null,
+  ].filter((part): part is string => part !== null);
+  const showStderr = !!legO0.stderr || !!legO2.stderr;
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
@@ -29,17 +37,26 @@ export function DiffOptLocksPane({
         ) : null}
       </div>
 
+      {differing.length > 0 ? (
+        <div className="npk-alert npk-alert-err">
+          The two builds differ in {differing.join(", ")}.
+        </div>
+      ) : null}
+
       <div className="npk-split-2">
-        <div className="npk-card">
-          <div className="npk-card-title">Leg {diffOpt.legO0.optLabel}</div>
-          <div className="npk-mono">exit: {diffOpt.legO0.exitCode}</div>
-          <pre className="npk-pre">{diffOpt.legO0.stdout || "(empty stdout)"}</pre>
-        </div>
-        <div className="npk-card">
-          <div className="npk-card-title">Leg {diffOpt.legO2.optLabel}</div>
-          <div className="npk-mono">exit: {diffOpt.legO2.exitCode}</div>
-          <pre className="npk-pre">{diffOpt.legO2.stdout || "(empty stdout)"}</pre>
-        </div>
+        {[diffOpt.legO0, diffOpt.legO2].map((leg) => (
+          <div className="npk-card" key={leg.optLabel}>
+            <div className="npk-card-title">Leg {leg.optLabel}</div>
+            <div className="npk-mono">exit: {leg.exitCode}</div>
+            <pre className="npk-pre">{leg.stdout || "(empty stdout)"}</pre>
+            {showStderr ? (
+              <>
+                <div className="npk-section-label">stderr</div>
+                <pre className="npk-pre">{leg.stderr || "(empty stderr)"}</pre>
+              </>
+            ) : null}
+          </div>
+        ))}
       </div>
 
       {diffOpt.irDiffUnified ? (

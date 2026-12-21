@@ -12,17 +12,19 @@ use nitpick_proto::ports::{
 };
 use serde_json::{json, Value};
 
+use crate::catalog::{prompt_spec, resource_spec, tool_spec};
 use crate::transport::AppState;
 
 pub fn list_tools_payload() -> Value {
     let tools: Vec<Value> = ALL_MCP_TOOLS
         .iter()
-        .map(|name| {
-            json!({
+        .filter_map(|name| {
+            let (description, input_schema) = tool_spec(name)?;
+            Some(json!({
                 "name": name,
-                "description": format!("Nitpick IDE Inverted Harness tool `{name}`"),
-                "inputSchema": { "type": "object", "additionalProperties": true }
-            })
+                "description": description,
+                "inputSchema": input_schema,
+            }))
         })
         .collect();
     json!({ "tools": tools })
@@ -31,12 +33,14 @@ pub fn list_tools_payload() -> Value {
 pub fn list_resources_payload() -> Value {
     let resources: Vec<Value> = ALL_MCP_RESOURCES
         .iter()
-        .map(|uri| {
-            json!({
+        .filter_map(|uri| {
+            let (name, description, mime_type) = resource_spec(uri)?;
+            Some(json!({
                 "uri": uri,
-                "name": uri,
-                "mimeType": "application/json"
-            })
+                "name": name,
+                "description": description,
+                "mimeType": mime_type,
+            }))
         })
         .collect();
     json!({ "resources": resources })
@@ -45,11 +49,13 @@ pub fn list_resources_payload() -> Value {
 pub fn list_prompts_payload() -> Value {
     let prompts: Vec<Value> = ALL_MCP_PROMPTS
         .iter()
-        .map(|name| {
-            json!({
+        .filter_map(|name| {
+            let (description, arguments, _) = prompt_spec(name)?;
+            Some(json!({
                 "name": name,
-                "description": format!("Nitpick workflow prompt `{name}`")
-            })
+                "description": description,
+                "arguments": arguments,
+            }))
         })
         .collect();
     json!({ "prompts": prompts })
@@ -118,15 +124,24 @@ pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value, (i32, S
     }
 }
 
-pub fn get_prompt(name: &str) -> Result<Value, (i32, String)> {
-    if !ALL_MCP_PROMPTS.contains(&name) {
-        return Err((-32602, format!("unknown prompt `{name}`")));
-    }
+/// The workflow text for a prompt, with the file the caller named filled in.
+pub fn get_prompt(name: &str, arguments: &Value) -> Result<Value, (i32, String)> {
+    let (description, _, body) = prompt_spec(name)
+        .filter(|_| ALL_MCP_PROMPTS.contains(&name))
+        .ok_or((-32602, format!("unknown prompt `{name}`")))?;
+    let file = ["entryRelPath", "relPath"]
+        .iter()
+        .find_map(|key| arguments.get(key).and_then(Value::as_str))
+        .filter(|path| !path.trim().is_empty())
+        .map_or_else(
+            || "the active file (`ide.workbench.get_context` names it)".to_owned(),
+            |path| format!("`{path}`"),
+        );
     Ok(json!({
-        "description": format!("Nitpick prompt `{name}`"),
+        "description": description,
         "messages": [{
             "role": "user",
-            "content": { "type": "text", "text": format!("Execute Nitpick audit workflow: {name}") }
+            "content": { "type": "text", "text": body.replace("{entry}", &file) }
         }]
     }))
 }
@@ -338,7 +353,30 @@ pub async fn dispatch_tool_call(
                 .wb
                 .read_buffer(rel, prefer)
                 .map_err(|e| (-32602, e.to_string()))?;
-            json!({ "relPath": rel, "isDirty": is_dirty, "sha256": sha, "totalLines": content.lines().count(), "numberedContent": content })
+            // The hash is of the whole file whatever range is returned, since
+            // that is what a diff proposal is checked against.
+            let total = content.lines().count();
+            let line_arg = |key: &str| {
+                args.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+            };
+            let start = line_arg("startLine").unwrap_or(1).max(1);
+            let end = line_arg("endLine").unwrap_or(total).min(total);
+            let width = total.to_string().len();
+            let (mut plain, mut numbered) = (String::new(), String::new());
+            for (number, line) in content.lines().enumerate().map(|(i, l)| (i + 1, l)) {
+                if number >= start && number <= end {
+                    plain.push_str(line);
+                    plain.push('\n');
+                    numbered.push_str(&format!("{number:>width$} | {line}\n"));
+                }
+            }
+            json!({
+                "relPath": rel, "isDirty": is_dirty, "sha256": sha, "totalLines": total,
+                "startLine": start, "endLine": end.max(start.saturating_sub(1)),
+                "content": plain, "numberedContent": numbered,
+            })
         }
         "ide.workbench.open_location" => {
             let rel = args

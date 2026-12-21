@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use nitpick_mcp::{
-    build_router, generate_ephemeral_token_hex, validate_loopback_bind,
-    write_session_and_token_files, AppState,
+    build_router, generate_ephemeral_token_hex, remove_session_and_token_files,
+    validate_loopback_bind, write_session_and_token_files, AppState,
 };
 use serde::Serialize;
 
@@ -247,17 +247,43 @@ async fn run_http_server(
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let endpoint = format!("http://{local_addr}/mcp");
     let token = generate_ephemeral_token_hex();
-    let (session_path, _token_path) =
+    let (session_path, token_path) =
         write_session_and_token_files(&workspace, &endpoint, &token).map_err(|e| e.to_string())?;
-    let state = AppState::build(workspace, token, ui_dist)?;
+    let state = AppState::build(workspace.clone(), token, ui_dist)?;
     let router = build_router(state);
 
     println!("nitpickd {VERSION} listening on http://{local_addr}");
     println!("  MCP endpoint : {endpoint}");
     println!("  Session file : {}", session_path.display());
-    axum::serve(listener, router)
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(stop_requested())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    // A stopped server leaves no endpoint or token behind for a client to trip over.
+    remove_session_and_token_files(&workspace, &endpoint, &session_path, &token_path);
+    served
+}
+
+/// Resolves on Ctrl-C or a terminate signal.
+async fn stop_requested() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
 }
 
 fn main() -> ExitCode {
@@ -269,6 +295,10 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nitpickd {VERSION}");
         return ExitCode::SUCCESS;
+    }
+    // The user's own [toolchain] paths, applied before any thread starts.
+    for note in nitpick_mcp::apply_user_toolchain() {
+        eprintln!("nitpickd: {note}");
     }
     if args.iter().any(|a| a == "--doctor") {
         let report = build_doctor_report();

@@ -23,7 +23,8 @@ use nitpick_proto::domain::{NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
 use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
     BorrowModelPort, DiffOptRunnerPort, DocsIndexPort, FailsafeGraphPort, LimitRulePort,
-    OutboundHarnessPort, PackageResolverPort, SyntaxEnginePort, WorkspaceManifestPort,
+    OutboundHarnessPort, PackageResolverPort, SyntaxEnginePort, WorkbenchBridgePort,
+    WorkspaceManifestPort,
 };
 use nitpick_syntax::SyntaxEngine;
 use nitpick_wb_ipc::WorkbenchStateStore;
@@ -117,6 +118,10 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/workbench/docs/example", get(api_docs_example))
             .route("/api/workbench/diffopt", post(api_diffopt))
             .route("/api/workbench/chat", get(api_chat_get).post(api_chat_post))
+            .route(
+                "/api/workbench/context",
+                get(api_context_get).post(api_context_post),
+            )
             .route(
                 "/api/workbench/proposals/:id/approve",
                 post(api_approve_proposal),
@@ -230,7 +235,7 @@ async fn handle_mcp_post(
         "prompts/list" => Ok(list_prompts_payload()),
         "prompts/get" => {
             let pn = params.get("name").and_then(Value::as_str).unwrap_or("");
-            get_prompt(pn)
+            get_prompt(pn, params.get("arguments").unwrap_or(&Value::Null))
         }
         _ => Err((-32601, format!("method not found: `{method}`"))),
     };
@@ -644,11 +649,13 @@ async fn api_diffopt(State(state): State<AppState>, Json(req): Json<DiffOptReq>)
         .run_dual_leg(&full.display().to_string(), &[], 5_000)
         .await
     {
-        Ok(rep) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(rep).unwrap_or_default()),
-        )
-            .into_response(),
+        Ok(rep) => {
+            // Keep the result where a connected agent can read it too.
+            let mut report = serde_json::to_value(rep).unwrap_or_default();
+            report["relPath"] = json!(req.rel_path);
+            state.wb.set_pane_snapshot("diffopt", report.clone());
+            (StatusCode::OK, Json(report)).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),
@@ -699,6 +706,31 @@ async fn api_chat_post(State(state): State<AppState>, Json(req): Json<ChatPostRe
         )
             .into_response(),
     }
+}
+
+/// What agents see as the editor's state, and the place one last asked to be shown.
+async fn api_context_get(State(state): State<AppState>) -> Response {
+    match state.wb.get_context().await {
+        Ok(context) => (
+            StatusCode::OK,
+            Json(json!({ "context": context, "reveal": state.wb.pending_reveal() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// The UI's report of the active file, cursor, selection and drafts.
+async fn api_context_post(
+    State(state): State<AppState>,
+    Json(view): Json<nitpick_wb_ipc::ViewReport>,
+) -> Json<Value> {
+    state.wb.report_view(view);
+    Json(json!({ "ok": true }))
 }
 
 async fn api_approve_proposal(

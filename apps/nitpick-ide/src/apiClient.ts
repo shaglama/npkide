@@ -233,3 +233,43 @@ export async function fetchOllamaModels(): Promise<string[]> {
     return [];
   }
 }
+
+/** What the editor is showing, reported so connected agents see the real state. */
+export interface ViewReport {
+  readonly activeFileRelPath: string | null;
+  readonly cursorLine: number;
+  readonly cursorCol: number;
+  readonly selectionText: string | null;
+  readonly openTabs: readonly string[];
+}
+
+/** A place an agent asked the editor to show; `seq` grows with each request. */
+export interface RevealRequest {
+  readonly seq: number;
+  readonly relPath: string;
+  readonly line: number;
+  readonly col: number;
+}
+
+export async function reportView(view: ViewReport): Promise<boolean> {
+  try {
+    const res = await fetch("/api/workbench/context", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(view),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchReveal(): Promise<RevealRequest | null | undefined> {
+  try {
+    const res = await fetch("/api/workbench/context");
+    if (!res.ok) return undefined;
+    return ((await res.json()) as { reveal: RevealRequest | null }).reveal;
+  } catch {
+    return undefined;
+  }
+}

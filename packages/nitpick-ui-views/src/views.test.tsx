@@ -9,6 +9,7 @@ import {
   MOCK_PACKAGE_GRAPH,
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
+import { messageTime } from "./InvertedChatDock.js";
 import { evalClause, parseSimpleLiteral } from "./LimitStudioPane.js";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -65,6 +66,35 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
         />,
       ),
     ).toContain("Neon · agy");
+  });
+});
+
+describe("Chat message times", () => {
+  it("reads ISO and legacy epoch stamps and ignores anything else", () => {
+    expect(messageTime(undefined)).toBe("");
+    expect(messageTime("not a time")).toBe("");
+    expect(messageTime("2020-06-01T12:30:00Z")).toMatch(/\d/);
+    expect(messageTime("epoch:1590000000")).toBe(messageTime("2020-05-20T18:40:00Z"));
+    expect(messageTime(new Date().toISOString())).toMatch(/^\d{1,2}[:.]\d{2}/);
+  });
+});
+
+describe("Optimization comparison", () => {
+  it("shows stderr and names what differs between the two builds", () => {
+    const quiet = renderToStaticMarkup(<DiffOptLocksPane diffOpt={MOCK_DUAL_OPT_DIFF} />);
+    expect(quiet).not.toContain("differ in");
+    const noisy = renderToStaticMarkup(
+      <DiffOptLocksPane
+        diffOpt={{
+          ...MOCK_DUAL_OPT_DIFF,
+          identicalBehavior: false,
+          legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stderr: "trap: IntOverflow", exitCode: 93 },
+        }}
+      />,
+    );
+    expect(noisy).toContain("DIVERGENCE");
+    expect(noisy).toContain("The two builds differ in exit code, stderr.");
+    expect(noisy).toContain("trap: IntOverflow");
   });
 });
 

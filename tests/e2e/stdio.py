@@ -3,8 +3,10 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,6 +76,112 @@ def lsp() -> None:
     assert "failsafe" in replies[5]["contents"]["value"].lower()
 
 
+def read_frame(stream) -> dict[str, Any] | None:
+    header = b""
+    while not header.endswith(b"\r\n\r\n"):
+        byte = stream.read(1)
+        if not byte:
+            return None
+        header += byte
+    return json.loads(stream.read(int(header.split(b":")[1])))
+
+
+def lsp_workspace(root: Path) -> None:
+    """Definitions across files, and the compiler's own errors on open and save."""
+    src = root / "src"
+    src.mkdir()
+    helper = "mod:helper;\npub func:twice = int32(int32:n) never fails { pass n + n; };\n"
+    main = (
+        "mod:main;\nuse \"./helper.npk\".*;\n\n"
+        "func:main = int32(cstring[]:_~argv) {\n"
+        "    int32:total = raw twice(21i32);\n"
+        "    exit missing_name;\n};\n\n"
+        "func:failsafe = int32(Error:e) {\n    pick (e) {\n"
+        + "".join(
+            f"        ({name}) {{ exit {code}i32; }},\n"
+            for code, name in enumerate((
+                "Unreachable", "HeapOom", "HeapBadRequest", "WildLeak",
+                "StackExhausted", "MachineFault", "IntOverflow",
+            ), start=91)
+        )
+        + "        (*) { exit 99i32; }\n    }\n    exit 99i32;\n};\n"
+    )
+    (src / "helper.npk").write_text(helper)
+    (src / "main.npk").write_text(main)
+    uri = (src / "main.npk").as_uri()
+    doc = {"uri": uri}
+    with subprocess.Popen(
+        [BIN / "nitpickd", "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as server:
+        assert server.stdin and server.stdout
+        # A reply that never comes must fail the run, not hang it.
+        watchdog = threading.Timer(90, server.kill)
+        watchdog.start()
+        published: list[dict[str, Any]] = []
+
+        def send(method: str, params: dict, seq: int | None = None) -> None:
+            server.stdin.write(frame(request(method, params, seq)))
+            server.stdin.flush()
+
+        def reply(seq: int) -> Any:
+            while True:
+                msg = read_frame(server.stdout)
+                assert msg is not None, "language server closed its output"
+                if msg.get("method") == "textDocument/publishDiagnostics":
+                    published.append(msg["params"])
+                elif msg.get("id") == seq:
+                    assert "result" in msg, msg
+                    return msg["result"]
+
+        def compiler_says(code: str | None) -> None:
+            """Reads until the compiler's report for main.npk has, or lacks, `code`."""
+            while True:
+                found = [
+                    d["code"] for p in published if p["uri"] == uri
+                    for d in p["diagnostics"] if d["source"] == "npkc"
+                ]
+                done = code in found if code else published and not found
+                if done:
+                    return
+                published.clear()
+                msg = read_frame(server.stdout)
+                assert msg is not None, "language server closed its output"
+                if msg.get("method") == "textDocument/publishDiagnostics":
+                    published.append(msg["params"])
+
+        send("initialize", {"processId": None, "rootUri": root.as_uri(), "capabilities": {}}, 1)
+        caps = reply(1)["capabilities"]
+        assert caps["definitionProvider"] and caps["textDocumentSync"]["save"]
+        send("initialized", {})
+        send("textDocument/didOpen", {"textDocument": {
+            **doc, "text": main, "languageId": "nitpick", "version": 1,
+        }})
+        send("textDocument/definition", {"textDocument": doc, "position": {"line": 4, "character": 24}}, 2)
+        target = reply(2)[0]
+        assert target["uri"] == (src / "helper.npk").as_uri(), target
+        assert target["range"]["start"] == {"line": 1, "character": 9}
+        send("textDocument/definition", {"textDocument": doc, "position": {"line": 5, "character": 4}}, 3)
+        assert reply(3) == []
+        send("textDocument/hover", {"textDocument": doc, "position": {"line": 4, "character": 24}}, 4)
+        assert "pub func:twice" in reply(4)["contents"]["value"]
+        if shutil.which("npkc") or os.environ.get("NPKC"):
+            # The unsaved buffer is what gets compiled: fix it and save.
+            compiler_says("NITPICK-RESOLVE-002")
+            fixed = main.replace("exit missing_name;", "exit total;")
+            send("textDocument/didChange", {
+                "textDocument": {**doc, "version": 2}, "contentChanges": [{"text": fixed}],
+            })
+            published.clear()
+            send("textDocument/didSave", {"textDocument": doc})
+            compiler_says(None)
+        send("shutdown", {}, 9)
+        reply(9)
+        send("exit", {})
+        server.stdin.close()
+        assert server.wait(timeout=20) == 0
+        watchdog.cancel()
+
+
 def invalid_args(root: Path) -> None:
     for args in (
         ("nitpickd", "--mcp", "--workspace"),
@@ -131,6 +239,8 @@ def mcp(root: Path) -> None:
 
 if __name__ == "__main__":
     lsp()
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
+        lsp_workspace(Path(temp))
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
         invalid_args(Path(temp))
         mcp(Path(temp))

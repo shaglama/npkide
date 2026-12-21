@@ -13,5 +13,10 @@ workspace = true
 
 [dependencies]
 nitpick-dap = { path = "../../crates/nitpick-dap" }
+nitpick-diffopt = { path = "../../crates/nitpick-diffopt" }
+nitpick-hir = { path = "../../crates/nitpick-hir" }
 nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../../crates/nitpick-syntax" }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

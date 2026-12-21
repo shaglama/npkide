@@ -2,13 +2,16 @@
 #![deny(missing_debug_implementations)]
 
 pub mod auth;
+pub mod catalog;
 pub mod tools;
 pub mod transport;
 
 pub use crate::auth::{
-    generate_ephemeral_token_hex, validate_loopback_bind, write_session_and_token_files,
+    generate_ephemeral_token_hex, remove_session_and_token_files, validate_loopback_bind,
+    write_session_and_token_files,
 };
 pub use crate::transport::{build_router, AppState};
+pub use nitpick_hir::apply_user_toolchain;
 
 #[cfg(test)]
 mod tests {

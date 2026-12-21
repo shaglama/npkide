@@ -20,19 +20,24 @@ For a quick check without a client, run the following from the extracted Linux a
 JSON
 ```
 
-Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. Restart the bridge after restarting the daemon. Keep session files and tokens private.
+Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. Restart the bridge after restarting the daemon. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so a leftover file means it was killed. Keep session files and tokens private.
 
 ## Work with the project
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `ide.workbench.read_buffer` | Supply `relPath`, such as `lesson_01.npk`. Read the returned content and `sha256` before proposing changes. Save browser drafts first. |
+| `ide.workbench.get_context` | No arguments. Returns the file, line and selection the person has in front of them in Anvil, plus the open tabs and panes. Anvil reports this every few seconds. |
+| `ide.workbench.read_buffer` | Supply `relPath`, such as `lesson_01.npk`. Add `startLine` and `endLine` to read part of a long file. `content` is the text and `numberedContent` is the same text with line numbers. Quote the returned `sha256` when proposing changes. Save browser drafts first. |
+| `ide.workbench.open_location` | Supply `relPath` and optionally `line` and `col`. Anvil opens the file and moves the cursor there. |
+| `ide.pane.get_snapshot` | Supply `pane`: `diagnostics`, `failsafe`, `borrows`, `limits`, `z3` or `diffopt`. Returns what that pane showed after its last run. |
 | `nitpick.graph.failsafe` | Supply `entryRelPath` to inspect the entry point with `npkc`. |
 | `nitpick.verify.z3` | Supply `entryRelPath` to check the compiler's proof obligations. |
 | `nitpick.build.run_gated` | Set `action` to `check`, `fmt_check` or `verify`. Set `entryRelPath` if the entry file differs from `src/main.npk`. |
 | `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to the default thread shown in Anvil. |
 | `ide.chat.propose_diff` | Supply `title`, `rationaleMarkdown` and `hunks`. Each file needs one entry with `relPath`, `expectedBaseSha256` and `unifiedDiff`. |
 | `ide.workbench.get_diff_status` | Supply the returned `proposalId` to check the decision. |
+
+Every tool in `tools/list` carries a description and a JSON schema for its arguments, so a client can discover the rest from there. `prompts/list` offers five ready-made workflows, such as `nitpick/discharge-z3-obligation`, each of which takes the entry file as its argument.
 
 Inspect the proposed changes in **Chat & Diffs**. Choose **Accept & Apply** or reject the proposal. If a file has changed, read it again and regenerate the proposal from the current contents. Approved files are replaced individually. A write failure during a multi-file change can leave earlier replacements in place.
 

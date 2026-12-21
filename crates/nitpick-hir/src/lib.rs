@@ -2,6 +2,7 @@
 #![deny(missing_debug_implementations)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -175,11 +176,32 @@ fn parse_transport_str(raw: &str) -> McpTransportMode {
     }
 }
 
-fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
-    if let Some(p) = value.get("profile").and_then(toml::Value::as_str) {
-        let new_profile = parse_profile_str(p);
-        *cfg = profile_defaults(new_profile);
+/// The profile a layer names, if it names one.
+fn layer_profile(value: &toml::Value) -> Option<IdeProfile> {
+    value
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .map(parse_profile_str)
+}
+
+/// Builds the effective configuration from the user's file and the
+/// workspace's. The profile is settled first (the workspace's choice wins) and
+/// gives the defaults; then each file's own keys are laid over them, the
+/// workspace last. Choosing a profile in a workspace therefore no longer
+/// discards what the user set for every workspace, such as a tool path.
+fn layered_config(user: Option<&toml::Value>, workspace: Option<&toml::Value>) -> LayeredIdeConfig {
+    let profile = workspace
+        .and_then(layer_profile)
+        .or_else(|| user.and_then(layer_profile))
+        .unwrap_or(IdeProfile::Standard);
+    let mut cfg = profile_defaults(profile);
+    for layer in [user, workspace].into_iter().flatten() {
+        apply_toml_layer(&mut cfg, layer);
     }
+    cfg
+}
+
+fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
     if let Some(tc) = value.get("toolchain").and_then(toml::Value::as_table) {
         if let Some(v) = tc.get("npkc_path").and_then(toml::Value::as_str) {
             cfg.toolchain.npkc_path = Some(v.to_owned());
@@ -305,6 +327,116 @@ fn user_global_config_path() -> Option<PathBuf> {
         .map(|base| base.join("nitpick-ide").join("config.toml"))
 }
 
+fn read_config_layer(path: &Path) -> ProtoResult<Option<toml::Value>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path).map_err(|e| NitpickProtoError::StorageOrIo {
+        detail: format!("failed to read {}: {e}", path.display()),
+    })?;
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("invalid TOML in {}: {e}", path.display()),
+        })
+}
+
+/// What the `[toolchain]` paths ask of the process environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolchainEnv {
+    /// Variables to set, in order.
+    pub set: Vec<(&'static str, OsString)>,
+    /// Settings that were left out, each with its reason.
+    pub skipped: Vec<String>,
+}
+
+/// Works out the environment that makes `[toolchain]` paths take effect.
+///
+/// `npkc_path` becomes `NPKC` and `z3_path` becomes `Z3`, unless that variable
+/// is already set: the environment wins over the file. `llvm_bin_dir` and
+/// `nikos_bin_dir` go to the front of `PATH`. A path that does not exist is
+/// skipped and reported.
+pub fn toolchain_env(
+    toolchain: &ToolchainConfig,
+    current: impl Fn(&str) -> Option<OsString>,
+) -> ToolchainEnv {
+    let mut plan = ToolchainEnv::default();
+    for (key, variable, value) in [
+        ("npkc_path", "NPKC", &toolchain.npkc_path),
+        ("z3_path", "Z3", &toolchain.z3_path),
+    ] {
+        let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if current(variable).is_some_and(|v| !v.is_empty()) {
+            plan.skipped.push(format!(
+                "toolchain.{key} is ignored because {variable} is set"
+            ));
+        } else if Path::new(value).is_file() {
+            plan.set.push((variable, OsString::from(value)));
+        } else {
+            plan.skipped
+                .push(format!("toolchain.{key} = {value} is not a file"));
+        }
+    }
+    let mut front: Vec<PathBuf> = Vec::new();
+    let existing: Vec<PathBuf> = current("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for (key, value) in [
+        ("llvm_bin_dir", &toolchain.llvm_bin_dir),
+        ("nikos_bin_dir", &toolchain.nikos_bin_dir),
+    ] {
+        let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let dir = PathBuf::from(value);
+        if !dir.is_dir() {
+            plan.skipped
+                .push(format!("toolchain.{key} = {value} is not a folder"));
+        } else if !existing.contains(&dir) && !front.contains(&dir) {
+            front.push(dir);
+        }
+    }
+    if !front.is_empty() {
+        match std::env::join_paths(front.into_iter().chain(existing)) {
+            Ok(path) => plan.set.push(("PATH", path)),
+            Err(e) => plan
+                .skipped
+                .push(format!("toolchain folders left off PATH: {e}")),
+        }
+    }
+    plan
+}
+
+/// Reads `[toolchain]` from the user's own config file.
+///
+/// The workspace file is left out on purpose: opening a folder must not let
+/// that folder choose which programs run.
+pub fn user_toolchain_config() -> ProtoResult<Option<ToolchainConfig>> {
+    let Some(path) = user_global_config_path() else {
+        return Ok(None);
+    };
+    Ok(read_config_layer(&path)?.map(|layer| layered_config(Some(&layer), None).toolchain))
+}
+
+/// Applies the user's `[toolchain]` paths to this process's environment and
+/// returns notes worth showing. Call it first thing in `main`, before any
+/// thread starts.
+pub fn apply_user_toolchain() -> Vec<String> {
+    match user_toolchain_config() {
+        Ok(Some(toolchain)) => {
+            let plan = toolchain_env(&toolchain, |key| std::env::var_os(key));
+            for (variable, value) in plan.set {
+                std::env::set_var(variable, value);
+            }
+            plan.skipped
+        }
+        Ok(None) => Vec::new(),
+        Err(error) => vec![error.to_string()],
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WorkspaceManifestService;
 
@@ -414,37 +546,13 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
     }
 
     async fn load_ide_config(&self, workspace_root: &str) -> ProtoResult<LayeredIdeConfig> {
-        let mut cfg = profile_defaults(IdeProfile::Standard);
-
-        if let Some(global_path) = user_global_config_path() {
-            if global_path.is_file() {
-                let text = fs::read_to_string(&global_path).map_err(|e| {
-                    NitpickProtoError::StorageOrIo {
-                        detail: format!("failed to read {}: {e}", global_path.display()),
-                    }
-                })?;
-                let parsed: toml::Value =
-                    toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
-                        detail: format!("invalid TOML in {}: {e}", global_path.display()),
-                    })?;
-                apply_toml_layer(&mut cfg, &parsed);
-            }
-        }
-
-        let ws_cfg_path = Path::new(workspace_root).join(".nitpick").join("ide.toml");
-        if ws_cfg_path.is_file() {
-            let text =
-                fs::read_to_string(&ws_cfg_path).map_err(|e| NitpickProtoError::StorageOrIo {
-                    detail: format!("failed to read {}: {e}", ws_cfg_path.display()),
-                })?;
-            let parsed: toml::Value =
-                toml::from_str(&text).map_err(|e| NitpickProtoError::StorageOrIo {
-                    detail: format!("invalid TOML in {}: {e}", ws_cfg_path.display()),
-                })?;
-            apply_toml_layer(&mut cfg, &parsed);
-        }
-
-        Ok(cfg)
+        let user = match user_global_config_path() {
+            Some(path) => read_config_layer(&path)?,
+            None => None,
+        };
+        let workspace =
+            read_config_layer(&Path::new(workspace_root).join(".nitpick").join("ide.toml"))?;
+        Ok(layered_config(user.as_ref(), workspace.as_ref()))
     }
 
     async fn save_ide_config_patch(
@@ -490,6 +598,72 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolchain_paths_become_environment_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let npkc = dir.path().join("npkc");
+        fs::write(&npkc, "")?;
+        let llvm = dir.path().join("llvm-bin");
+        fs::create_dir(&llvm)?;
+        let mut toolchain = profile_defaults(IdeProfile::Standard).toolchain;
+        toolchain.npkc_path = Some(npkc.display().to_string());
+        toolchain.z3_path = Some(dir.path().join("missing-z3").display().to_string());
+        toolchain.llvm_bin_dir = Some(llvm.display().to_string());
+
+        let plan = toolchain_env(&toolchain, |key| match key {
+            "PATH" => Some(OsString::from("/usr/bin")),
+            _ => None,
+        });
+        assert_eq!(plan.set[0], ("NPKC", npkc.clone().into_os_string()));
+        let (name, path) = &plan.set[1];
+        assert_eq!(*name, "PATH");
+        let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+        assert_eq!(entries, [llvm.clone(), PathBuf::from("/usr/bin")]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert!(plan.skipped[0].contains("z3_path"), "{:?}", plan.skipped);
+
+        // A variable that is already set wins, and a folder already on PATH is not added twice.
+        let path_now = std::env::join_paths([llvm.clone(), PathBuf::from("/usr/bin")])?;
+        let plan = toolchain_env(&toolchain, |key| match key {
+            "NPKC" => Some(OsString::from("/opt/other/npkc")),
+            "PATH" => Some(path_now.clone()),
+            _ => None,
+        });
+        assert!(plan.set.is_empty(), "{:?}", plan.set);
+        assert!(plan.skipped.iter().any(|s| s.contains("NPKC is set")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_workspace_profile_keeps_the_users_own_settings() -> ProtoResult<()> {
+        let parse = |text: &str| {
+            toml::from_str::<toml::Value>(text).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })
+        };
+        let user =
+            parse("[toolchain]\nz3_path = \"/opt/z3/bin/z3\"\n[formatter]\nmax_width = 120\n")?;
+        let workspace = parse("profile = \"formal-strict\"\n[formatter]\nindent_spaces = 2\n")?;
+        let cfg = layered_config(Some(&user), Some(&workspace));
+        let strict = profile_defaults(IdeProfile::FormalStrict);
+        // The profile's defaults, the user's keys, then the workspace's keys.
+        assert_eq!(cfg.verify, strict.verify);
+        assert_eq!(cfg.toolchain.z3_path.as_deref(), Some("/opt/z3/bin/z3"));
+        assert_eq!(cfg.formatter.max_width, 120);
+        assert_eq!(cfg.formatter.indent_spaces, 2);
+        // With no workspace choice the user's profile stands.
+        let learner = parse("profile = \"learner\"\n")?;
+        assert_eq!(
+            layered_config(Some(&learner), None),
+            profile_defaults(IdeProfile::Learner)
+        );
+        assert_eq!(
+            layered_config(None, None),
+            profile_defaults(IdeProfile::Standard)
+        );
+        Ok(())
+    }
 
     #[test]
     fn extracts_item_tree_from_pump_ctrl() -> ProtoResult<()> {

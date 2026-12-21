@@ -1,0 +1,344 @@
+//! What the server knows about the client's workspace: which files are open,
+//! what the compiler last said about them, and how to publish both together.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lsp_server::{Message, Notification};
+use nitpick_oracle::{discover_npkc, NpkcOracle};
+use nitpick_proto::domain::{CompilerDiagnostic, ShadowWorkspaceSnapshot};
+use serde_json::{json, Value};
+
+/// Where notifications to the client go: the server's channel in production,
+/// a recording closure in tests. Cloned into the compiler's thread.
+#[derive(Clone)]
+pub struct ClientSink(Arc<dyn Fn(Message) -> Result<(), String> + Send + Sync>);
+
+impl ClientSink {
+    pub fn new(send: impl Fn(Message) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(send))
+    }
+
+    fn send(&self, message: Message) -> Result<(), String> {
+        (self.0)(message)
+    }
+}
+
+impl std::fmt::Debug for ClientSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientSink")
+    }
+}
+
+/// Turns a `file://` URI into a path. Other schemes (untitled buffers, remote
+/// files) have no path the compiler could read.
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let mut bytes = Vec::with_capacity(path.len());
+    let raw = path.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = |b: u8| {
+            char::from(b)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        };
+        match (
+            raw[i],
+            raw.get(i + 1).copied().and_then(hex),
+            raw.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(hi), Some(lo)) => {
+                bytes.push(hi * 16 + lo);
+                i += 3;
+            }
+            (b, _, _) => {
+                bytes.push(b);
+                i += 1;
+            }
+        }
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    // `file:///C:/work/a.npk` names `C:/work/a.npk`.
+    let windows_drive = decoded.as_bytes().get(2) == Some(&b':') && decoded.starts_with('/');
+    Some(PathBuf::from(if cfg!(windows) && windows_drive {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    }))
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut uri = String::from("file://");
+    if !text.starts_with('/') {
+        uri.push('/');
+    }
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+/// A path relative to the workspace root, with `/` separators, or `None` when
+/// the file lies outside the root.
+fn rel_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The file a compiler diagnostic is about, or `None` for the entry file.
+/// `npkc` names a file the way the source reached it: the entry by its bare
+/// name, an import by its path from the importing file.
+fn diagnostic_file(root: &Path, entry_rel: &str, reported: &str) -> Option<PathBuf> {
+    let entry = Path::new(entry_rel);
+    if reported.is_empty() || reported == entry_rel || entry.file_name() == Some(reported.as_ref())
+    {
+        return None;
+    }
+    let beside_entry = entry.parent().map(|dir| root.join(dir).join(reported));
+    [Some(root.join(reported)), beside_entry]
+        .into_iter()
+        .flatten()
+        .find(|candidate| candidate.is_file())
+        .map(|found| found.components().collect())
+}
+
+#[derive(Debug, Default)]
+pub struct Published {
+    /// Latest text of every open document, by URI.
+    texts: BTreeMap<String, String>,
+    versions: BTreeMap<String, Value>,
+    /// What the last compiler run said, by the URI it said it about.
+    compiler: BTreeMap<String, Vec<Value>>,
+    /// The URIs each entry file's last run reported on, so the next run can clear them.
+    reported_by: BTreeMap<String, BTreeSet<String>>,
+    /// The newest run started for each entry file; older runs are discarded.
+    newest_run: BTreeMap<String, u64>,
+    next_run: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SharedWorkspace(Arc<Mutex<Published>>);
+
+fn lexical_diagnostics(text: &str) -> Vec<Value> {
+    nitpick_syntax::lex(text)
+        .1
+        .into_iter()
+        .map(|d| {
+            let r = d.range;
+            json!({
+                "source": "nitpickd", "code": d.code, "severity": 1, "message": d.message,
+                "range": {
+                    "start": {"line": r.start_line - 1, "character": r.start_col - 1},
+                    "end": {"line": r.end_line - 1, "character": r.end_col - 1},
+                },
+            })
+        })
+        .collect()
+}
+
+/// The compiler reports a point. Widen it to the word that starts there so the
+/// editor has something to underline.
+fn compiler_diagnostic(diag: &CompilerDiagnostic, text: Option<&str>) -> Value {
+    let line = diag.range.start_line.saturating_sub(1);
+    let start = diag.range.start_col.saturating_sub(1);
+    let word_len = text
+        .and_then(|t| t.lines().nth(usize::try_from(line).unwrap_or(usize::MAX)))
+        .map(|l| {
+            l.chars()
+                .skip(usize::try_from(start).unwrap_or(usize::MAX))
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .map(char::len_utf16)
+                .sum::<usize>()
+        })
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
+        .max(1);
+    json!({
+        "source": "npkc", "code": diag.code, "severity": 1, "message": diag.message,
+        "range": {
+            "start": {"line": line, "character": start},
+            "end": {"line": line, "character": start + word_len},
+        },
+    })
+}
+
+impl SharedWorkspace {
+    fn lock(&self) -> MutexGuard<'_, Published> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a document's new text (or its closing) and publishes its diagnostics.
+    pub fn document_changed(
+        &self,
+        out: &ClientSink,
+        uri: &str,
+        text: Option<&str>,
+        version: Option<Value>,
+    ) -> Result<(), String> {
+        let mut state = self.lock();
+        match text {
+            Some(text) => {
+                state.texts.insert(uri.to_owned(), text.to_owned());
+            }
+            None => {
+                state.texts.remove(uri);
+                state.versions.remove(uri);
+                // A closed entry file takes what its run reported with it.
+                state.newest_run.remove(uri);
+                let stale = state.reported_by.remove(uri).unwrap_or_default();
+                for other in &stale {
+                    state.compiler.remove(other);
+                }
+                for other in stale.iter().filter(|o| o.as_str() != uri) {
+                    publish(&state, out, other)?;
+                }
+            }
+        }
+        if let Some(v) = version {
+            state.versions.insert(uri.to_owned(), v);
+        }
+        publish(&state, out, uri)
+    }
+
+    /// Compiles `uri` as the entry file in a private copy of the workspace, on
+    /// its own thread, and publishes what the compiler says when it is done.
+    /// Unsaved text of every open document is used in place of what is on disk.
+    pub fn compile_in_background(&self, out: &ClientSink, root: &Path, uri: &str) {
+        let Some(entry_rel) = file_uri_to_path(uri).and_then(|p| rel_path(root, &p)) else {
+            return;
+        };
+        if discover_npkc(None).is_none() {
+            return;
+        }
+        let (run, unsaved) = {
+            let mut state = self.lock();
+            state.next_run += 1;
+            let run = state.next_run;
+            state.newest_run.insert(uri.to_owned(), run);
+            let unsaved: BTreeMap<String, String> = state
+                .texts
+                .iter()
+                .filter_map(|(u, text)| {
+                    Some((rel_path(root, &file_uri_to_path(u)?)?, text.clone()))
+                })
+                .collect();
+            (run, unsaved)
+        };
+        let (shared, out, root, uri) = (
+            self.clone(),
+            out.clone(),
+            root.to_path_buf(),
+            uri.to_owned(),
+        );
+        std::thread::spawn(move || {
+            let snapshot = ShadowWorkspaceSnapshot {
+                workspace_root: root.display().to_string(),
+                unsaved_buffers: unsaved,
+                extra_picky_no_wildx: false,
+            };
+            let outcome = NpkcOracle::new(&entry_rel).run_sync(&snapshot, false);
+            let mut state = shared.lock();
+            if state.newest_run.get(&uri) != Some(&run) {
+                return;
+            }
+            let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            match outcome {
+                Ok(bundle) => {
+                    for diag in &bundle.diagnostics {
+                        let file = diagnostic_file(&root, &entry_rel, &diag.rel_path);
+                        let target = file
+                            .as_deref()
+                            .map_or_else(|| uri.clone(), path_to_file_uri);
+                        let text = state
+                            .texts
+                            .get(&target)
+                            .cloned()
+                            .or_else(|| std::fs::read_to_string(file.as_deref()?).ok());
+                        fresh
+                            .entry(target)
+                            .or_default()
+                            .push(compiler_diagnostic(diag, text.as_deref()));
+                    }
+                }
+                // The compiler stopped without a diagnostic it could place
+                // (a crash, a timeout): say so at the top of the file.
+                Err(e) => {
+                    fresh.entry(uri.clone()).or_default().push(json!({
+                        "source": "npkc", "code": "nitpickd", "severity": 2,
+                        "message": format!("the compiler run did not finish: {e}"),
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    }));
+                }
+            }
+            let mut touched = state.reported_by.remove(&uri).unwrap_or_default();
+            for old in &touched {
+                state.compiler.remove(old);
+            }
+            let reported: BTreeSet<String> = fresh.keys().cloned().collect();
+            touched.extend(reported.iter().cloned());
+            touched.insert(uri.clone());
+            state.compiler.extend(fresh);
+            state.reported_by.insert(uri.clone(), reported);
+            for target in &touched {
+                let _ = publish(&state, &out, target);
+            }
+        });
+    }
+}
+
+fn publish(state: &Published, out: &ClientSink, uri: &str) -> Result<(), String> {
+    let mut diagnostics = state
+        .texts
+        .get(uri)
+        .map(|t| lexical_diagnostics(t))
+        .unwrap_or_default();
+    diagnostics.extend(state.compiler.get(uri).cloned().unwrap_or_default());
+    let mut params = json!({"uri": uri, "diagnostics": diagnostics});
+    if let Some(v) = state.versions.get(uri) {
+        params["version"] = v.clone();
+    }
+    out.send(Message::Notification(Notification::new(
+        "textDocument/publishDiagnostics".into(),
+        params,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_round_trip_with_spaces_and_unicode() {
+        let path = file_uri_to_path("file:///home/me/my%20proj/caf%C3%A9.npk");
+        assert_eq!(path, Some(PathBuf::from("/home/me/my proj/café.npk")));
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/me/my proj/café.npk")),
+            "file:///home/me/my%20proj/caf%C3%A9.npk"
+        );
+        assert_eq!(file_uri_to_path("untitled:Untitled-1"), None);
+        assert_eq!(
+            rel_path(Path::new("/ws"), Path::new("/ws/src/main.npk")).as_deref(),
+            Some("src/main.npk")
+        );
+        assert_eq!(
+            rel_path(Path::new("/ws"), Path::new("/elsewhere/a.npk")),
+            None
+        );
+        // The compiler names the entry file by its bare name.
+        let ws = Path::new("/ws");
+        assert_eq!(diagnostic_file(ws, "src/main.npk", "main.npk"), None);
+        assert_eq!(diagnostic_file(ws, "src/main.npk", "src/main.npk"), None);
+    }
+}

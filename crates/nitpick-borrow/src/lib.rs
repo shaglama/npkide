@@ -9,7 +9,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::ProtoResult;
 use nitpick_proto::ports::BorrowModelPort;
-use nitpick_syntax::{lex, parse_syntax_tree, SyntaxKind};
+use nitpick_syntax::{declared_func_name, lex, parse_syntax_tree, LexToken, SyntaxKind};
 
 fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
     let capped = byte_offset.min(source.len());
@@ -20,6 +20,40 @@ fn is_owning_type(ty: &str) -> bool {
     matches!(ty, "string" | "OwnedFd" | "Buffer")
         || ty.starts_with("List<")
         || ty.starts_with("Bridge")
+}
+
+/// Indices of names called as plain functions: `name(` not reached through `.`.
+fn plain_calls(tokens: &[LexToken<'_>]) -> Vec<usize> {
+    (0..tokens.len())
+        .filter(|&i| {
+            matches!(tokens[i].kind, SyntaxKind::Ident | SyntaxKind::Keyword)
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == SyntaxKind::LParen)
+                && !i
+                    .checked_sub(1)
+                    .is_some_and(|p| tokens[p].kind == SyntaxKind::Dot)
+        })
+        .collect()
+}
+
+/// The binding a line assigns to: `p` in `wild int8->:p = alloc(64)`.
+fn assigned_name<'a>(before_call: &[LexToken<'a>]) -> Option<&'a str> {
+    let eq = before_call.iter().position(|t| t.kind == SyntaxKind::Eq)?;
+    before_call[..eq]
+        .iter()
+        .rev()
+        .find(|t| t.kind == SyntaxKind::Ident)
+        .map(|t| t.text)
+}
+
+/// The first name in a call's arguments: `p` in `dalloc(p =>! wild int8->)`.
+fn first_name_after<'a>(arguments: &[LexToken<'a>]) -> Option<&'a str> {
+    arguments
+        .iter()
+        .take_while(|t| !matches!(t.kind, SyntaxKind::RParen | SyntaxKind::Comma))
+        .find(|t| t.kind == SyntaxKind::Ident)
+        .map(|t| t.text)
 }
 
 #[derive(Debug, Default)]
@@ -40,13 +74,12 @@ impl BorrowAnalyzer {
 
     fn extract_function_block(&self, fn_name: &str) -> Option<(u32, String)> {
         let root = parse_syntax_tree(&self.source_text);
-        let needle = format!("func:{fn_name}");
         for node in root.children() {
             if node.kind() != SyntaxKind::FuncDecl {
                 continue;
             }
             let text = node.text().to_string();
-            if text.contains(&needle) {
+            if declared_func_name(&text).as_deref() == Some(fn_name) {
                 let start_line =
                     byte_to_line(&self.source_text, usize::from(node.text_range().start()));
                 return Some((start_line, text));
@@ -212,29 +245,22 @@ impl BorrowModelPort for BorrowAnalyzer {
                     }
                 }
 
-                // Track `wild` allocations vs frees
-                for alloc_kw in ["alloc(", "aalloc(", "calloc(", "ralloc("] {
-                    if line.contains(alloc_kw) {
-                        if let Some(lhs) = line.split('=').next() {
-                            let var = lhs
-                                .split(':')
-                                .next_back()
-                                .unwrap_or("wild_ptr")
-                                .trim()
-                                .to_owned();
-                            wild_allocs.push((var, line_no));
+                // Track `wild` allocations vs frees. Calls are matched by
+                // token, so `dalloc(p)` is not an `alloc(` and `a.alloc()` is a
+                // method of something else.
+                for call in plain_calls(&nt) {
+                    match nt[call].text {
+                        "alloc" | "aalloc" | "calloc" | "ralloc" => {
+                            if let Some(var) = assigned_name(&nt[..call]) {
+                                wild_allocs.push((var.to_owned(), line_no));
+                            }
                         }
-                    }
-                }
-                if line.contains("dalloc(") {
-                    if let Some(after) = line.split("dalloc(").nth(1) {
-                        let var = after
-                            .split([')', ','])
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        wild_frees.insert(var);
+                        "dalloc" => {
+                            if let Some(var) = first_name_after(&nt[call + 2..]) {
+                                wild_frees.insert(var.to_owned());
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -392,6 +418,40 @@ mod tests {
             .wildx_violations
             .iter()
             .any(|d| d.code == "NITPICK-WILDX-001"));
+        Ok(())
+    }
+
+    #[test]
+    fn pairs_allocations_by_call_name_not_by_substring() -> ProtoResult<()> {
+        let model = |src: &str| {
+            BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+                &empty_bundle(),
+                "a.npk",
+                "main",
+            )
+        };
+        // Freed through a cast: paired.
+        let paired = "func:main = int32() {\n    wild int8->:p = alloc(64i64);\n    dalloc(p =>! wild int8->);\n    pass 0i32;\n};\n";
+        assert!(model(paired)?.wild_unpaired_alloc_lines.is_empty());
+        // A free alone, a method named alloc and an allocation that is passed on
+        // are not unpaired allocations of this function.
+        let none = "func:main = int32() {\n    dalloc(q);\n    int64:n = pool.alloc(8i64);\n    pass (alloc(n) =>! int32);\n};\n";
+        assert!(model(none)?.wild_unpaired_alloc_lines.is_empty());
+        let leak = "func:main = int32() {\n    wild int8->:p = alloc(64i64);\n    pass 0i32;\n};\n";
+        assert_eq!(model(leak)?.wild_unpaired_alloc_lines, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn finds_the_function_by_its_exact_name() -> ProtoResult<()> {
+        let src = "func:main2 = int32() {\n    int32:other = 1i32;\n    pass other;\n};\nfunc:main = int32() {\n    int32:mine = 2i32;\n    pass mine;\n};\n";
+        let model = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+            &empty_bundle(),
+            "a.npk",
+            "main",
+        )?;
+        let names: Vec<&str> = model.bindings.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["mine"]);
         Ok(())
     }
 }

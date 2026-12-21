@@ -3,6 +3,7 @@
 
 pub mod keywords;
 pub mod lexer;
+pub mod line_index;
 pub mod parser;
 pub mod syntax_kind;
 
@@ -14,8 +15,29 @@ use sha2::{Digest, Sha256};
 
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
 pub use crate::lexer::{lex, LexToken};
+pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;
 pub use crate::syntax_kind::{NitpickLanguage, SyntaxKind, SyntaxNode, SyntaxTokenNode};
+
+/// The name a function declaration binds: `main` for `pub func:main = int32() {`.
+/// Reads tokens, so `func:main2` and a `func:main` inside a comment do not match.
+pub fn declared_func_name(decl_text: &str) -> Option<String> {
+    let (tokens, _) = lex(decl_text);
+    let mut code = tokens.iter().filter(|t| !t.kind.is_trivia());
+    while let Some(tok) = code.next() {
+        if tok.kind == SyntaxKind::Keyword && tok.text == "func" {
+            let colon = code.next()?;
+            let name = code.next()?;
+            let named = colon.kind == SyntaxKind::Colon
+                && matches!(name.kind, SyntaxKind::Ident | SyntaxKind::Keyword);
+            return named.then(|| name.text.to_owned());
+        }
+        if matches!(tok.kind, SyntaxKind::LBrace | SyntaxKind::LParen) {
+            return None;
+        }
+    }
+    None
+}
 
 pub fn parse_syntax_tree(source: &str) -> SyntaxNode {
     let (tokens, _) = lex(source);
@@ -407,6 +429,25 @@ mod tests {
         assert_eq!(kinds[10], SyntaxKind::DiscardOp);
         assert_eq!(kinds[13], SyntaxKind::RelayOp);
         assert_eq!(kinds[18], SyntaxKind::Ident);
+    }
+
+    #[test]
+    fn signed_exponent_is_part_of_the_float_literal() {
+        let literals = |src: &str| -> Vec<String> {
+            lex(src)
+                .0
+                .iter()
+                .filter(|t| !t.kind.is_trivia())
+                .map(|t| t.text.to_owned())
+                .collect()
+        };
+        assert_eq!(literals("4.9e-201f64"), ["4.9e-201f64"]);
+        assert_eq!(literals("2e+10"), ["2e+10"]);
+        assert_eq!(literals("1.5e-3f64 - x"), ["1.5e-3f64", "-", "x"]);
+        // Not an exponent: a hex digit E, a bare subtraction, a missing digit.
+        assert_eq!(literals("0BADEhexu32-1u32"), ["0BADEhexu32", "-", "1u32"]);
+        assert_eq!(literals("3.5f64-x"), ["3.5f64", "-", "x"]);
+        assert_eq!(literals("7e-x"), ["7e", "-", "x"]);
     }
 
     #[test]
