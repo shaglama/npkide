@@ -265,13 +265,18 @@ pub fn parse_stderr_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
     diags
 }
 
+const MAX_COPY_DEPTH: usize = 24;
+const MAX_COPY_FILES: usize = 4_000;
+
 fn copy_npk_tree(
     src: &Path,
     dst: &Path,
     shadow: &Path,
     overlays: &BTreeMap<String, String>,
+    depth: usize,
+    copied: &mut usize,
 ) -> ProtoResult<()> {
-    if !src.is_dir() || src == shadow {
+    if depth > MAX_COPY_DEPTH || *copied >= MAX_COPY_FILES || !src.is_dir() || src == shadow {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| NitpickProtoError::StorageOrIo {
@@ -281,6 +286,9 @@ fn copy_npk_tree(
         detail: format!("failed to read {}: {e}", src.display()),
     })?;
     for entry in entries {
+        if *copied >= MAX_COPY_FILES {
+            break;
+        }
         let entry = entry.map_err(|e| NitpickProtoError::StorageOrIo {
             detail: e.to_string(),
         })?;
@@ -296,8 +304,11 @@ fn copy_npk_tree(
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        if kind.is_symlink() {
+            continue;
+        }
         if kind.is_dir() {
-            copy_npk_tree(&path, &target, shadow, overlays)?;
+            copy_npk_tree(&path, &target, shadow, overlays, depth + 1, copied)?;
         } else if kind.is_file() && path.extension().and_then(|s| s.to_str()) == Some("npk") {
             if target
                 .strip_prefix(shadow)
@@ -310,6 +321,7 @@ fn copy_npk_tree(
             fs::copy(&path, &target).map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("failed to stage {}: {e}", path.display()),
             })?;
+            *copied += 1;
         }
     }
     Ok(())
@@ -375,7 +387,15 @@ impl NpkcOracle {
             detail: format!("failed to create shadow dir: {e}"),
         })?;
         let ws_root = Path::new(&snapshot.workspace_root);
-        copy_npk_tree(ws_root, tmp.path(), tmp.path(), &snapshot.unsaved_buffers)?;
+        let mut copied = 0usize;
+        copy_npk_tree(
+            ws_root,
+            tmp.path(),
+            tmp.path(),
+            &snapshot.unsaved_buffers,
+            0,
+            &mut copied,
+        )?;
 
         for (rel, content) in &snapshot.unsaved_buffers {
             let dst = tmp.path().join(rel);

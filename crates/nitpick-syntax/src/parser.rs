@@ -88,10 +88,33 @@ impl<'a> Parser<'a> {
     fn classify_top_level(&self) -> Option<SyntaxKind> {
         let mut offset = 0;
         while let Some(tok) = self.peek_non_trivia(offset) {
+            // Skip leading `#[...]` attribute groups.
+            if tok.kind == SyntaxKind::Hash
+                && self
+                    .peek_non_trivia(offset + 1)
+                    .is_some_and(|t| t.kind == SyntaxKind::LBracket)
+            {
+                offset += 2;
+                let mut depth = 1usize;
+                while let Some(inner) = self.peek_non_trivia(offset) {
+                    offset += 1;
+                    match inner.kind {
+                        SyntaxKind::LBracket => depth += 1,
+                        SyntaxKind::RBracket => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             if tok.kind == SyntaxKind::Keyword {
                 match tok.text {
                     "pub" | "prot" | "hidden" | "async" | "inline" | "noinline" | "pure"
-                    | "fixed" => {
+                    | "fixed" | "comptime" | "thread" | "sealed" | "opaque" | "nodrop" => {
                         offset += 1;
                         continue;
                     }
@@ -105,6 +128,8 @@ impl<'a> Parser<'a> {
                     "trait" => return Some(SyntaxKind::TraitDecl),
                     "impl" => return Some(SyntaxKind::ImplDecl),
                     "extern" => return Some(SyntaxKind::ExternDecl),
+                    "unit" => return Some(SyntaxKind::UnitDecl),
+                    "macro" => return Some(SyntaxKind::MacroDecl),
                     _ => return Some(SyntaxKind::Stmt),
                 }
             }
@@ -137,6 +162,7 @@ impl<'a> Parser<'a> {
                         | "invariant"
                         | "decreases"
                         | "acquires"
+                        | "joins"
                         | "never"
                         | "pure"
                         | "unbounded"
@@ -192,6 +218,7 @@ impl<'a> Parser<'a> {
                             | "invariant"
                             | "decreases"
                             | "acquires"
+                            | "joins"
                             | "never"
                             | "pure"
                             | "unbounded"
@@ -276,11 +303,21 @@ impl<'a> Parser<'a> {
             if tok.kind == SyntaxKind::Keyword {
                 match tok.text {
                     "pick" => self.parse_pick_stmt(),
-                    "while" | "when" | "for" | "loop" => self.parse_loop_stmt(),
+                    "while" | "when" | "for" | "loop" | "till" => self.parse_loop_stmt(),
                     "if" => self.parse_if_stmt(),
                     "defer" => self.parse_defer_stmt(),
                     _ => self.parse_stmt(),
                 }
+            } else if tok.kind == SyntaxKind::Ident
+                && self
+                    .peek_non_trivia(1)
+                    .is_some_and(|t| t.kind == SyntaxKind::Colon)
+                && self.peek_non_trivia(2).is_some_and(|t| {
+                    t.kind == SyntaxKind::Keyword
+                        && matches!(t.text, "while" | "when" | "for" | "loop" | "till")
+                })
+            {
+                self.parse_loop_stmt();
             } else if tok.kind == SyntaxKind::LBrace {
                 self.parse_block();
             } else {
@@ -365,6 +402,17 @@ impl<'a> Parser<'a> {
                 self.bump();
             } else if tok.kind == SyntaxKind::LBrace && paren_depth == 0 {
                 self.parse_block();
+                // Handle optional `then { ... }` and `end { ... }` clauses on `when` loops.
+                while self.peek_non_trivia(0).is_some_and(|t| {
+                    t.kind == SyntaxKind::Keyword && matches!(t.text, "then" | "end")
+                }) {
+                    self.bump_trivia();
+                    self.bump();
+                    self.bump_trivia();
+                    if self.current().is_some_and(|t| t.kind == SyntaxKind::LBrace) {
+                        self.parse_block();
+                    }
+                }
                 break;
             } else if tok.kind == SyntaxKind::Semi && paren_depth == 0 {
                 self.bump();

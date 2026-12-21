@@ -175,7 +175,7 @@ export const ALL_170_KEYWORDS = [
 ];
 
 const INT_SUFFIX = "[iu](?:8|16|32|64|128|256|512|1024|2048|4096)";
-const FLOAT_SUFFIX = "(?:f|flt)(?:32|64|128|256|512)";
+const FLOAT_SUFFIX = "(?:f|flt|tfp)(?:32|64|128|256|512)";
 
 export const NITPICK_MONARCH = {
   keywords: ALL_170_KEYWORDS,
@@ -183,12 +183,15 @@ export const NITPICK_MONARCH = {
     root: [
       [/\/\/.*$/, "comment"],
       [/\/\*/, "comment", "@blockComment"],
-      [/\b0[xXbBoO][0-9A-Fa-f_]+\b/, "invalid"],
-      [/\b[0-9][0-9A-Fa-f_]*hex(?:u8|u16|u32|u64|u128|i8|i16|i32|i64|i128)?\b/, "number.hex"],
-      [/\b[01][01_]*bin(?:u8|u16|u32|u64|i8|i16|i32|i64)?\b/, "number.binary"],
-      [/\b[0-7][0-7_]*oct(?:u8|u16|u32|u64|i8|i16|i32|i64)?\b/, "number.octal"],
-      [/\b[01T][01T_]*(?:tri|ter|t)\b/, "number.ternary"],
-      [/\b[0-4A-D][0-4A-D_]*(?:non|n)\b/, "number.nonary"],
+      [/"""/, "string", "@multilineString"],
+      [/r"[^"\n]*"/, "string"],
+      [/\b0[xX][0-9A-Fa-f_]*\b/, "invalid"],
+      [/\b0[bBoO][0-9A-Fa-f_]+\b/, "invalid"],
+      [new RegExp(`\\b[0-9][0-9A-Fa-f_]*hex(?:${INT_SUFFIX})?\\b`), "number.hex"],
+      [new RegExp(`\\b[01][01_]*bin(?:${INT_SUFFIX})?\\b`), "number.binary"],
+      [new RegExp(`\\b[0-7][0-7_]*oct(?:${INT_SUFFIX})?\\b`), "number.octal"],
+      [new RegExp(`\\b[01][01Tt_]*(?:tri|ter|t)(?:${INT_SUFFIX})?\\b`), "number.ternary"],
+      [new RegExp(`\\b[0-4][0-4A-Da-d_]*(?:non|n)(?:${INT_SUFFIX})?\\b`), "number.nonary"],
       // A decimal number, with an optional fraction and a signed exponent
       // (`4.9e-201f64`), then an optional width suffix.
       [
@@ -199,8 +202,8 @@ export const NITPICK_MONARCH = {
       ],
       [/_\?|_!|_~|_\^/, "operator.result"],
       [/\$\$m|\$\$i/, "operator.borrow"],
-      [/!!!|\?!/, "operator.trap"],
-      [/=>!|=>|\?\||<-|->/, "operator"],
+      [/!!!|\?\?!|\?!/, "operator.trap"],
+      [/\+%=|-%=|\*%=|\+%|\-%|\*%|\.\.\*|\.\.\^|<=>|=>!|=>|\?\||\?\?|\?\.|\|>|<\||\+\+|--|<-|->/, "operator"],
       [/`/, "string.template", "@templateString"],
       [/'(\\.|[^'\\])'/, "string"],
       [/"([^"\\]|\\.)*"/, "string"],
@@ -219,6 +222,12 @@ export const NITPICK_MONARCH = {
       [/[^/*]+/, "comment"],
       [/\*\//, "comment", "@pop"],
       [/[/*]/, "comment"],
+    ],
+    multilineString: [
+      [/\\./, "string"],
+      [/"""/, "string", "@pop"],
+      [/[^"\\]+/, "string"],
+      [/"/, "string"],
     ],
     templateString: [
       [/\\./, "string.template"],

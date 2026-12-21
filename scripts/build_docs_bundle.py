@@ -17,10 +17,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REPO_ROOT / "fixtures" / "npk"
 OUT_FILE = REPO_ROOT / "assets" / "docs-bundle" / "docs_bundle.json"
 
-DECISION_RE = re.compile(r"\bD-\d{3}\b")
-ERROR_CODE_RE = re.compile(r"\bNITPICK-[A-Z]+-\d{3}\b")
+DECISION_RE = re.compile(r"\bD-\d{1,4}\b")
+ERROR_CODE_RE = re.compile(r"\bNITPICK-(?:[A-Z]+-)*\d{3}\b")
 HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
+FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
 
 
 def section(title: str, level: int, body: str) -> dict[str, object]:
@@ -34,23 +35,30 @@ def section(title: str, level: int, body: str) -> dict[str, object]:
 
 
 def split_sections(markdown: str, default_title: str) -> list[dict[str, object]]:
-    """Splits a document at its headings, skipping `#` lines in code blocks."""
+    """Splits a document at its headings, skipping `#` lines in CommonMark code fences."""
     lines = markdown.splitlines(keepends=True)
     starts: list[tuple[int, int, str]] = []
-    fence: str | None = None
+    fence_char: str | None = None
+    fence_len = 0
     for idx, line in enumerate(lines):
-        opened = FENCE_RE.match(line)
-        if opened:
-            marker = opened.group(1)
-            if fence is None:
-                fence = marker
-            elif fence == marker:
-                fence = None
-            continue
-        if fence is None:
+        if fence_char is None:
+            opened = FENCE_OPEN_RE.match(line)
+            if opened:
+                marker = opened.group(1)
+                info = opened.group(2)
+                # CommonMark: backtick info strings cannot contain backticks.
+                if marker[0] == "~" or "`" not in info:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
             heading = HEADING_RE.match(line)
             if heading:
                 starts.append((idx, len(heading.group(1)), heading.group(2).strip()))
+        else:
+            closed = FENCE_CLOSE_RE.match(line)
+            if closed and closed.group(1)[0] == fence_char and len(closed.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
     if not starts:
         body = markdown.strip()
         return [section(default_title, 0, body)] if body else []
@@ -71,7 +79,9 @@ def head_commit(checkout: Path) -> str | None:
     try:
         out = subprocess.run(
             ["git", "-C", str(checkout), "rev-parse", "HEAD"],
-            check=True, capture_output=True, text=True,
+            check=True,
+            capture_output=True,
+            text=True,
         )
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -80,10 +90,18 @@ def head_commit(checkout: Path) -> str | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--docs", type=Path, default=REPO_ROOT.parent / "nitpick-docs",
-                        help="checkout of nitpick-docs (default: beside this repository)")
-    parser.add_argument("--nitpick", type=Path, default=REPO_ROOT.parent / "nitpick",
-                        help="checkout of nitpick (default: beside this repository)")
+    parser.add_argument(
+        "--docs",
+        type=Path,
+        default=REPO_ROOT.parent / "nitpick-docs",
+        help="checkout of nitpick-docs (default: beside this repository)",
+    )
+    parser.add_argument(
+        "--nitpick",
+        type=Path,
+        default=REPO_ROOT.parent / "nitpick",
+        help="checkout of nitpick (default: beside this repository)",
+    )
     parser.add_argument("--out", type=Path, default=OUT_FILE)
     args = parser.parse_args()
     docs_dir = args.docs.resolve()
@@ -92,37 +110,35 @@ def main() -> None:
         raise SystemExit(f"Expected {docs_dir} and {specs_dir}; pass --docs and --nitpick")
     entries: list[dict[str, object]] = []
 
-    if docs_dir.is_dir():
-        for md in sorted(docs_dir.glob("*.md")):
-            text = md.read_text(encoding="utf-8", errors="replace")
-            for sec in split_sections(text, md.stem):
-                entries.append(
-                    {
-                        "source_kind": "tutorial",
-                        "rel_path": md.name,
-                        "title": sec["title"],
-                        "level": sec["level"],
-                        "markdown": sec["markdown"],
-                        "decisions": sec["decisions"],
-                        "error_codes": sec["error_codes"],
-                    }
-                )
+    for md in sorted(docs_dir.glob("*.md")):
+        text = md.read_text(encoding="utf-8", errors="replace")
+        for sec in split_sections(text, md.stem):
+            entries.append(
+                {
+                    "source_kind": "tutorial",
+                    "rel_path": md.name,
+                    "title": sec["title"],
+                    "level": sec["level"],
+                    "markdown": sec["markdown"],
+                    "decisions": sec["decisions"],
+                    "error_codes": sec["error_codes"],
+                }
+            )
 
-    if specs_dir.is_dir():
-        for md in sorted(specs_dir.glob("*.md")):
-            text = md.read_text(encoding="utf-8", errors="replace")
-            for sec in split_sections(text, md.stem):
-                entries.append(
-                    {
-                        "source_kind": "spec",
-                        "rel_path": f"meta/specs/{md.name}",
-                        "title": sec["title"],
-                        "level": sec["level"],
-                        "markdown": sec["markdown"],
-                        "decisions": sec["decisions"],
-                        "error_codes": sec["error_codes"],
-                    }
-                )
+    for md in sorted(specs_dir.glob("*.md")):
+        text = md.read_text(encoding="utf-8", errors="replace")
+        for sec in split_sections(text, md.stem):
+            entries.append(
+                {
+                    "source_kind": "spec",
+                    "rel_path": f"meta/specs/{md.name}",
+                    "title": sec["title"],
+                    "level": sec["level"],
+                    "markdown": sec["markdown"],
+                    "decisions": sec["decisions"],
+                    "error_codes": sec["error_codes"],
+                }
+            )
 
     examples: list[dict[str, str]] = []
     example_sources = [
@@ -132,15 +148,16 @@ def main() -> None:
         ("04_trapdemo", "Trace a division trap (LLDB)", REPO_ROOT / "packaging" / "onboarding" / "trapdemo.npk"),
     ]
     for ex_id, title, path in example_sources:
-        if path.is_file():
-            examples.append(
-                {
-                    "id": ex_id,
-                    "title": title,
-                    "filename": "pump_ctrl.npk" if ex_id == "03_pump_ctrl" else path.name,
-                    "source": path.read_text(encoding="utf-8", errors="replace"),
-                }
-            )
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing required bundle example {ex_id}: {path}")
+        examples.append(
+            {
+                "id": ex_id,
+                "title": title,
+                "filename": "pump_ctrl.npk" if ex_id == "03_pump_ctrl" else path.name,
+                "source": path.read_text(encoding="utf-8", errors="replace"),
+            }
+        )
 
     sources = [
         {"repository": "nitpick-docs", "commit": head_commit(docs_dir)},

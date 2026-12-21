@@ -13,90 +13,158 @@ export function failsafeArmText(leg: OptLegOutcome): string | null {
     : `Exit ${leg.exitCode} is the failsafe arm for ${arm}.`;
 }
 
+function splitArgs(raw: string): string[] {
+  return raw
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function renderColorizedDiff(text: string) {
+  return text.split("\n").map((line, i) => {
+    const cls = line.startsWith("@@")
+      ? "npk-diff-hunk"
+      : line.startsWith("+") && !line.startsWith("+++")
+        ? "npk-diff-add"
+        : line.startsWith("-") && !line.startsWith("---")
+          ? "npk-diff-del"
+          : undefined;
+    return (
+      <span key={i} className={cls} style={{ display: "block" }}>
+        {line}
+      </span>
+    );
+  });
+}
+
 export interface DiffOptLocksPaneProps {
-  readonly diffOpt: DualOptDiffResponse;
+  readonly diffOpt?: DualOptDiffResponse | null;
   readonly packageGraph?: PackageGraphResponse;
-  readonly onRunDualOpt?: () => void;
+  readonly onRunDualOpt?: (args: readonly string[]) => void;
+  readonly busy?: boolean;
 }
 
 export function DiffOptLocksPane({
   diffOpt,
   packageGraph,
   onRunDualOpt,
+  busy = false,
 }: DiffOptLocksPaneProps) {
-  const { legO0, legO2 } = diffOpt;
   const [wholeIr, setWholeIr] = useState(false);
-  // Say what differs, so a mismatch in stderr alone is not a puzzle.
-  const differing = [
-    legO0.exitCode !== legO2.exitCode ? "exit code" : null,
-    legO0.stdout !== legO2.stdout ? "stdout" : null,
-    legO0.stderr !== legO2.stderr ? "stderr" : null,
-  ].filter((part): part is string => part !== null);
-  const showStderr = !!legO0.stderr || !!legO2.stderr;
+  const [argsInput, setArgsInput] = useState("");
+  const differing = diffOpt
+    ? [
+        diffOpt.legO0.exitCode !== diffOpt.legO2.exitCode ? "exit code" : null,
+        diffOpt.legO0.stdout !== diffOpt.legO2.stdout ? "stdout" : null,
+        diffOpt.legO0.stderr !== diffOpt.legO2.stderr ? "stderr" : null,
+      ].filter((part): part is string => part !== null)
+    : [];
+  const showStderr = !!diffOpt?.legO0.stderr || !!diffOpt?.legO2.stderr;
+
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
         <div>
           <span className="npk-pane-title">Optimization comparison</span>
-          <span
-            className={`npk-badge ${diffOpt.identicalBehavior ? "npk-badge-ok" : "npk-badge-err"}`}
-          >
-            {diffOpt.identicalBehavior ? "MATCH" : "DIVERGENCE"}
-          </span>
+          {diffOpt ? (
+            <span
+              className={`npk-badge ${diffOpt.identicalBehavior ? "npk-badge-ok" : "npk-badge-err"}`}
+            >
+              {diffOpt.identicalBehavior ? "MATCH" : "DIVERGENCE"}
+            </span>
+          ) : null}
         </div>
         {onRunDualOpt ? (
-          <button type="button" className="npk-btn npk-btn-primary" onClick={onRunDualOpt}>
+          <button
+            type="button"
+            className="npk-btn npk-btn-primary"
+            disabled={busy}
+            onClick={() => onRunDualOpt(splitArgs(argsInput))}
+          >
             Run -O0 vs -O2
           </button>
         ) : null}
       </div>
 
-      {differing.length > 0 ? (
-        <div className="npk-alert npk-alert-err">
-          The two builds differ in {differing.join(", ")}.
+      {onRunDualOpt ? (
+        <div className="npk-inline-row">
+          <input
+            type="text"
+            className="npk-input npk-mono"
+            aria-label="Program arguments for -O0/-O2"
+            value={argsInput}
+            onChange={(e) => setArgsInput(e.target.value)}
+            placeholder="Optional program arguments (space-separated)"
+          />
         </div>
       ) : null}
 
-      <div className="npk-split-2">
-        {[diffOpt.legO0, diffOpt.legO2].map((leg) => (
-          <div className="npk-card" key={leg.optLabel}>
-            <div className="npk-card-title">Leg {leg.optLabel}</div>
-            <div className="npk-mono">exit: {leg.exitCode}</div>
-            {failsafeArmText(leg) ? (
-              <div className="npk-sub" title="Read from the failsafe arms in the source">
-                {failsafeArmText(leg)}
-              </div>
-            ) : null}
-            <pre className="npk-pre">{leg.stdout || "(empty stdout)"}</pre>
-            {showStderr ? (
-              <>
-                <div className="npk-section-label">stderr</div>
-                <pre className="npk-pre">{leg.stderr || "(empty stderr)"}</pre>
-              </>
-            ) : null}
-          </div>
-        ))}
-      </div>
-
-      {diffOpt.irDiffUnified ? (
-        <div className="npk-section">
-          <div className="npk-section-label">Unified LLVM IR diff (preview)</div>
-          <pre className="npk-pre npk-pre-tall">
-            {wholeIr ? diffOpt.irDiffUnified : diffOpt.irDiffUnified.slice(0, IR_PREVIEW_CHARS)}
-          </pre>
-          {diffOpt.irDiffUnified.length > IR_PREVIEW_CHARS && !wholeIr ? (
-            <div className="npk-inline-row">
-              <span className="npk-sub">
-                Showing the first {IR_PREVIEW_CHARS.toLocaleString("en-US")} of{" "}
-                {diffOpt.irDiffUnified.length.toLocaleString("en-US")} characters.
-              </span>
-              <button type="button" className="npk-btn" onClick={() => setWholeIr(true)}>
-                Show the whole diff
-              </button>
+      {!diffOpt ? (
+        <div className="npk-empty">
+          Compare stdout, stderr and exit codes for the saved file at -O0 vs -O2.
+        </div>
+      ) : (
+        <>
+          {differing.length > 0 ? (
+            <div className="npk-alert npk-alert-err">
+              The two builds differ in {differing.join(", ")}.
             </div>
           ) : null}
-        </div>
-      ) : null}
+
+          <div className="npk-split-2">
+            {[diffOpt.legO0, diffOpt.legO2].map((leg) => (
+              <div className="npk-card" key={leg.optLabel}>
+                <div className="npk-card-title">Leg {leg.optLabel}</div>
+                <div className="npk-mono">exit: {leg.exitCode}</div>
+                {failsafeArmText(leg) ? (
+                  <div className="npk-sub" title="Read from the failsafe arms in the source">
+                    {failsafeArmText(leg)}
+                  </div>
+                ) : null}
+                <pre className="npk-pre">{leg.stdout || "(empty stdout)"}</pre>
+                {showStderr ? (
+                  <>
+                    <div className="npk-section-label">stderr</div>
+                    <pre className="npk-pre">{leg.stderr || "(empty stderr)"}</pre>
+                  </>
+                ) : null}
+              </div>
+            ))}
+          </div>
+
+          {diffOpt.irDiffUnified ? (
+            <div className="npk-section">
+              <div className="npk-section-label">Unified LLVM IR diff (preview)</div>
+              <pre className="npk-pre npk-pre-tall">
+                {renderColorizedDiff(
+                  wholeIr
+                    ? diffOpt.irDiffUnified
+                    : diffOpt.irDiffUnified.slice(0, IR_PREVIEW_CHARS),
+                )}
+              </pre>
+              {diffOpt.irDiffUnified.length > IR_PREVIEW_CHARS ? (
+                <div className="npk-inline-row">
+                  {!wholeIr ? (
+                    <>
+                      <span className="npk-sub">
+                        Showing the first {IR_PREVIEW_CHARS.toLocaleString("en-US")} of{" "}
+                        {diffOpt.irDiffUnified.length.toLocaleString("en-US")} characters.
+                      </span>
+                      <button type="button" className="npk-btn" onClick={() => setWholeIr(true)}>
+                        Show the whole diff
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className="npk-btn" onClick={() => setWholeIr(false)}>
+                      Collapse diff
+                    </button>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      )}
 
       {packageGraph ? (
         <div className="npk-section">

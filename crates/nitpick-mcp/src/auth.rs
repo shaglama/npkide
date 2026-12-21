@@ -5,7 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use nitpick_proto::constants::{
-    MCP_ERR_HEADER_BODY_MISMATCH, MCP_VERSION_2025_11_25, MCP_VERSION_2026_07_28,
+    MCP_ERR_HEADER_BODY_MISMATCH, MCP_ERR_UNSUPPORTED_VERSION, MCP_VERSION_2025_11_25,
+    MCP_VERSION_2026_07_28,
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,13 @@ pub fn generate_ephemeral_token_hex() -> ProtoResult<String> {
     Ok(hex::encode(h.finalize()))
 }
 
+pub fn current_uid() -> u32 {
+    std::fs::metadata("/proc/self").map_or(0, |m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid()
+    })
+}
+
 pub fn runtime_dir() -> PathBuf {
     if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(xdg).join("nitpick");
@@ -48,11 +56,55 @@ pub fn runtime_dir() -> PathBuf {
     // The shared temp dir needs a per-user name, or two users' daemons would
     // fight over the same session files (and the first user's 0700-less
     // directory would block the second outright).
-    let uid = std::fs::metadata("/proc/self").map_or(0, |m| {
-        use std::os::unix::fs::MetadataExt;
-        m.uid()
-    });
-    env::temp_dir().join(format!("nitpick-{uid}"))
+    env::temp_dir().join(format!("nitpick-{}", current_uid()))
+}
+
+/// Ensures the runtime directory exists, is not a symlink, is owned by the
+/// current user, and is restricted to mode `0700`.
+pub fn ensure_secure_runtime_dir() -> ProtoResult<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let rt = runtime_dir();
+    if let Ok(meta) = fs::symlink_metadata(&rt) {
+        if meta.file_type().is_symlink() {
+            return Err(NitpickProtoError::UnsafePath {
+                path: format!("linked runtime directory: {}", rt.display()),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(NitpickProtoError::UnsafePath {
+                path: format!("runtime path is not a directory: {}", rt.display()),
+            });
+        }
+        if meta.uid() != current_uid() {
+            return Err(NitpickProtoError::UnsafePath {
+                path: format!(
+                    "runtime directory not owned by current user: {}",
+                    rt.display()
+                ),
+            });
+        }
+    } else {
+        fs::create_dir_all(&rt).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to create runtime dir {}: {e}", rt.display()),
+        })?;
+    }
+    let meta = fs::symlink_metadata(&rt).map_err(|e| NitpickProtoError::StorageOrIo {
+        detail: format!("failed to inspect runtime dir {}: {e}", rt.display()),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_uid() {
+        return Err(NitpickProtoError::UnsafePath {
+            path: format!("unsafe runtime directory: {}", rt.display()),
+        });
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            NitpickProtoError::StorageOrIo {
+                detail: format!("failed to secure runtime dir {}: {e}", rt.display()),
+            }
+        })?;
+    }
+    Ok(rt)
 }
 
 /// Constant-time comparison of a presented token against the expected one.
@@ -87,16 +139,13 @@ pub fn write_session_and_token_files(
     socket: &Path,
     bearer_token: &str,
 ) -> ProtoResult<(PathBuf, PathBuf)> {
-    let rt = runtime_dir();
-    fs::create_dir_all(&rt).map_err(|e| NitpickProtoError::StorageOrIo {
-        detail: format!("failed to create runtime dir {}: {e}", rt.display()),
-    })?;
+    let rt = ensure_secure_runtime_dir()?;
     let mut ws_hash = Sha256::new();
     ws_hash.update(workspace_root.display().to_string().as_bytes());
     let short_hash = &hex::encode(ws_hash.finalize())[..8];
 
     let token_path = rt.join(format!("token-{short_hash}.secret"));
-    if rt.is_symlink() || workspace_root.join(".nitpick").is_symlink() {
+    if workspace_root.join(".nitpick").is_symlink() {
         return Err(NitpickProtoError::UnsafePath {
             path: "linked session directory".to_owned(),
         });
@@ -202,7 +251,7 @@ pub fn validate_mcp_header_parity(
     if let Some(ver) = proto_ver_header {
         if ver != MCP_VERSION_2026_07_28 && ver != MCP_VERSION_2025_11_25 {
             return Err((
-                MCP_ERR_HEADER_BODY_MISMATCH,
+                MCP_ERR_UNSUPPORTED_VERSION,
                 format!("unsupported MCP-Protocol-Version `{ver}`"),
             ));
         }

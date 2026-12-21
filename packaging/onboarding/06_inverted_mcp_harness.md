@@ -7,8 +7,8 @@ Use a trusted project and client. An MCP client can read workspace files and req
 ## Connect
 
 1. Start Anvil and open **Chat & Diffs**. Keep the daemon running.
-2. In the client's stdio server configuration, set the command to the absolute path of `bin/nitpick-mcp-stdio`. Pass `--workspace` and the absolute path of the same project as two arguments.
-3. Start the client under the same user account and runtime environment as the daemon. Request `tools/list` and look for `nitpick.docs.lookup`. The bridge expects one JSON-RPC message per line.
+2. In the client's stdio server configuration, set the command to the absolute path of `bin/nitpick-mcp-stdio`. Pass `--workspace` and the absolute path of the same project as two arguments. (You can inspect the merged 4-layer config for a workspace with `bin/nitpickd --print-config --workspace /absolute/path/to/project`.)
+3. Start the client under the same user account and runtime environment as the daemon. Request `tools/list` and look for `nitpick.docs.lookup`. The bridge expects one JSON-RPC message per line and handles concurrent requests cleanly.
 
 **Settings** shows which MCP transports were enabled at startup. Restart Anvil after changing `[mcp_server]`. Use `transport = "uds_only"` to disable MCP over HTTP and keep the bridge working. Use `enabled = false` to run the editor without MCP. A workspace cannot loosen these user settings.
 
@@ -22,9 +22,9 @@ For a quick check without a client, run the following from the extracted Linux a
 JSON
 ```
 
-Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. Restart the bridge after restarting the daemon. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so check for a stale session if a daemon was interrupted. Keep session files and tokens private.
+Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. If the daemon restarts while a bridge is connected, the bridge re-reads the workspace endpoint file and retries once automatically. The daemon removes its endpoint and token files when stopped cleanly; keep session files and tokens private.
 
-## Work with the project
+## Tools (16)
 
 | Tool | Arguments and behavior |
 | --- | --- |
@@ -33,7 +33,9 @@ Expect an initialization reply and a documentation result. If discovery fails, c
 | `ide.workbench.open_location` | Supply `relPath` and optionally `line` and `col`. Anvil opens the file and moves the cursor there. |
 | `ide.pane.get_snapshot` | Supply `pane`: `diagnostics`, `failsafe`, `borrows`, `limits`, `z3` or `diffopt`. Returns what that pane showed after its last run. |
 | `nitpick.graph.failsafe` | Supply `entryRelPath` to inspect the entry point with `npkc`. |
-| `nitpick.verify.z3` | Supply `entryRelPath` to check the compiler's proof obligations. |
+| `nitpick.verify.z3` | Supply `entryRelPath` to check the compiler's proof obligations with Z3. |
+| `nitpick.verify.nikos` | Supply `entryRelPath` to run the NIKOS / IKOS abstract-interpretation pass (when `ikos-analyzer` is installed). |
+| `nitpick.diffopt.compare` | Supply `entryRelPath` (and optional `args`) to compare `-O0` vs `-O2` exit status, stdout/stderr, and LLVM IR diff. |
 | `nitpick.build.run_gated` | Set `action` to `check`, `fmt_check` or `verify`. Set `entryRelPath` if the entry file differs from `src/main.npk`. |
 | `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to `default`. Pass it explicitly for other threads, even if they are selected in the UI. |
 | `ide.chat.list_threads` | Get the thread names and `activeThreadId`. The resource `nitpick://chat/active-thread` follows the UI selection. |
@@ -43,7 +45,18 @@ Expect an initialization reply and a documentation result. If discovery fails, c
 | `ide.workbench.get_diff_status` | Supply the returned `proposalId` to check the decision. |
 | `nitpick.docs.lookup` | Supply `query`, or `errorCode` for one diagnostic. Each result is the start of a section and carries a `sectionId`. Pass `sectionId` to read that section whole, with its subsections. |
 
-Every tool in `tools/list` carries a description and a JSON schema for its arguments, so a client can discover the rest from there. `prompts/list` offers five ready-made workflows, such as `nitpick/discharge-z3-obligation`, each of which takes the entry file as its argument.
+## Resources (6) & Prompts (5)
+
+`resources/list` exposes six live workspace resources, and `resources/templates/list` advertises the `nitpick://docs/spec/{slug}` Markdown reference template:
+
+- `nitpick://workspace/manifest` — parsed `nitpick.toml` (when present), `workspaceRoot`, and workspace `.npk` file list.
+- `nitpick://workspace/ide-config` — merged 4-layer `.nitpick/ide.toml` configuration.
+- `nitpick://chat/active-thread` — active thread ID and recent messages.
+- `nitpick://panes/diagnostics` — latest compiler/static diagnostic snapshot.
+- `nitpick://panes/z3-proof-table` — latest Z3 verification obligation table.
+- `nitpick://docs/bundle-index` — summary index of the bundled offline Nitpick reference.
+
+`prompts/list` offers five ready-made workflows (`nitpick/discharge-z3-obligation`, `nitpick/audit-o0-o2-divergence`, `nitpick/resolve-failsafe-and-defers`, `nitpick/idiomatic-port-review`, `nitpick/cross-family-handoff`), each taking the entry file as its argument.
 
 ## Stream one reply and ask a question
 
@@ -69,6 +82,6 @@ Zero polls immediately. If the response says `input_required`, keep its `request
 
 ## Review changes
 
-Inspect the proposed changes in **Chat & Diffs**. Choose **Accept & Apply** or reject the proposal. If a file has changed, read it again and regenerate the proposal from the current contents. Save or reload any drafts touched by the proposal before applying it. If a write fails partway through, Anvil attempts to restore the original files and marks the proposal as a conflict. Check the reported files before retrying.
+Inspect the proposed changes in **Chat & Diffs**. Choose **Accept & Apply** or reject the proposal (with an optional reason). If a file has changed, read it again and regenerate the proposal from the current contents. Save or reload any drafts touched by the proposal before applying it. If a write fails partway through, Anvil attempts to restore the original files and marks the proposal as a conflict. Check the reported files before retrying.
 
 For headless use, start `nitpickd --mcp --workspace /absolute/path/to/project` instead of Anvil. This mode omits the browser workbench and its approval controls. Use Anvil for interactive review.

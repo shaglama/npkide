@@ -1,5 +1,5 @@
 import type { DocCard, DocSection } from "@nitpick/protocol";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export interface OfflineDocsExample {
   readonly id: string;
@@ -24,10 +24,12 @@ function SectionReader({
   section,
   onOpenSection,
   onCloseSection,
+  onSearch,
 }: {
   readonly section: DocSection;
   readonly onOpenSection?: (sectionId: number) => void;
   readonly onCloseSection?: () => void;
+  readonly onSearch?: (query: string) => void;
 }) {
   const { previousId, nextId } = section;
   return (
@@ -66,11 +68,23 @@ function SectionReader({
         </div>
         {section.decisionIds.length > 0 ? (
           <div className="npk-chip-grid">
-            {section.decisionIds.map((d) => (
-              <span key={d} className="npk-badge npk-badge-info">
-                {d}
-              </span>
-            ))}
+            {section.decisionIds.map((d) =>
+              onSearch ? (
+                <button
+                  key={d}
+                  type="button"
+                  className="npk-badge npk-badge-info"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => onSearch(d)}
+                >
+                  {d}
+                </button>
+              ) : (
+                <span key={d} className="npk-badge npk-badge-info">
+                  {d}
+                </span>
+              ),
+            )}
           </div>
         ) : null}
         <pre className="npk-pre npk-doc-section">{section.markdown}</pre>
@@ -90,11 +104,19 @@ export function OfflineDocsPane({
   onCloseSection,
 }: OfflineDocsPaneProps) {
   const [query, setQuery] = useState(initialQuery);
+  useEffect(() => {
+    setQuery(initialQuery);
+  }, [initialQuery]);
+
+  const searchFor = (term: string) => {
+    setQuery(term);
+    onSearch?.(term);
+  };
 
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
-        <span className="npk-pane-title">Offline Docs & Specs (SQLite FTS5)</span>
+        <span className="npk-pane-title">Offline Docs &amp; Specs (SQLite FTS5)</span>
         <span className="npk-badge npk-badge-ok">100% offline</span>
       </div>
 
@@ -123,6 +145,7 @@ export function OfflineDocsPane({
           section={section}
           {...(onOpenSection ? { onOpenSection } : {})}
           {...(onCloseSection ? { onCloseSection } : {})}
+          {...(onSearch ? { onSearch: searchFor } : {})}
         />
       ) : (
         <>
@@ -146,7 +169,9 @@ export function OfflineDocsPane({
 
           <div className="npk-section">
             <div className="npk-section-label">Results ({hits.length})</div>
-            {hits.length === 0 && <p className="npk-empty">No results. Try a keyword or a decision ID such as D-179.</p>}
+            {hits.length === 0 && (
+              <p className="npk-empty">No results. Try a keyword or a decision ID such as D-179.</p>
+            )}
             {hits.map((doc, idx) => {
               const sectionId = doc.sectionId ?? null;
               return (
@@ -159,11 +184,23 @@ export function OfflineDocsPane({
                   </div>
                   {doc.decisionIds.length > 0 ? (
                     <div className="npk-chip-grid">
-                      {doc.decisionIds.slice(0, 6).map((d) => (
-                        <span key={d} className="npk-badge npk-badge-info">
-                          {d}
-                        </span>
-                      ))}
+                      {doc.decisionIds.slice(0, 6).map((d) =>
+                        onSearch ? (
+                          <button
+                            key={d}
+                            type="button"
+                            className="npk-badge npk-badge-info"
+                            style={{ cursor: "pointer" }}
+                            onClick={() => searchFor(d)}
+                          >
+                            {d}
+                          </button>
+                        ) : (
+                          <span key={d} className="npk-badge npk-badge-info">
+                            {d}
+                          </span>
+                        ),
+                      )}
                     </div>
                   ) : null}
                   <pre className="npk-pre">{doc.markdownExcerpt}</pre>

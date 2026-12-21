@@ -15,18 +15,24 @@ use nitpick_proto::ports::PackageResolverPort;
 use nitpick_syntax::{lex, SyntaxKind};
 use sha2::{Digest, Sha256};
 
+const MAX_SCAN_DEPTH: usize = 24;
+const MAX_SCAN_FILES: usize = 4_000;
+
 fn is_valid_sha1_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn scan_directory_npk_files(dir: &Path, out: &mut Vec<PathBuf>) -> ProtoResult<()> {
-    if !dir.is_dir() {
+fn scan_directory_npk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> ProtoResult<()> {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
         return Ok(());
     }
     let entries = fs::read_dir(dir).map_err(|e| NitpickProtoError::StorageOrIo {
         detail: format!("failed to read {}: {e}", dir.display()),
     })?;
     for entry in entries {
+        if out.len() >= MAX_SCAN_FILES {
+            break;
+        }
         let entry = entry.map_err(|e| NitpickProtoError::StorageOrIo {
             detail: e.to_string(),
         })?;
@@ -36,8 +42,11 @@ fn scan_directory_npk_files(dir: &Path, out: &mut Vec<PathBuf>) -> ProtoResult<(
         }
         if path.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if !matches!(name, ".git" | "target" | "build" | "node_modules") {
-                scan_directory_npk_files(&path, out)?;
+            if !matches!(
+                name,
+                ".git" | ".nitpick" | "target" | "build" | "node_modules"
+            ) {
+                scan_directory_npk_files(&path, depth + 1, out)?;
             }
         } else if path.extension().and_then(|s| s.to_str()) == Some("npk") {
             out.push(path);
@@ -46,10 +55,77 @@ fn scan_directory_npk_files(dir: &Path, out: &mut Vec<PathBuf>) -> ProtoResult<(
     Ok(())
 }
 
+fn parse_u16_level(text: &str) -> Option<u16> {
+    let cleaned = text.replace('_', "");
+    let digits_end = cleaned
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(cleaned.len());
+    cleaned[..digits_end].parse::<u16>().ok()
+}
+
+fn divisor_is_nonzero_literal(text: &str, kind: SyntaxKind) -> bool {
+    match kind {
+        SyntaxKind::IntLit => {
+            let cleaned = text.replace('_', "");
+            for marker in ["hex", "bin", "oct", "tri", "ter", "non"] {
+                if let Some(pos) = cleaned.find(marker) {
+                    return cleaned[..pos].chars().any(|c| c != '0');
+                }
+            }
+            let end = cleaned
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(cleaned.len());
+            cleaned[..end].chars().any(|c| c != '0')
+        }
+        SyntaxKind::FloatLit => {
+            let cleaned = text.replace('_', "");
+            let end = cleaned
+                .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+                .unwrap_or(cleaned.len());
+            cleaned[..end]
+                .parse::<f64>()
+                .is_ok_and(|v| v.is_finite() && v != 0.0)
+        }
+        _ => false,
+    }
+}
+
+fn read_dep_version(pkg_dir: &Path) -> String {
+    let manifest_path = pkg_dir.join("nitpick.toml");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return "0.1.0".to_owned();
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return "0.1.0".to_owned();
+    };
+    val.get("project")
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("0.1.0")
+        .to_owned()
+}
+
 pub fn analyze_package_dir(pkg_dir: &Path) -> ProtoResult<(String, CapabilityBlastRadius)> {
+    if !pkg_dir.is_dir() {
+        return Err(NitpickProtoError::StorageOrIo {
+            detail: format!("dependency directory does not exist: {}", pkg_dir.display()),
+        });
+    }
     let mut files = Vec::new();
-    scan_directory_npk_files(pkg_dir, &mut files)?;
-    files.sort();
+    scan_directory_npk_files(pkg_dir, 0, &mut files)?;
+    let mut rel_files: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|p| {
+            let rel = p
+                .strip_prefix(pkg_dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, p)
+        })
+        .collect();
+    rel_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
     let mut uses_wild = false;
@@ -57,18 +133,14 @@ pub fn analyze_package_dir(pkg_dir: &Path) -> ProtoResult<(String, CapabilityBla
     let mut extern_drivers = BTreeSet::new();
     let mut public_errors = BTreeSet::new();
     let mut traps = BTreeSet::new();
-    let lock_levels = BTreeSet::new();
+    let mut lock_levels = BTreeSet::new();
 
-    for file in &files {
+    for (rel_posix, file) in &rel_files {
         let text = fs::read_to_string(file).map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to read {}: {e}", file.display()),
         })?;
-        hasher.update(
-            file.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .as_bytes(),
-        );
+        hasher.update(rel_posix.as_bytes());
+        hasher.update([0u8]);
         hasher.update(text.as_bytes());
 
         let (tokens, _) = lex(&text);
@@ -101,10 +173,73 @@ pub fn analyze_package_dir(pkg_dir: &Path) -> ProtoResult<(String, CapabilityBla
                             }
                         }
                     }
+                    "acquires" => {
+                        // Extract numeric lock levels from `acquires ...` up to `{` / `;` / next contract kw.
+                        for t in non_trivia.iter().skip(i + 1) {
+                            if matches!(t.kind, SyntaxKind::LBrace | SyntaxKind::Semi) {
+                                break;
+                            }
+                            if t.kind == SyntaxKind::IntLit {
+                                if let Some(lvl) = parse_u16_level(t.text) {
+                                    lock_levels.insert(lvl);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
-            } else if tok.kind == SyntaxKind::Slash {
-                traps.insert(SystemFailsafeError::DivByZero);
+            } else if matches!(tok.text, "Mutex" | "RwLock")
+                && non_trivia
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == SyntaxKind::LAngle)
+            {
+                let mut depth = 0usize;
+                for t in non_trivia.iter().skip(i + 1) {
+                    match t.kind {
+                        SyntaxKind::LAngle => depth += 1,
+                        SyntaxKind::RAngle => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        SyntaxKind::Shr => {
+                            depth = depth.saturating_sub(2);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        SyntaxKind::IntLit if depth == 1 => {
+                            if let Some(lvl) = parse_u16_level(t.text) {
+                                lock_levels.insert(lvl);
+                            }
+                        }
+                        SyntaxKind::Semi | SyntaxKind::LBrace => break,
+                        _ => {}
+                    }
+                }
+            } else if matches!(
+                tok.kind,
+                SyntaxKind::Slash
+                    | SyntaxKind::Percent
+                    | SyntaxKind::SlashEq
+                    | SyntaxKind::PercentEq
+            ) {
+                let mut idx = i + 1;
+                if non_trivia
+                    .get(idx)
+                    .is_some_and(|t| t.kind == SyntaxKind::Minus)
+                {
+                    idx += 1;
+                }
+                let safe = non_trivia
+                    .get(idx)
+                    .is_some_and(|d| divisor_is_nonzero_literal(d.text, d.kind));
+                if !safe {
+                    traps.insert(SystemFailsafeError::DivByZero);
+                }
+            } else if tok.kind == SyntaxKind::TrapPanic {
+                traps.insert(SystemFailsafeError::Unreachable);
             }
         }
     }
@@ -154,15 +289,48 @@ impl PackageResolverService {
         }
     }
 
+    fn resolve_dep_dir(&self, path: &str) -> ProtoResult<PathBuf> {
+        let rel = Path::new(path);
+        if rel.is_absolute() {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!("dependency path `{path}` must be relative to workspace root"),
+            });
+        }
+        let canon_root =
+            fs::canonicalize(&self.workspace_root).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!(
+                    "failed to resolve workspace root {}: {e}",
+                    self.workspace_root.display()
+                ),
+            })?;
+        let candidate = self.workspace_root.join(rel);
+        let canon_target =
+            fs::canonicalize(&candidate).map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: format!("dependency path `{path}` not found: {e}"),
+            })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!("dependency path `{path}` escapes workspace root"),
+            });
+        }
+        if !canon_target.is_dir() {
+            return Err(NitpickProtoError::StorageOrIo {
+                detail: format!("dependency path `{path}` is not a directory"),
+            });
+        }
+        Ok(canon_target)
+    }
+
     pub fn build_lockfile(&self, manifest: &NitpickManifest) -> ProtoResult<NitpickLockV1> {
         let mut packages = Vec::new();
         for (name, req) in &manifest.dependencies {
             if let DependencySourceReq::Path { path } = req {
-                let target = self.workspace_root.join(path);
+                let target = self.resolve_dep_dir(path)?;
                 let (tree_sha256, blast) = analyze_package_dir(&target)?;
+                let version = read_dep_version(&target);
                 packages.push(LockedPackageV1 {
                     name: name.clone(),
-                    version: "0.1.0".to_owned(),
+                    version,
                     source: format!("path+{path}"),
                     tree_sha256,
                     uses_wild: blast.uses_wild,
@@ -202,7 +370,7 @@ impl PackageResolverPort for PackageResolverService {
         for (name, req) in &manifest.dependencies {
             match req {
                 DependencySourceReq::Path { path } => {
-                    let target = self.workspace_root.join(path);
+                    let target = self.resolve_dep_dir(path)?;
                     resolved_local_paths.insert(name.clone(), path.clone());
                     let (_, blast) = analyze_package_dir(&target)?;
                     uses_wild |= blast.uses_wild;
@@ -275,7 +443,7 @@ impl PackageResolverPort for PackageResolverService {
     ) -> ProtoResult<CapabilityBlastRadius> {
         match dep_req {
             DependencySourceReq::Path { path } => {
-                let target = self.workspace_root.join(path);
+                let target = self.resolve_dep_dir(path)?;
                 let (_, blast) = analyze_package_dir(&target)?;
                 Ok(blast)
             }

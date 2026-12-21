@@ -19,6 +19,7 @@ nitpick-hir = { path = "../nitpick-hir" }
 nitpick-failsafe = { path = "../nitpick-failsafe" }
 nitpick-borrow = { path = "../nitpick-borrow" }
 nitpick-limits = { path = "../nitpick-limits" }
+nitpick-pkg = { path = "../nitpick-pkg" }
 nitpick-docs-index = { path = "../nitpick-docs-index" }
 nitpick-oracle = { path = "../nitpick-oracle" }
 lsp-server = { workspace = true }

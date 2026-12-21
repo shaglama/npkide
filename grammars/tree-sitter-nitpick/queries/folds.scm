@@ -5,8 +5,11 @@
   (trait_decl)
   (impl_decl)
   (extern_decl)
+  (macro_decl)
   (block)
   (pick_stmt)
   (while_stmt)
+  (for_stmt)
+  (loop_stmt)
   (if_stmt)
 ] @fold

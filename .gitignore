@@ -12,3 +12,5 @@ release/
 *.vsix
 *.tar.gz
 .nitpick/mcp-endpoint.json
+__pycache__/
+*.pyc

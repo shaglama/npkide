@@ -1,19 +1,84 @@
 import type { LimitInferenceResponse } from "@nitpick/protocol";
 import { useState } from "react";
 
+export interface SubsumptionOutcome {
+  readonly subsumed: boolean;
+  readonly counterexample: string | null;
+}
+
 export interface LimitStudioPaneProps {
   readonly data: LimitInferenceResponse;
   readonly onJumpToLine?: (line: number) => void;
+  readonly onCheckSubsumption?: (
+    subRule: string,
+    superRule: string,
+  ) => Promise<SubsumptionOutcome | null>;
+}
+
+function parseBalancedTernary(digits: string): bigint | null {
+  if (!digits.length) return null;
+  let acc = 0n;
+  for (const ch of digits) {
+    if (ch === "0") acc = acc * 3n;
+    else if (ch === "1") acc = acc * 3n + 1n;
+    else if (ch === "T" || ch === "t") acc = acc * 3n - 1n;
+    else return null;
+  }
+  return acc;
+}
+
+function parseBalancedNonary(digits: string): bigint | null {
+  if (!digits.length) return null;
+  let acc = 0n;
+  for (const ch of digits) {
+    if (ch >= "0" && ch <= "4") acc = acc * 9n + BigInt(ch.charCodeAt(0) - 48);
+    else if (ch >= "a" && ch <= "d") acc = acc * 9n - BigInt(ch.charCodeAt(0) - 96);
+    else if (ch >= "A" && ch <= "D") acc = acc * 9n - BigInt(ch.charCodeAt(0) - 64);
+    else return null;
+  }
+  return acc;
 }
 
 export function parseSimpleLiteral(raw: string): bigint | null {
-  const s = raw.trim().replace(/_/g, "");
-  const literal = s.replace(/[iu](8|16|32|64|128|256|512|1024|2048|4096)$/, "");
-  if (/^-?\d+$/.test(literal)) return BigInt(literal);
-  if (/^\d[\da-fA-F]*hex$/.test(literal)) return BigInt("0x" + literal.slice(0, -3));
-  if (/^[01]+bin$/.test(literal)) return BigInt("0b" + literal.slice(0, -3));
-  if (/^[0-7]+oct$/.test(literal)) return BigInt("0o" + literal.slice(0, -3));
-  return null;
+  const trimmed = raw.trim().replace(/_/g, "");
+  if (!trimmed) return null;
+  const neg = trimmed.startsWith("-");
+  const body = neg ? trimmed.slice(1) : trimmed;
+  const literal = body.replace(/[iu](4096|2048|1024|512|256|128|64|32|16|8)$/, "");
+  if (!literal) return null;
+  let val: bigint | null = null;
+  if (/^\d+$/.test(literal)) val = BigInt(literal);
+  else if (/^\d[\da-fA-F]*hex$/.test(literal)) val = BigInt("0x" + literal.slice(0, -3));
+  else if (/^[01]+bin$/.test(literal)) val = BigInt("0b" + literal.slice(0, -3));
+  else if (/^[0-7]+oct$/.test(literal)) val = BigInt("0o" + literal.slice(0, -3));
+  else if (/^[01][01Tt]*(?:tri|ter|t)$/.test(literal)) {
+    const digits = literal.replace(/(?:tri|ter|t)$/, "");
+    val = parseBalancedTernary(digits);
+  } else if (/^[0-4][0-4A-Da-d]*(?:non|n)$/.test(literal)) {
+    const digits = literal.replace(/(?:non|n)$/, "");
+    val = parseBalancedNonary(digits);
+  }
+  if (val === null) return null;
+  return neg ? -val : val;
+}
+
+function compareOp(op: string, lhs: bigint, rhs: bigint): boolean | null {
+  switch (op) {
+    case ">=":
+      return lhs >= rhs;
+    case "<=":
+      return lhs <= rhs;
+    case ">":
+      return lhs > rhs;
+    case "<":
+      return lhs < rhs;
+    case "==":
+      return lhs === rhs;
+    case "!=":
+      return lhs !== rhs;
+    default:
+      return null;
+  }
 }
 
 export function evalClause(
@@ -42,25 +107,18 @@ export function evalClause(
     return mod[2] === "==" ? rem === r : rem !== r;
   }
   const match = /^\s*\$\s*(>=|<=|==|!=|>|<)\s*(\S+)\s*$/.exec(clause);
-  if (!match?.[2]) return null;
-  const bound = parseSimpleLiteral(match[2]);
-  if (bound === null) return null;
-  switch (match[1]) {
-    case ">=":
-      return val >= bound;
-    case "<=":
-      return val <= bound;
-    case ">":
-      return val > bound;
-    case "<":
-      return val < bound;
-    case "==":
-      return val === bound;
-    case "!=":
-      return val !== bound;
-    default:
-      return null;
+  if (match?.[1] && match[2]) {
+    const bound = parseSimpleLiteral(match[2]);
+    if (bound === null) return null;
+    return compareOp(match[1], val, bound);
   }
+  const rev = /^\s*(\S+)\s*(>=|<=|==|!=|>|<)\s*\$\s*$/.exec(clause);
+  if (rev?.[1] && rev[2]) {
+    const bound = parseSimpleLiteral(rev[1]);
+    if (bound === null) return null;
+    return compareOp(rev[2], bound, val);
+  }
+  return null;
 }
 
 function evaluate(
@@ -75,21 +133,34 @@ function evaluate(
   return checks.includes(null) ? null : true;
 }
 
-export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
+export function LimitStudioPane({
+  data,
+  onJumpToLine,
+  onCheckSubsumption,
+}: LimitStudioPaneProps) {
   const [sampleInput, setSampleInput] = useState("0i32");
+  const [subRule, setSubRule] = useState(data.rules[0]?.ruleName ?? "");
+  const [superRule, setSuperRule] = useState(data.rules[1]?.ruleName ?? data.rules[0]?.ruleName ?? "");
+  const [subsumption, setSubsumption] = useState<SubsumptionOutcome | null>(null);
+  const [checkingSub, setCheckingSub] = useState(false);
+
   const sampleVal = parseSimpleLiteral(sampleInput);
   const rulesByName = new Map(data.rules.map((r) => [r.ruleName, r.clauses]));
+  const effectiveSub = rulesByName.has(subRule) ? subRule : (data.rules[0]?.ruleName ?? "");
+  const effectiveSuper = rulesByName.has(superRule)
+    ? superRule
+    : (data.rules[1]?.ruleName ?? data.rules[0]?.ruleName ?? "");
 
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
-        <span className="npk-pane-title">limit&lt;Rules&gt; & decreases Studio</span>
+        <span className="npk-pane-title">limit&lt;Rules&gt; &amp; decreases Studio</span>
         <span className="npk-badge npk-badge-muted">{data.rules.length} rules</span>
       </div>
 
       <div className="npk-section">
         <div className="npk-section-label">
-          Live Boundary Scratchpad (accepts 50i32, 0FFhexu8, 1010binu8)
+          Live Boundary Scratchpad (50i32, 0FFhexu8, 1010binu8, 1T0tri, 1Anon)
         </div>
         <div className="npk-inline-row">
           <input
@@ -98,7 +169,7 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
             aria-label="Sample literal to test against the rules"
             value={sampleInput}
             onChange={(e) => setSampleInput(e.target.value)}
-            placeholder="e.g. 0i32 or 0FFhexu8"
+            placeholder="e.g. 0i32, 0FFhexu8, 1T0tri, 0Bnon"
           />
           <span className="npk-badge npk-badge-info">
             parsed: {sampleVal !== null ? String(sampleVal) : "invalid literal"}
@@ -106,28 +177,93 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
         </div>
       </div>
 
+      {data.rules.length >= 2 && onCheckSubsumption ? (
+        <div className="npk-card">
+          <div className="npk-section-label">Rule Subsumption Check (sub ⊆ super)</div>
+          <div className="npk-inline-row" style={{ flexWrap: "wrap" }}>
+            <select
+              aria-label="Sub rule"
+              className="npk-select npk-mono"
+              value={effectiveSub}
+              onChange={(e) => {
+                setSubRule(e.target.value);
+                setSubsumption(null);
+              }}
+            >
+              {data.rules.map((r) => (
+                <option key={r.ruleName} value={r.ruleName}>
+                  {r.ruleName}
+                </option>
+              ))}
+            </select>
+            <span>⊆</span>
+            <select
+              aria-label="Super rule"
+              className="npk-select npk-mono"
+              value={effectiveSuper}
+              onChange={(e) => {
+                setSuperRule(e.target.value);
+                setSubsumption(null);
+              }}
+            >
+              {data.rules.map((r) => (
+                <option key={r.ruleName} value={r.ruleName}>
+                  {r.ruleName}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="npk-btn"
+              disabled={checkingSub || !effectiveSub || !effectiveSuper}
+              onClick={async () => {
+                setCheckingSub(true);
+                try {
+                  setSubsumption(await onCheckSubsumption(effectiveSub, effectiveSuper));
+                } finally {
+                  setCheckingSub(false);
+                }
+              }}
+            >
+              {checkingSub ? "Checking…" : "Check subsumption"}
+            </button>
+          </div>
+          {subsumption ? (
+            <div className="npk-sub">
+              {subsumption.subsumed ? (
+                <strong className="npk-text-ok">
+                  SUBSUMED · every value in {effectiveSub} satisfies {effectiveSuper}
+                </strong>
+              ) : (
+                <strong className="npk-text-err">
+                  NOT SUBSUMED · counterexample{" "}
+                  <code className="npk-code">{subsumption.counterexample ?? "unknown"}</code>
+                </strong>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="npk-section">
         <div className="npk-section-label">Declared Rules&lt;T&gt;</div>
         {data.rules.length === 0 ? (
-          <div className="npk-empty">No `Rules&lt;T&gt;` declarations in active file.</div>
+          <div className="npk-empty">
+            No <code className="npk-code">Rules&lt;T&gt;</code> declarations in active file.
+          </div>
         ) : (
           data.rules.map((r) => {
             const passed = evaluate(r.clauses, sampleVal, rulesByName, r.ruleName);
-            const zero = evaluate(r.clauses, 0n, rulesByName, r.ruleName);
+            const localZero = evaluate(r.clauses, 0n, rulesByName, r.ruleName);
+            const zero = localZero !== null ? localZero : r.includesVacantZero;
             return (
               <div key={r.ruleName} className="npk-card">
                 <div className="npk-card-title-row">
                   <span className="npk-mono">
                     Rules&lt;{r.targetType}&gt;:{r.ruleName}
                   </span>
-                  <span
-                    className={`npk-badge ${zero === null ? "npk-badge-muted" : zero ? "npk-badge-ok" : "npk-badge-warn"}`}
-                  >
-                    {zero === null
-                      ? "VACANT-ZERO UNKNOWN"
-                      : zero
-                        ? "VACANT-ZERO SAFE"
-                        : "EXCLUDES 0 (NO STRUCT FIELD)"}
+                  <span className={`npk-badge ${zero ? "npk-badge-ok" : "npk-badge-warn"}`}>
+                    {zero ? "VACANT-ZERO SAFE" : "EXCLUDES 0 (NO STRUCT FIELD)"}
                   </span>
                 </div>
                 <div className="npk-mono npk-sub">
@@ -135,13 +271,17 @@ export function LimitStudioPane({ data, onJumpToLine }: LimitStudioPaneProps) {
                 </div>
                 {sampleVal !== null ? (
                   <div className="npk-sub">
-                    Sample <code>{sampleInput}</code>:{" "}
+                    Sample <code className="npk-code">{sampleInput}</code>:{" "}
                     <strong
                       className={
                         passed === null ? "npk-sub" : passed ? "npk-text-ok" : "npk-text-err"
                       }
                     >
-                      {passed === null ? "UNSUPPORTED CLAUSE" : passed ? "PASS" : "LIMIT VIOLATED"}
+                      {passed === null
+                        ? "UNSUPPORTED CLAUSE"
+                        : passed
+                          ? "PASS"
+                          : "LIMIT VIOLATED"}
                     </strong>
                   </div>
                 ) : null}

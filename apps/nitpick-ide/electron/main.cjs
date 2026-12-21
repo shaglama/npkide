@@ -6,6 +6,7 @@ const path = require("node:path");
 
 let daemon;
 let window;
+let rl;
 let closing = false;
 
 function startDaemonAndOpen() {
@@ -23,6 +24,14 @@ function startDaemonAndOpen() {
   }
   const workspace = index === -1 ? cwd : path.resolve(cwd, process.argv[index + 1]);
   const dist = path.join(__dirname, "../dist");
+  if (!fs.existsSync(path.join(dist, "index.html"))) {
+    dialog.showErrorBox(
+      "Anvil UI bundle missing",
+      `Could not find ${path.join(dist, "index.html")}.\nRun "npm run build" before launching Electron.`,
+    );
+    app.exit(1);
+    return;
+  }
 
   daemon = spawn(binary, ["--serve-ui", "--workspace", workspace, "--ui-dist", dist], {
     // npm runs this file in apps/nitpick-ide. Resolve a relative
@@ -31,15 +40,25 @@ function startDaemonAndOpen() {
     stdio: ["ignore", "pipe", "inherit"],
   });
   daemon.on("error", (error) => {
-    console.error(`Could not start ${binary}: ${error.message}`);
+    const msg = `Could not start ${binary}: ${error.message}`;
+    console.error(msg);
+    dialog.showErrorBox("Failed to start nitpickd", msg);
     app.exit(1);
   });
-  daemon.on("exit", (code) => {
+  daemon.on("exit", (code, signal) => {
+    rl?.close();
+    rl = undefined;
     if (closing) return;
-    console.error(`nitpickd stopped (exit ${code}).`);
+    const detail = signal ? `signal ${signal}` : `exit ${code}`;
+    console.error(`nitpickd stopped (${detail}).`);
+    dialog.showErrorBox(
+      "nitpickd stopped unexpectedly",
+      `The Nitpick daemon exited (${detail}). Save or copy any unsaved work before restarting Anvil.`,
+    );
     if (!window) app.exit(1);
   });
-  createInterface({ input: daemon.stdout }).on("line", (line) => {
+  rl = createInterface({ input: daemon.stdout });
+  rl.on("line", (line) => {
     const url = line.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
     if (!url || window) return;
     window = new BrowserWindow({
@@ -52,6 +71,9 @@ function startDaemonAndOpen() {
         nodeIntegration: false,
         sandbox: true,
       },
+    });
+    window.on("closed", () => {
+      window = null;
     });
     window.webContents.on("will-prevent-unload", (event) => {
       const choice = dialog.showMessageBoxSync(window, {
@@ -75,5 +97,7 @@ app.whenReady().then(startDaemonAndOpen);
 app.on("window-all-closed", () => app.quit());
 app.on("will-quit", () => {
   closing = true;
+  rl?.close();
+  rl = undefined;
   daemon?.kill("SIGTERM");
 });

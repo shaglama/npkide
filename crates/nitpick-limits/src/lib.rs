@@ -62,25 +62,127 @@ impl IntInterval {
     }
 }
 
+fn parse_balanced_ternary(digits: &str) -> Option<i128> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for b in digits.bytes() {
+        let d = match b {
+            b'0' => 0,
+            b'1' => 1,
+            b'T' | b't' => -1,
+            _ => return None,
+        };
+        acc = acc.checked_mul(3)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+fn parse_balanced_nonary(digits: &str) -> Option<i128> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for b in digits.bytes() {
+        let d = match b {
+            b'0'..=b'4' => i128::from(b - b'0'),
+            b'a'..=b'd' => -i128::from(b - b'a' + 1),
+            b'A'..=b'D' => -i128::from(b - b'A' + 1),
+            _ => return None,
+        };
+        acc = acc.checked_mul(9)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
 pub fn parse_nitpick_int(raw: &str) -> Option<i128> {
-    let s = raw.trim().replace('_', "");
-    let stripped = s
-        .strip_suffix("i4096")
-        .or_else(|| s.strip_suffix("i2048"))
-        .or_else(|| s.strip_suffix("i1024"))
-        .or_else(|| s.strip_suffix("i512"))
-        .or_else(|| s.strip_suffix("i256"))
-        .or_else(|| s.strip_suffix("i128"))
-        .or_else(|| s.strip_suffix("i64"))
-        .or_else(|| s.strip_suffix("i32"))
-        .or_else(|| s.strip_suffix("i16"))
-        .or_else(|| s.strip_suffix("i8"))
-        .or_else(|| s.strip_suffix("u64"))
-        .or_else(|| s.strip_suffix("u32"))
-        .or_else(|| s.strip_suffix("u16"))
-        .or_else(|| s.strip_suffix("u8"))
-        .unwrap_or(&s);
-    stripped.parse::<i128>().ok()
+    let trimmed = raw.trim();
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, trimmed),
+    };
+    let s = rest.replace('_', "");
+    if s.is_empty() {
+        return None;
+    }
+    let stripped = [
+        "i4096", "i2048", "i1024", "i512", "i256", "i128", "i64", "i32", "i16", "i8", "u4096",
+        "u2048", "u1024", "u512", "u256", "u128", "u64", "u32", "u16", "u8",
+    ]
+    .iter()
+    .find_map(|sfx| {
+        let head = s.strip_suffix(sfx)?;
+        (!head.is_empty()).then_some(head)
+    })
+    .unwrap_or(&s);
+
+    let val = if let Some(digits) = stripped.strip_suffix("hex") {
+        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 16).ok())?
+    } else if let Some(digits) = stripped.strip_suffix("oct") {
+        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 8).ok())?
+    } else if let Some(digits) = stripped.strip_suffix("bin") {
+        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 2).ok())?
+    } else if let Some(digits) = stripped
+        .strip_suffix("tri")
+        .or_else(|| stripped.strip_suffix("ter"))
+        .or_else(|| stripped.strip_suffix('t'))
+    {
+        parse_balanced_ternary(digits)
+    } else if let Some(digits) = stripped
+        .strip_suffix("non")
+        .or_else(|| stripped.strip_suffix('n'))
+    {
+        parse_balanced_nonary(digits)
+    } else {
+        stripped.parse::<i128>().ok()
+    }?;
+
+    if negative {
+        val.checked_neg()
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_nitpick_float(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().replace('_', "");
+    if !cleaned.contains('.') {
+        return None;
+    }
+    let num_end = cleaned
+        .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+        .unwrap_or(cleaned.len());
+    cleaned[..num_end]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn type_literal_suffix(target_type: &str) -> &'static str {
+    match target_type.trim() {
+        "int8" => "i8",
+        "int16" => "i16",
+        "int32" => "i32",
+        "int64" => "i64",
+        "int128" => "i128",
+        "int256" => "i256",
+        "int512" => "i512",
+        "int1024" => "i1024",
+        "int2048" => "i2048",
+        "int4096" => "i4096",
+        "uint8" => "u8",
+        "uint16" => "u16",
+        "uint32" => "u32",
+        "uint64" => "u64",
+        "uint128" => "u128",
+        "uint256" => "u256",
+        "uint512" => "u512",
+        "uint1024" => "u1024",
+        "uint2048" => "u2048",
+        "uint4096" => "u4096",
+        _ => "i32",
+    }
 }
 
 /// The rule a `limit<name>` clause pulls in, if this clause is one.
@@ -139,18 +241,72 @@ fn eval_clause_value(
         let equal = v.rem_euclid(k) == r;
         return Some(equal != negated);
     }
+    // `$.len` comparison clauses against vacant zero (length 0).
+    if let Some(rest) = c.strip_prefix("$.len") {
+        for op in [">=", "<=", "==", "!=", ">", "<"] {
+            if let Some(rhs) = rest.strip_prefix(op) {
+                let k = parse_nitpick_int(rhs)?;
+                return Some(match op {
+                    ">=" => v >= k,
+                    "<=" => v <= k,
+                    "==" => v == k,
+                    "!=" => v != k,
+                    ">" => v > k,
+                    _ => v < k,
+                });
+            }
+        }
+    }
     // Longest operators first, so `$>=` is not read as `$>`.
     for op in ["$>=", "$<=", "$==", "$!=", "$>", "$<"] {
         if let Some(rhs) = c.strip_prefix(op) {
-            let k = parse_nitpick_int(rhs)?;
-            return Some(match op {
-                "$>=" => v >= k,
-                "$<=" => v <= k,
-                "$==" => v == k,
-                "$!=" => v != k,
-                "$>" => v > k,
-                _ => v < k,
-            });
+            if let Some(k) = parse_nitpick_int(rhs) {
+                return Some(match op {
+                    "$>=" => v >= k,
+                    "$<=" => v <= k,
+                    "$==" => v == k,
+                    "$!=" => v != k,
+                    "$>" => v > k,
+                    _ => v < k,
+                });
+            }
+            if let Some(kf) = parse_nitpick_float(rhs) {
+                let vf = v as f64;
+                return Some(match op {
+                    "$>=" => vf >= kf,
+                    "$<=" => vf <= kf,
+                    "$==" => (vf - kf).abs() == 0.0,
+                    "$!=" => (vf - kf).abs() > 0.0,
+                    "$>" => vf > kf,
+                    _ => vf < kf,
+                });
+            }
+        }
+    }
+    // Reversed comparisons: `0i32 <= $`, `100i32 >= $`, `0.0f64 < $`.
+    for op in [">=$", "<=$", "==$", "!=$", ">$", "<$"] {
+        if let Some(lhs) = c.strip_suffix(op) {
+            if let Some(k) = parse_nitpick_int(lhs) {
+                return Some(match op {
+                    ">=$" => k >= v,
+                    "<=$" => k <= v,
+                    "==$" => k == v,
+                    "!=$" => k != v,
+                    ">$" => k > v,
+                    _ => k < v,
+                });
+            }
+            if let Some(kf) = parse_nitpick_float(lhs) {
+                let vf = v as f64;
+                return Some(match op {
+                    ">=$" => kf >= vf,
+                    "<=$" => kf <= vf,
+                    "==$" => (kf - vf).abs() == 0.0,
+                    "!=$" => (kf - vf).abs() > 0.0,
+                    ">$" => kf > vf,
+                    _ => kf < vf,
+                });
+            }
         }
     }
     None
@@ -179,27 +335,53 @@ fn eval_rule_value(
 pub fn eval_clauses_interval(clauses: &[String]) -> IntInterval {
     let mut lo: Option<i128> = None;
     let mut hi: Option<i128> = None;
+    let mut set_lo = |v: i128| lo = Some(lo.map_or(v, |prev| prev.max(v)));
+    let mut set_hi = |v: i128| hi = Some(hi.map_or(v, |prev| prev.min(v)));
     for clause in clauses {
         // Spacing is the author's: `$ >= 0i32` and `$>=0i32` mean the same.
         let compact: String = clause.split_whitespace().collect();
         let c = compact.as_str();
         if let Some(rhs) = c.strip_prefix("$>=") {
             if let Some(v) = parse_nitpick_int(rhs) {
-                lo = Some(lo.map_or(v, |prev| prev.max(v)));
+                set_lo(v);
             }
         } else if let Some(rhs) = c.strip_prefix("$>") {
             if let Some(v) = parse_nitpick_int(rhs) {
-                let bound = v.saturating_add(1);
-                lo = Some(lo.map_or(bound, |prev| prev.max(bound)));
+                set_lo(v.saturating_add(1));
             }
         } else if let Some(rhs) = c.strip_prefix("$<=") {
             if let Some(v) = parse_nitpick_int(rhs) {
-                hi = Some(hi.map_or(v, |prev| prev.min(v)));
+                set_hi(v);
             }
         } else if let Some(rhs) = c.strip_prefix("$<") {
             if let Some(v) = parse_nitpick_int(rhs) {
-                let bound = v.saturating_sub(1);
-                hi = Some(hi.map_or(bound, |prev| prev.min(bound)));
+                set_hi(v.saturating_sub(1));
+            }
+        } else if let Some(rhs) = c.strip_prefix("$==") {
+            if let Some(v) = parse_nitpick_int(rhs) {
+                set_lo(v);
+                set_hi(v);
+            }
+        } else if let Some(lhs) = c.strip_suffix("<=$") {
+            if let Some(v) = parse_nitpick_int(lhs) {
+                set_lo(v);
+            }
+        } else if let Some(lhs) = c.strip_suffix("<$") {
+            if let Some(v) = parse_nitpick_int(lhs) {
+                set_lo(v.saturating_add(1));
+            }
+        } else if let Some(lhs) = c.strip_suffix(">=$") {
+            if let Some(v) = parse_nitpick_int(lhs) {
+                set_hi(v);
+            }
+        } else if let Some(lhs) = c.strip_suffix(">$") {
+            if let Some(v) = parse_nitpick_int(lhs) {
+                set_hi(v.saturating_sub(1));
+            }
+        } else if let Some(lhs) = c.strip_suffix("==$") {
+            if let Some(v) = parse_nitpick_int(lhs) {
+                set_lo(v);
+                set_hi(v);
             }
         }
     }
@@ -512,6 +694,7 @@ fn recursive_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>
 pub struct LimitRuleAnalyzer {
     known_intervals: BTreeMap<String, IntInterval>,
     known_clauses: BTreeMap<String, Vec<String>>,
+    known_target_types: BTreeMap<String, String>,
 }
 
 impl LimitRuleAnalyzer {
@@ -522,10 +705,16 @@ impl LimitRuleAnalyzer {
     pub fn from_source(source: &str) -> Self {
         let raw = parse_raw_rules(&parse_syntax_tree(source));
         let known_intervals = resolve_intervals(&raw);
-        let known_clauses = raw.into_iter().map(|r| (r.name, r.clauses)).collect();
+        let mut known_clauses = BTreeMap::new();
+        let mut known_target_types = BTreeMap::new();
+        for r in raw {
+            known_target_types.insert(r.name.clone(), r.target_type);
+            known_clauses.insert(r.name, r.clauses);
+        }
         Self {
             known_intervals,
             known_clauses,
+            known_target_types,
         }
     }
 
@@ -544,11 +733,42 @@ impl LimitRuleAnalyzer {
             })
             .collect()
     }
-}
 
-#[async_trait]
-impl LimitRulePort for LimitRuleAnalyzer {
-    async fn analyze_rules(
+    /// Collects integers explicitly excluded by `$ != k` or `k != $` clauses in
+    /// `rule` (and transitively referenced `limit<...>` rules).
+    fn collect_excluded_points(
+        &self,
+        rule: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<i128>,
+    ) {
+        if !visited.insert(rule.to_owned()) {
+            return;
+        }
+        let Some(clauses) = self.known_clauses.get(rule) else {
+            return;
+        };
+        for clause in clauses {
+            let compact: String = clause.split_whitespace().collect();
+            if let Some(other) = compact
+                .strip_prefix("limit<")
+                .and_then(|s| s.strip_suffix('>'))
+            {
+                self.collect_excluded_points(other, visited, out);
+            } else if let Some(rhs) = compact.strip_prefix("$!=") {
+                if let Some(k) = parse_nitpick_int(rhs) {
+                    out.push(k);
+                }
+            } else if let Some(lhs) = compact.strip_suffix("!=$") {
+                if let Some(k) = parse_nitpick_int(lhs) {
+                    out.push(k);
+                }
+            }
+        }
+    }
+
+    /// Synchronous rule/loop/limit analysis shared with `nitpick-lsp`.
+    pub fn analyze_rules_sync(
         &self,
         cst: &LosslessCstHandle,
         _bundle: &NpkcAnalysisBundle,
@@ -557,8 +777,6 @@ impl LimitRulePort for LimitRuleAnalyzer {
         let lines = LineIndex::new(source);
         let root = parse_syntax_tree(source);
         let (rules, _intervals) = extract_rules(&root);
-        // Vacant-zero is clause-accurate, as computed for the rule list:
-        // a `$ != 0i32` rule's interval hull contains 0 but the rule does not.
         let excludes_zero: BTreeSet<&str> = rules
             .iter()
             .filter(|r| !r.includes_vacant_zero)
@@ -566,118 +784,289 @@ impl LimitRulePort for LimitRuleAnalyzer {
             .collect();
 
         let mut vacant_zero_struct_violations = Vec::new();
-        let mut limit_fields: BTreeSet<String> = BTreeSet::new();
+        let mut struct_limit_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut all_limit_fields: BTreeSet<String> = BTreeSet::new();
         let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut fn_names: Vec<String> = Vec::new();
-        let mut fn_texts: Vec<(String, String)> = Vec::new();
+        let mut fn_nodes: Vec<(String, nitpick_syntax::SyntaxNode)> = Vec::new();
 
         for node in root.children() {
             if node.kind() == SyntaxKind::StructDecl {
                 let base = u32::from(node.text_range().start());
                 let st_text = node.text().to_string();
-                // `limit<Rule> Type:field`, wherever the author broke the lines.
                 let st_tokens = code_tokens(&st_text);
-                for (at, w) in st_tokens.windows(4).enumerate() {
-                    let is_limit = w[0].text == "limit"
-                        && w[1].kind == SyntaxKind::LAngle
-                        && is_name(&w[2])
-                        && w[3].kind == SyntaxKind::RAngle;
-                    if !is_limit {
-                        continue;
+                // Extract declared struct name: `struct:Name`.
+                let struct_name = st_tokens
+                    .windows(3)
+                    .find_map(|w| {
+                        (w[0].text == "struct" && w[1].kind == SyntaxKind::Colon && is_name(&w[2]))
+                            .then(|| w[2].text.to_owned())
+                    })
+                    .unwrap_or_default();
+                if !struct_name.is_empty() {
+                    struct_limit_fields.entry(struct_name.clone()).or_default();
+                }
+
+                let mut at = 0usize;
+                while at < st_tokens.len() {
+                    if st_tokens[at].text == "limit"
+                        && st_tokens
+                            .get(at + 1)
+                            .is_some_and(|t| t.kind == SyntaxKind::LAngle)
+                    {
+                        // Parse rule name inside `limit<rule>` or `limit<mod.rule>`.
+                        let mut j = at + 2;
+                        let mut full_rule = String::new();
+                        let mut valid_rule = false;
+                        while let Some(t) = st_tokens.get(j) {
+                            if t.kind == SyntaxKind::RAngle {
+                                valid_rule = !full_rule.is_empty();
+                                break;
+                            }
+                            if is_name(t) || t.kind == SyntaxKind::Dot {
+                                full_rule.push_str(t.text);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if valid_rule {
+                            let field = st_tokens[j + 1..]
+                                .iter()
+                                .take_while(|t| {
+                                    !matches!(
+                                        t.kind,
+                                        SyntaxKind::Semi | SyntaxKind::Comma | SyntaxKind::RBrace
+                                    )
+                                })
+                                .skip_while(|t| t.kind != SyntaxKind::Colon)
+                                .nth(1)
+                                .filter(|t| is_name(t));
+                            if let Some(field) = field {
+                                all_limit_fields.insert(field.text.to_owned());
+                                if !struct_name.is_empty() {
+                                    struct_limit_fields
+                                        .entry(struct_name.clone())
+                                        .or_default()
+                                        .insert(field.text.to_owned());
+                                }
+                                let short_rule = full_rule.rsplit('.').next().unwrap_or(&full_rule);
+                                if excludes_zero.contains(full_rule.as_str())
+                                    || excludes_zero.contains(short_rule)
+                                {
+                                    vacant_zero_struct_violations.push(CompilerDiagnostic {
+                                        code: "NITPICK-TYPE-077".to_owned(),
+                                        severity: "error".to_owned(),
+                                        message: format!(
+                                            "struct field rule `{full_rule}` excludes vacant zero (0)"
+                                        ),
+                                        rel_path: String::new(),
+                                        range: span(
+                                            &lines,
+                                            base + st_tokens[at].start,
+                                            base + field.end,
+                                        ),
+                                    });
+                                }
+                            }
+                            at = j + 1;
+                            continue;
+                        }
                     }
-                    // The field name follows the `:` that ends its type.
-                    let field = st_tokens[at + 4..]
-                        .iter()
-                        .take_while(|t| {
-                            !matches!(
-                                t.kind,
-                                SyntaxKind::Semi | SyntaxKind::Comma | SyntaxKind::RBrace
-                            )
-                        })
-                        .skip_while(|t| t.kind != SyntaxKind::Colon)
-                        .nth(1)
-                        .filter(|t| is_name(t));
-                    let Some(field) = field else {
-                        continue;
-                    };
-                    let rule_name = w[2].text;
-                    limit_fields.insert(field.text.to_owned());
-                    if excludes_zero.contains(rule_name) {
-                        vacant_zero_struct_violations.push(CompilerDiagnostic {
-                            code: "NITPICK-TYPE-077".to_owned(),
-                            severity: "error".to_owned(),
-                            message: format!(
-                                "struct field rule `{rule_name}` excludes vacant zero (0)"
-                            ),
-                            rel_path: String::new(),
-                            range: span(&lines, base + w[0].start, base + field.end),
-                        });
-                    }
+                    at += 1;
                 }
             } else if node.kind() == SyntaxKind::FuncDecl {
                 let text = node.text().to_string();
                 if let Some(name) = declared_func_name(&text) {
                     fn_names.push(name.clone());
-                    fn_texts.push((name, text));
+                    fn_nodes.push((name, node));
                 }
             }
         }
 
-        // One pass over each body's tokens: a call is `name(`, so `refill(` is
-        // not a call of `fill`, and a mention in a comment or string is none.
         let known: BTreeSet<&str> = fn_names.iter().map(String::as_str).collect();
-        for (caller, text) in &fn_texts {
+        let mut address_taken_violations = Vec::new();
+        for (caller, node) in &fn_nodes {
+            let base = u32::from(node.text_range().start());
+            let text = node.text().to_string();
+            let ftoks = code_tokens(&text);
             let entry = call_graph.entry(caller.clone()).or_default();
-            for callee in called_names(&code_tokens(text)) {
+            for callee in called_names(&ftoks) {
                 if known.contains(callee) {
                     entry.insert(callee.to_owned());
                 }
             }
-        }
 
-        let tokens = code_tokens(source);
-        let mut address_taken_violations = Vec::new();
-        let mut unbounded_or_missing_decreases = Vec::new();
-        for (i, tok) in tokens.iter().enumerate() {
-            // A borrow or address-of whose operand path reaches a `limit` field.
-            if matches!(
-                tok.kind,
-                SyntaxKind::BorrowMut | SyntaxKind::BorrowImm | SyntaxKind::At
-            ) {
+            // Collect per-function typed bindings (`S->:s`, `S:s`) and `limit<...>` locals/params.
+            let mut var_struct_type: BTreeMap<String, String> = BTreeMap::new();
+            let mut limit_locals: BTreeSet<String> = BTreeSet::new();
+            for i in 0..ftoks.len() {
+                if ftoks[i].text == "limit"
+                    && ftoks
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == SyntaxKind::LAngle)
+                {
+                    let mut j = i + 2;
+                    let mut depth = 1usize;
+                    while let Some(t) = ftoks.get(j) {
+                        match t.kind {
+                            SyntaxKind::LAngle => depth += 1,
+                            SyntaxKind::RAngle => depth = depth.saturating_sub(1),
+                            SyntaxKind::Shr => depth = depth.saturating_sub(2),
+                            SyntaxKind::Semi | SyntaxKind::LBrace | SyntaxKind::RBrace => break,
+                            _ => {}
+                        }
+                        j += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    if let Some(var) = ftoks[j..]
+                        .iter()
+                        .take_while(|t| {
+                            !matches!(
+                                t.kind,
+                                SyntaxKind::Semi
+                                    | SyntaxKind::Comma
+                                    | SyntaxKind::RParen
+                                    | SyntaxKind::Eq
+                                    | SyntaxKind::LBrace
+                            )
+                        })
+                        .skip_while(|t| t.kind != SyntaxKind::Colon)
+                        .nth(1)
+                        .filter(|t| is_name(t))
+                    {
+                        limit_locals.insert(var.text.to_owned());
+                    }
+                }
+                // Match `<StructName> [->] [?] : <var>` (for struct-isolated field checks).
+                if is_name(&ftoks[i]) && struct_limit_fields.contains_key(ftoks[i].text) {
+                    let mut k = i + 1;
+                    while ftoks.get(k).is_some_and(|t| {
+                        matches!(
+                            t.kind,
+                            SyntaxKind::FatPtr | SyntaxKind::Question | SyntaxKind::Star
+                        )
+                    }) {
+                        k += 1;
+                    }
+                    if ftoks.get(k).is_some_and(|t| t.kind == SyntaxKind::Colon) {
+                        let name_idx = if ftoks
+                            .get(k + 1)
+                            .is_some_and(|t| t.kind == SyntaxKind::DiscardOp)
+                        {
+                            k + 2
+                        } else {
+                            k + 1
+                        };
+                        if let Some(var) = ftoks.get(name_idx).filter(|t| is_name(t)) {
+                            var_struct_type.insert(var.text.to_owned(), ftoks[i].text.to_owned());
+                        }
+                    }
+                }
+            }
+
+            // Check `@`, `$$m`, `$$i` operands inside this function.
+            for (i, tok) in ftoks.iter().enumerate() {
+                if !matches!(
+                    tok.kind,
+                    SyntaxKind::BorrowMut | SyntaxKind::BorrowImm | SyntaxKind::At
+                ) {
+                    continue;
+                }
                 let mut depth = 0usize;
-                for (j, t) in tokens.iter().enumerate().skip(i + 1) {
+                let mut receiver_ident: Option<&str> = None;
+                let mut saw_dot = false;
+                let mut flagged = false;
+                for (j, t) in ftoks.iter().enumerate().skip(i + 1) {
                     match t.kind {
                         SyntaxKind::LParen | SyntaxKind::LBracket => depth += 1,
                         SyntaxKind::RParen | SyntaxKind::RBracket if depth > 0 => depth -= 1,
-                        SyntaxKind::Ident | SyntaxKind::Keyword | SyntaxKind::DerefOp => {}
+                        SyntaxKind::Ident | SyntaxKind::Keyword => {
+                            if receiver_ident.is_none() && !saw_dot {
+                                receiver_ident = Some(t.text);
+                                // Check direct address/borrow of a `limit<...>` local/param (D-251)
+                                // unless followed by `.` (field access handled below).
+                                let next_is_dot =
+                                    ftoks.get(j + 1).is_some_and(|n| n.kind == SyntaxKind::Dot);
+                                if !next_is_dot && limit_locals.contains(t.text) {
+                                    address_taken_violations.push(CompilerDiagnostic {
+                                        code: "NITPICK-TYPE-063".to_owned(),
+                                        severity: "error".to_owned(),
+                                        message: format!(
+                                            "cannot take address/borrow of `limit`-guarded binding `{}`",
+                                            t.text
+                                        ),
+                                        rel_path: String::new(),
+                                        range: span(&lines, base + tok.start, base + t.end),
+                                    });
+                                    flagged = true;
+                                    break;
+                                }
+                            }
+                        }
+                        SyntaxKind::DerefOp => {}
                         SyntaxKind::IntLit if depth > 0 => {}
                         SyntaxKind::Dot => {
-                            let field = tokens.get(j + 1).filter(|f| is_name(f));
-                            if let Some(field) = field.filter(|f| limit_fields.contains(f.text)) {
-                                address_taken_violations.push(CompilerDiagnostic {
-                                    code: "NITPICK-TYPE-063".to_owned(),
-                                    severity: "error".to_owned(),
-                                    message: format!(
-                                        "cannot take address/borrow of `limit`-guarded field `{}`",
-                                        field.text
-                                    ),
-                                    rel_path: String::new(),
-                                    range: span(&lines, tok.start, field.end),
-                                });
-                                break;
+                            saw_dot = true;
+                            let field = ftoks.get(j + 1).filter(|f| is_name(f));
+                            if let Some(field) = field {
+                                let is_guarded =
+                                    match receiver_ident.and_then(|r| var_struct_type.get(r)) {
+                                        Some(st_name) => struct_limit_fields
+                                            .get(st_name)
+                                            .is_some_and(|fs| fs.contains(field.text)),
+                                        None => all_limit_fields.contains(field.text),
+                                    };
+                                if is_guarded {
+                                    address_taken_violations.push(CompilerDiagnostic {
+                                        code: "NITPICK-TYPE-063".to_owned(),
+                                        severity: "error".to_owned(),
+                                        message: format!(
+                                            "cannot take address/borrow of `limit`-guarded field `{}`",
+                                            field.text
+                                        ),
+                                        rel_path: String::new(),
+                                        range: span(&lines, base + tok.start, base + field.end),
+                                    });
+                                    flagged = true;
+                                    break;
+                                }
                             }
                         }
                         _ => break,
                     }
                 }
+                let _ = flagged;
             }
+        }
+
+        let tokens = code_tokens(source);
+        let mut unbounded_or_missing_decreases = Vec::new();
+        for (i, tok) in tokens.iter().enumerate() {
             // A loop header runs from the keyword to its body's `{`, over as
-            // many lines as the author used.
+            // many lines as the author used. Allow statement boundaries,
+            // labelled loops (`label: while`), and attributed loops (`#[...] while`).
             let starts_statement = i.checked_sub(1).is_none_or(|p| {
                 matches!(
                     tokens[p].kind,
-                    SyntaxKind::Semi | SyntaxKind::LBrace | SyntaxKind::RBrace
-                )
+                    SyntaxKind::Semi
+                        | SyntaxKind::LBrace
+                        | SyntaxKind::RBrace
+                        | SyntaxKind::RBracket
+                ) || (tokens[p].kind == SyntaxKind::Colon
+                    && p >= 1
+                    && tokens[p - 1].kind == SyntaxKind::Ident
+                    && p.checked_sub(2).is_none_or(|pp| {
+                        matches!(
+                            tokens[pp].kind,
+                            SyntaxKind::Semi
+                                | SyntaxKind::LBrace
+                                | SyntaxKind::RBrace
+                                | SyntaxKind::RBracket
+                        )
+                    }))
             });
             let is_loop = tok.kind == SyntaxKind::Keyword
                 && matches!(tok.text, "while" | "when")
@@ -725,22 +1114,83 @@ impl LimitRulePort for LimitRuleAnalyzer {
             recursive_sccs: recursive_sccs(&call_graph),
         })
     }
+}
+
+#[async_trait]
+impl LimitRulePort for LimitRuleAnalyzer {
+    async fn analyze_rules(
+        &self,
+        cst: &LosslessCstHandle,
+        bundle: &NpkcAnalysisBundle,
+    ) -> ProtoResult<LimitWorkspaceReport> {
+        self.analyze_rules_sync(cst, bundle)
+    }
 
     async fn check_rule_subsumption(
         &self,
         sub_rule: &str,
         super_rule: &str,
     ) -> ProtoResult<Option<String>> {
-        let (Some(sub), Some(sup)) = (
+        let (Some(&sub), Some(&sup)) = (
             self.known_intervals.get(sub_rule),
             self.known_intervals.get(super_rule),
         ) else {
             return Ok(Some("unknown_rule".to_owned()));
         };
-        match sub.subsumed_by(*sup) {
-            Ok(()) => Ok(None),
-            Err(cex) => Ok(Some(format!("{cex}i32"))),
+        // Vacuously empty interval subsumes everything.
+        if let (Some(lo), Some(hi)) = (sub.min, sub.max) {
+            if lo > hi {
+                return Ok(None);
+            }
         }
+        let sfx = self
+            .known_target_types
+            .get(sub_rule)
+            .or_else(|| self.known_target_types.get(super_rule))
+            .map_or("i32", |t| type_literal_suffix(t));
+
+        if let Err(cex) = sub.subsumed_by(sup) {
+            // Confirm `cex` itself satisfies `sub_rule` (e.g., if `sub` has parity
+            // or `$ != cex`, probe nearby values in `sub` outside `sup`).
+            if eval_rule_value(&self.known_clauses, sub_rule, cex) != Some(false) {
+                return Ok(Some(format!("{cex}{sfx}")));
+            }
+            for delta in 1..=32i128 {
+                for cand in [cex.saturating_sub(delta), cex.saturating_add(delta)] {
+                    if eval_rule_value(&self.known_clauses, sub_rule, cand) == Some(true)
+                        && eval_rule_value(&self.known_clauses, super_rule, cand) == Some(false)
+                    {
+                        return Ok(Some(format!("{cand}{sfx}")));
+                    }
+                }
+            }
+            return Ok(Some(format!("{cex}{sfx}")));
+        }
+
+        // Interval hull is subsumed; verify non-interval clauses (`$ != k`,
+        // `$ % m == r`, transitive `limit<...>`) on candidate test points.
+        let mut candidates: Vec<i128> = vec![0, -1, 1];
+        for bound in [sub.min, sub.max, sup.min, sup.max].into_iter().flatten() {
+            candidates.push(bound);
+            candidates.push(bound.saturating_sub(1));
+            candidates.push(bound.saturating_add(1));
+        }
+        self.collect_excluded_points(super_rule, &mut BTreeSet::new(), &mut candidates);
+        let sweep_start = sub.min.unwrap_or(-32).max(-1000);
+        let sweep_end = sub.max.map_or(sweep_start.saturating_add(64), |hi| {
+            hi.min(sweep_start.saturating_add(64))
+        });
+        for v in sweep_start..=sweep_end {
+            candidates.push(v);
+        }
+        for v in candidates {
+            if eval_rule_value(&self.known_clauses, sub_rule, v) == Some(true)
+                && eval_rule_value(&self.known_clauses, super_rule, v) == Some(false)
+            {
+                return Ok(Some(format!("{v}{sfx}")));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -919,6 +1369,65 @@ mod tests {
         assert_eq!(
             rep.recursive_sccs,
             vec![vec!["even".to_owned(), "odd".to_owned()]]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn d147_literals_reversed_ops_subsumption_and_isolated_type063() -> ProtoResult<()> {
+        let src = r#"
+Rules<int32>:r_tri = { $ >= 0Tt, $ <= 10tri };
+Rules<int32>:r_non = { 0Bnon <= $, $ <= 2non };
+Rules<int32>:r_eq0 = { $ == 0i32 };
+Rules<uint16>:r_u16_sub = { $ >= 0u16, $ <= 10u16 };
+Rules<uint16>:r_u16_sup = { $ >= 0u16, $ <= 10u16, $ != 5u16 };
+struct:Guarded = { limit<r_eq0> int32:val; };
+struct:Plain = { int32:val; };
+func:main = int32() {
+    Plain:p = Plain{ val: 1i32 };
+    int32->:ok_ptr = @p.val;
+    limit<r_eq0> int32:loc = 0i32;
+    int32->:bad_ptr = @loc;
+    outer: while (true) {
+        break;
+    }
+    discard(ok_ptr);
+    discard(bad_ptr);
+    exit 0i32;
+};
+"#;
+        let syntax = SyntaxEngine::new();
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        let rep = analyzer
+            .analyze_rules(&syntax.parse_cst(src), &empty_bundle())
+            .await?;
+        let r_tri = rep.rules.iter().find(|r| r.rule_name == "r_tri");
+        assert_eq!(r_tri.map(|r| r.interval_summary.as_str()), Some("[-1, 3]"));
+        let r_non = rep.rules.iter().find(|r| r.rule_name == "r_non");
+        assert_eq!(r_non.map(|r| r.interval_summary.as_str()), Some("[-2, 2]"));
+        let r_eq0 = rep.rules.iter().find(|r| r.rule_name == "r_eq0");
+        assert_eq!(r_eq0.map(|r| r.includes_vacant_zero), Some(true));
+
+        // Subsumption catches `$ != 5u16` and formats with actual `u16` suffix.
+        let cex = analyzer
+            .check_rule_subsumption("r_u16_sub", "r_u16_sup")
+            .await?;
+        assert_eq!(cex.as_deref(), Some("5u16"));
+
+        // Plain.val is NOT guarded, while `limit<r_eq0> int32:loc` IS guarded.
+        assert_eq!(
+            rep.address_taken_violations.len(),
+            1,
+            "{:?}",
+            rep.address_taken_violations
+        );
+        assert!(rep.address_taken_violations[0].message.contains("loc"));
+
+        // Labelled loop `outer: while (true)` without decreases/unbounded triggers TYPE-072.
+        assert_eq!(rep.unbounded_or_missing_decreases.len(), 1);
+        assert_eq!(
+            rep.unbounded_or_missing_decreases[0].code,
+            "NITPICK-TYPE-072"
         );
         Ok(())
     }

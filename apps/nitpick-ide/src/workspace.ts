@@ -30,6 +30,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   const previousPath = useRef<string | null>(null);
   const [active, setActive] = useState<Document | null>(null);
   const [files, setFiles] = useState<string[]>([]);
+  const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [drafts, setDrafts] = useState<string[]>([]);
   const [online, setOnline] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -46,7 +47,12 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   }, []);
 
   const open = useCallback(
-    async (path: string, source?: string, reload = false) => {
+    async (
+      path: string,
+      source?: string,
+      reload = false,
+      opts?: { keepAnalysis?: boolean },
+    ) => {
       if (savePending.current) return;
       const request = ++loading.current;
       const previous = current.current;
@@ -94,7 +100,9 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         doc = next;
         if (replaced && replaced !== previous) deferDispose(replaced.model);
       }
-      invalidate();
+      if (!opts?.keepAnalysis) {
+        invalidate();
+      }
       if (previous && !previous.model.isDisposed()) {
         monaco.editor.setModelMarkers(previous.model, "nitpickd", []);
       }
@@ -166,7 +174,12 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   /** Re-reads the workspace file list; agents and other tools create files too. */
   const refreshFiles = useCallback(async () => {
     const result = await fetchFiles();
-    if (!result) return;
+    if (!result) {
+      setOnline(false);
+      return;
+    }
+    setOnline(true);
+    setWorkspaceRoot(result.workspaceRoot);
     setFiles((previous) => {
       const merged = [...new Set([...result.files, ...documents.current.keys()])].sort();
       return previous.length === merged.length &&
@@ -207,6 +220,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         status("Cannot connect to nitpickd. Start the daemon and reload.");
         return;
       }
+      setWorkspaceRoot(result.workspaceRoot);
       setFiles(result.files);
       const first = result.files.find((f) => f.endsWith(".npk")) ?? result.files[0];
       if (first) void open(first);
@@ -241,5 +255,19 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     };
   }, [open, save, status, refreshFiles]);
 
-  return { active, files, drafts, moduleDrafts, online, saving, open, save, discardDraft, dialog, setDialog, refreshFiles };
+  return {
+    active,
+    files,
+    workspaceRoot,
+    drafts,
+    moduleDrafts,
+    online,
+    saving,
+    open,
+    save,
+    discardDraft,
+    dialog,
+    setDialog,
+    refreshFiles,
+  };
 }

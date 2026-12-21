@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, writeFile, rm, copyFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { chromium } from "playwright-core";
@@ -10,6 +11,7 @@ import { chromium } from "playwright-core";
 const target = resolve("target");
 await mkdir(target, { recursive: true });
 const root = await mkdtemp(join(target, "anvil-browser-"));
+const runtimeDir = await mkdtemp(join(tmpdir(), "npk-rt-"));
 const hello = join(root, "hello.npk");
 await copyFile("fixtures/npk/01_hello.npk", hello);
 await copyFile("fixtures/npk/12_divz_literal.npk", join(root, "divz_literal.npk"));
@@ -26,7 +28,7 @@ const daemon = spawn(
     "--ui-dist",
     process.env.ANVIL_DIST ?? "apps/nitpick-ide/dist",
   ],
-  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: root } },
+  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir, XDG_CONFIG_HOME: root } },
 );
 let browser, page;
 try {
@@ -88,6 +90,7 @@ try {
   await file.selectOption("trapdemo.npk");
   await waitForText("mod:trapdemo");
   await tab("Traps & Bases").click();
+  await page.getByText("Balanced Nonary", { exact: false }).waitFor();
   await button("Trace first trap").click();
   await status.filter({ hasText: "Save or discard all Nitpick drafts before tracing" }).waitFor();
   await file.selectOption("scratch.npk");
@@ -253,6 +256,7 @@ try {
   assert.equal(await page.getByText("Continue?", { exact: true }).count(), 0);
 
   await tab("Settings").click();
+  await button("Re-run Doctor").click();
   await button("formal-strict").click();
   await page.getByText("profile: formal-strict", { exact: true }).waitFor();
   await button("New").click();
@@ -299,4 +303,5 @@ try {
   await browser?.close();
   daemon.kill();
   await rm(root, { recursive: true, force: true });
+  await rm(runtimeDir, { recursive: true, force: true });
 }

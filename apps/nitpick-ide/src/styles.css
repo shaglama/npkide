@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-root: #0d1117;
   --bg-panel: #131922;
   --bg-card: #19212d;
@@ -7,6 +8,7 @@
   --fg: #e5eaf2;
   --fg-muted: #8b9bb4;
   --accent: #38bdf8;
+  --accent-fg: #061018;
   --ok: #34d399;
   --warn: #f59e0b;
   --err: #f87171;
@@ -15,6 +17,7 @@
 }
 
 body[data-theme="anvil-light"] {
+  color-scheme: light;
   --bg-root: #eef2f6;
   --bg-panel: #ffffff;
   --bg-card: #f4f7fa;
@@ -22,13 +25,15 @@ body[data-theme="anvil-light"] {
   --border: #cbd5e1;
   --fg: #0f172a;
   --fg-muted: #475569;
-  --accent: #0284c7;
-  --ok: #059669;
-  --warn: #d97706;
-  --err: #dc2626;
+  --accent: #0369a1;
+  --accent-fg: #ffffff;
+  --ok: #047857;
+  --warn: #b45309;
+  --err: #b91c1c;
 }
 
 body[data-theme="anvil-high-contrast"] {
+  color-scheme: dark;
   --bg-root: #000000;
   --bg-panel: #060606;
   --bg-card: #111111;
@@ -37,6 +42,7 @@ body[data-theme="anvil-high-contrast"] {
   --fg: #ffffff;
   --fg-muted: #d1d5db;
   --accent: #7dd3fc;
+  --accent-fg: #000000;
   --ok: #4ade80;
   --warn: #fde047;
   --err: #ff6b6b;
@@ -233,6 +239,7 @@ body,
 }
 
 .npk-chip-dim,
+.npk-chip-muted,
 .npk-badge-muted {
   background: rgba(139, 155, 180, 0.1);
   color: var(--fg-muted);
@@ -266,9 +273,23 @@ body,
 
 .npk-btn-primary {
   background: var(--accent);
-  color: #061018;
+  color: var(--accent-fg);
   border-color: var(--accent);
   font-weight: 600;
+}
+
+.npk-btn:focus-visible,
+.npk-link-btn:focus-visible,
+.npk-input:focus-visible,
+.npk-select:focus-visible,
+.npk-badge:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.npk-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .npk-link-btn {
@@ -415,9 +436,83 @@ body,
   font-family: var(--mono);
 }
 
+.npk-code,
+.npk-code-inline {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.npk-hops {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.npk-hop-row,
+.npk-hazard-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.npk-hop-arrow {
+  color: var(--fg-muted);
+  font-family: var(--mono);
+}
+
+.npk-diff-add {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--ok);
+}
+
+.npk-diff-del {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--err);
+}
+
+.npk-diff-hunk {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.npk-span-track {
+  position: relative;
+  flex: 1;
+  min-width: 60px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.npk-span-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+}
+
+.npk-span-imm {
+  background: var(--accent);
+}
+
+.npk-span-mut {
+  background: var(--warn);
+}
+
+.npk-span-err {
+  background: var(--err);
+}
+
 .npk-split-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -431,6 +526,7 @@ body,
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 6px 8px;
   border-radius: 4px;
   background: var(--bg-card);
@@ -543,9 +639,12 @@ body,
   --dv-tabs-and-actions-container-font-size: 12px;
 }
 
-.anvil-shell dialog {
+.anvil-shell dialog:modal {
   padding: 22px;
-  width: min(400px, 90vw);
+  width: min(420px, 90vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-panel);
   color: var(--fg);
   border: 1px solid var(--border);
@@ -554,7 +653,8 @@ body,
 }
 
 .anvil-shell dialog::backdrop {
-  background: #0007;
+  background: rgba(0, 0, 0, 0.55);
+  overscroll-behavior: contain;
 }
 
 .anvil-shell dialog form {

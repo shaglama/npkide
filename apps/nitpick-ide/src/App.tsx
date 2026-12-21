@@ -31,18 +31,21 @@ import {
 } from "react";
 import {
   analyzeCode,
-  proofProgress,
   cancelProof,
   decideProposal,
+  evalLimitSamples,
+  fetchBorrows,
   fetchChat,
   fetchConfig,
   fetchDocSection,
   fetchDoctor,
   fetchOllamaModels,
+  fetchProofRepro,
   fetchReveal,
   formatCode,
   patchConfig,
   postChat,
+  proofProgress,
   reportView,
   runDualOpt,
   runTrap,
@@ -114,19 +117,27 @@ function EditorPanel({
   editorRef,
   cursorRef,
   theme,
+  onCursorLine,
 }: {
   doc: Document;
   editorRef: React.RefObject<Editor | null>;
   cursorRef: React.RefObject<HTMLSpanElement | null>;
   theme: Theme;
+  onCursorLine?: (line: number) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
-  const initialTheme = useRef(theme);
+  const currentDoc = useRef<Document>(doc);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const cursorCbRef = useRef(onCursorLine);
+  cursorCbRef.current = onCursorLine;
+
+  // Create one Monaco editor instance and reuse it across file switches.
   useEffect(() => {
     if (!host.current) return;
     const editor = monaco.editor.create(host.current, {
-      model: doc.model,
-      theme: initialTheme.current,
+      model: currentDoc.current.model,
+      theme: themeRef.current,
       automaticLayout: true,
       minimap: { enabled: false },
       fontSize: 14,
@@ -136,21 +147,60 @@ function EditorPanel({
       fontFamily: "JetBrains Mono, Fira Code, ui-monospace, monospace",
     });
     editorRef.current = editor;
-    editor.restoreViewState(doc.view);
-    const cursor = () => {
+    editor.restoreViewState(currentDoc.current.view);
+    const updateCursor = () => {
       const pos = editor.getPosition();
-      if (pos && cursorRef.current)
-        cursorRef.current.textContent = `Ln ${pos.lineNumber}, Col ${pos.column}`;
+      if (pos) {
+        if (cursorRef.current)
+          cursorRef.current.textContent = `Ln ${pos.lineNumber}, Col ${pos.column}`;
+        cursorCbRef.current?.(pos.lineNumber);
+      }
     };
-    editor.onDidChangeCursorPosition(cursor);
-    cursor();
+    const sub = editor.onDidChangeCursorPosition(updateCursor);
+    updateCursor();
     return () => {
-      doc.view = editor.saveViewState();
+      sub.dispose();
+      if (!currentDoc.current.model.isDisposed()) {
+        currentDoc.current.view = editor.saveViewState();
+      }
       editorRef.current = null;
       editor.dispose();
     };
+  }, [editorRef, cursorRef]);
+
+  useEffect(() => {
+    const prev = currentDoc.current;
+    const editor = editorRef.current;
+    if (prev !== doc) {
+      if (editor && !prev.model.isDisposed()) {
+        prev.view = editor.saveViewState();
+      }
+      currentDoc.current = doc;
+      if (editor && !doc.model.isDisposed()) {
+        editor.setModel(doc.model);
+        editor.restoreViewState(doc.view);
+        const pos = editor.getPosition();
+        if (pos) {
+          if (cursorRef.current)
+            cursorRef.current.textContent = `Ln ${pos.lineNumber}, Col ${pos.column}`;
+          cursorCbRef.current?.(pos.lineNumber);
+        }
+      }
+    }
   }, [doc, editorRef, cursorRef]);
+
   return <div ref={host} className="anvil-monaco-host" />;
+}
+
+function enclosingFnNameAtLine(model: monaco.editor.ITextModel, cursorLine: number): string | undefined {
+  for (let line = Math.min(cursorLine, model.getLineCount()); line >= 1; line--) {
+    const m =
+      /^(?:pub\s+|async\s+|inline\s+|noinline\s+|pure\s+|fixed\s+|comptime\s+|thread\s+)*func:([A-Za-z_]\w*)/.exec(
+        model.getLineContent(line).trim(),
+      );
+    if (m?.[1]) return m[1];
+  }
+  return undefined;
 }
 
 function Empty({ children }: { children: ReactNode }) {
@@ -198,6 +248,7 @@ export function App() {
   const {
     active,
     files,
+    workspaceRoot,
     drafts,
     moduleDrafts,
     online,
@@ -209,6 +260,7 @@ export function App() {
     setDialog,
     refreshFiles,
   } = useWorkspace(setStatus, invalidate);
+  const [proposalError, setProposalError] = useState<string | null>(null);
   const [docs, setDocs] = useState<{ hits: DocCard[]; examples: OfflineDocsExample[] }>({
     hits: [],
     examples: [],
@@ -237,10 +289,34 @@ export function App() {
     if (!api) return;
     const panel = api.getPanel(id);
     if (panel) return panel.api.setActive();
-    // A closed panel is reopened instead of the action silently vanishing.
+    // Recover a closed editor or dock panel in its natural dock group.
+    if (id === "editor") {
+      api.addPanel({ id: "editor", component: "panel", title }).api.setActive();
+      return;
+    }
     if (id in titles) {
+      const sideIds = ["failsafe", "borrows", "limits", "z3", "docs", "chat"];
+      const bottomIds = ["problems", "diffopt", "debug", "settings"];
+      const siblings = sideIds.includes(id) ? sideIds : bottomIds;
+      const refPanel = siblings
+        .map((s) => api.getPanel(s))
+        .find((p) => p !== undefined);
+      const editorPanel = api.getPanel("editor");
+      const position = refPanel
+        ? { referencePanel: refPanel, direction: "within" as const }
+        : editorPanel
+          ? {
+              referencePanel: editorPanel,
+              direction: (sideIds.includes(id) ? "right" : "below") as "right" | "below",
+            }
+          : undefined;
       api
-        .addPanel({ id, component: "panel", title: titles[id as keyof typeof titles] })
+        .addPanel({
+          id,
+          component: "panel",
+          title: titles[id as keyof typeof titles],
+          ...(position ? { position } : {}),
+        })
         .api.setActive();
     }
   };
@@ -332,14 +408,80 @@ export function App() {
     void fetchConfig().then(setConfig);
     void search("failsafe");
     void fetchOllamaModels().then(setModels);
+    let polling = false;
     const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      void refreshChat();
-      void syncContext();
-      void refreshFiles();
+      if (document.hidden || polling) return;
+      polling = true;
+      void Promise.allSettled([refreshChat(), syncContext(), refreshFiles()]).finally(() => {
+        polling = false;
+      });
     }, 4000);
     return () => window.clearInterval(timer);
   }, [online, refreshChat, search, syncContext, refreshFiles]);
+
+  // Keep Monaco markers synced for whichever file is currently active (including cross-file jumps).
+  useEffect(() => {
+    if (!active || active.model.isDisposed()) return;
+    if (!analysis) {
+      monaco.editor.setModelMarkers(active.model, "nitpickd", []);
+      return;
+    }
+    monaco.editor.setModelMarkers(
+      active.model,
+      "nitpickd",
+      analysis.diagnostics
+        .filter((d) => !d.relPath || d.relPath === active.path)
+        .map((d) => ({
+          startLineNumber: d.range.startLine,
+          startColumn: d.range.startCol,
+          endLineNumber: d.range.endLine,
+          endColumn: d.range.endCol,
+          message: `[${d.code}] ${d.message}`,
+          severity:
+            d.severity === "error"
+              ? monaco.MarkerSeverity.Error
+              : d.severity === "warning"
+                ? monaco.MarkerSeverity.Warning
+                : d.severity === "hint"
+                  ? monaco.MarkerSeverity.Hint
+                  : monaco.MarkerSeverity.Info,
+        })),
+    );
+  }, [active, analysis]);
+
+  // Live cursor-following Borrows refresh (debounced 200ms) when cursor enters another function.
+  const borrowTimer = useRef<number | null>(null);
+  const borrowSeq = useRef(0);
+  const refreshBorrowsFor = useCallback(
+    async (fnName: string) => {
+      if (!active || !active.path.endsWith(".npk") || active.model.isDisposed()) return;
+      const seq = ++borrowSeq.current;
+      const res = await fetchBorrows(active.path, active.model.getValue(), fnName);
+      if (seq !== borrowSeq.current || !res) return;
+      setAnalysis((prev) =>
+        prev ? { ...prev, borrows: res.borrows, functions: res.functions } : prev,
+      );
+    },
+    [active],
+  );
+  const handleCursorLine = useCallback(
+    (line: number) => {
+      if (!active || !active.path.endsWith(".npk") || !analysis?.borrows) return;
+      const fn = enclosingFnNameAtLine(active.model, line);
+      if (!fn || fn === analysis.borrows.fnName) return;
+      if (borrowTimer.current !== null) window.clearTimeout(borrowTimer.current);
+      borrowTimer.current = window.setTimeout(() => {
+        void refreshBorrowsFor(fn);
+      }, 200);
+    },
+    [active, analysis?.borrows, refreshBorrowsFor],
+  );
+  useEffect(
+    () => () => {
+      if (borrowTimer.current !== null) window.clearTimeout(borrowTimer.current);
+    },
+    [],
+  );
 
   function jump(line: number, column = 1) {
     show("editor");
@@ -373,7 +515,7 @@ export function App() {
     // The list can lag behind the disk; opening is the real test.
     const target = { path: file, line, column };
     pendingJump.current = target;
-    void open(file).then(() =>
+    void open(file, undefined, false, { keepAnalysis: true }).then(() =>
       window.setTimeout(() => {
         // The file did not open (a draft was kept, or it is gone): forget the jump.
         if (pendingJump.current === target) pendingJump.current = null;
@@ -420,17 +562,7 @@ export function App() {
     monaco.editor.setModelMarkers(model, "nitpickd", []);
     // Borrows are per-function: analyze the one around the cursor.
     const cursorLine = editor.current?.getPosition()?.lineNumber ?? 1;
-    let fnName: string | undefined;
-    for (let line = cursorLine; line >= 1; line--) {
-      const m =
-        /^(?:pub\s+|async\s+|inline\s+|noinline\s+|pure\s+|fixed\s+)*func:([A-Za-z_]\w*)/.exec(
-          model.getLineContent(line).trim(),
-        );
-      if (m?.[1]) {
-        fnName = m[1];
-        break;
-      }
-    }
+    const fnName = enclosingFnNameAtLine(model, cursorLine);
     const result = await analyzeCode(path, model.getValue(), verify, fnName, tier, moduleDrafts());
     if (revision.current !== id) {
       if ("proofJobId" in result && result.proofJobId) void cancelProof(result.proofJobId);
@@ -442,34 +574,18 @@ export function App() {
       return;
     }
     setAnalysis(result);
-    publishQuickfixes(model, result.quickfixes);
-    monaco.editor.setModelMarkers(
-      model,
-      "nitpickd",
-      result.diagnostics
-        .filter((d) => !d.relPath || d.relPath === path)
-        .map((d) => ({
-          startLineNumber: d.range.startLine,
-          startColumn: d.range.startCol,
-          endLineNumber: d.range.endLine,
-          endColumn: d.range.endCol,
-          message: `[${d.code}] ${d.message}`,
-          severity:
-            d.severity === "error"
-              ? monaco.MarkerSeverity.Error
-              : d.severity === "warning"
-                ? monaco.MarkerSeverity.Warning
-                : d.severity === "hint"
-                  ? monaco.MarkerSeverity.Hint
-                  : monaco.MarkerSeverity.Info,
-        })),
-    );
+    publishQuickfixes(model, result.quickfixes, result.armEdits);
     setStatus(
       result.analysisError ??
         `npkc ${result.cleanExit ? "OK" : "failed"} · ${result.diagnostics.length} diagnostics`,
     );
     show("problems");
-    show(verify ? "z3" : "failsafe");
+    const activeRight = ["borrows", "limits"].some((p) => dock.current?.getPanel(p)?.api.isActive);
+    if (verify) {
+      show("z3");
+    } else if (!activeRight) {
+      show("failsafe");
+    }
 
     // Poll only the job for this document revision. Edits, navigation and
     // new runs retire the previous id, including any response in flight.
@@ -517,7 +633,7 @@ export function App() {
     setStatus(result.changed ? "Formatted · undo with Ctrl/Cmd+Z" : "Already formatted");
   }
 
-  async function traceTrap() {
+  async function traceTrap(args: readonly string[] = []) {
     if (!active || !isNpk || tracing) return;
     if (drafts.some((file) => file.endsWith(".npk")))
       return setStatus("Save or discard all Nitpick drafts before tracing a saved build.");
@@ -526,7 +642,7 @@ export function App() {
     setTracing(true);
     setTrap(null);
     setStatus("Waiting for the first trap…");
-    const report = await runTrap(path, active.sha256);
+    const report = await runTrap(path, active.sha256, args);
     if (request !== traceRevision.current) return;
     setTracing(false);
     setTrap(report);
@@ -534,7 +650,7 @@ export function App() {
       ? `Trap · ${report.frames.length} frames` : `No trap · exit ${report.exitStatus}`);
   }
 
-  async function compare() {
+  async function compare(args: readonly string[] = []) {
     if (!active || !isNpk || busyAction === "compare") return;
     if (drafts.some((file) => file.endsWith(".npk")))
       return setStatus("Save or discard all Nitpick drafts before comparing builds on disk.");
@@ -546,7 +662,7 @@ export function App() {
     setBusyAction("compare");
     setDiffOpt(null);
     setStatus("Comparing saved builds…");
-    const result = await runDualOpt(path, active.sha256);
+    const result = await runDualOpt(path, active.sha256, args);
     if (revision.current !== id) return;
     setBusyAction((cur) => (cur === "compare" ? null : cur));
     if ("error" in result) return setStatus(result.error);
@@ -559,17 +675,23 @@ export function App() {
     show("diffopt");
   }
 
-  async function decide(id: string, approve: boolean) {
+  async function decide(id: string, approve: boolean, feedback?: string) {
     if (deciding.current) return;
     const proposal = activeChat?.proposals.find((p) => p.proposalId === id);
     const touches = (file: string) => proposal?.request.hunks.some((h) => h.relPath === file);
-    if (approve && drafts.some(touches))
-      return setStatus("Save or reload the affected drafts before approving.");
+    if (approve && drafts.some(touches)) {
+      const msg = "Save or reload the affected drafts before approving.";
+      setProposalError(msg);
+      return setStatus(msg);
+    }
     deciding.current = true;
     setBusyProposalId(id);
+    setProposalError(null);
     try {
       const start = revision.current;
-      const ok = await decideProposal(id, approve);
+      const decision = await decideProposal(id, approve, feedback);
+      const ok = decision.ok;
+      if (!decision.ok) setProposalError(decision.error);
       const skippedReload = ok && approve && touches(path) && revision.current !== start;
       if (ok && approve && proposal?.request.hunks.some((h) => h.relPath.endsWith(".npk"))) {
         invalidate();
@@ -583,7 +705,7 @@ export function App() {
               ? "Proposal applied · this file changed meanwhile — Reload to see it"
               : "Proposal applied"
             : "Proposal rejected"
-          : "Proposal failed · check the file and base revision",
+          : decision.error,
       );
       if (ok && approve && touches(path) && !skippedReload)
         await open(path, undefined, true);
@@ -601,21 +723,27 @@ export function App() {
 
   function chooseName(input: HTMLInputElement) {
     const name = input.value.trim();
+    const blocked = ["", ".", "..", ".git", ".nitpick", "target", "node_modules", "dist", "build"];
+    const validExt = /\.(npk|md|toml)$/.test(name);
+    const validNpkStem = !name.endsWith(".npk") || /(^|\/)[a-zA-Z_]\w*\.npk$/.test(name);
     if (
       !name ||
       files.includes(name) ||
-      name.split("/").some((p) => ["", ".", "..", ".git", ".nitpick"].includes(p)) ||
-      (dialog === "new" ? !/(^|\/)[a-zA-Z_]\w*\.npk$/.test(name) : !/\.(npk|md|toml)$/.test(name))
+      name.split("/").some((p) => blocked.includes(p)) ||
+      !validExt ||
+      !validNpkStem
     ) {
-      input.setCustomValidity("Enter an unused workspace path such as src/main.npk");
+      input.setCustomValidity("Enter an unused workspace path (.npk, .toml, or .md), e.g. src/main.npk");
       input.reportValidity();
       return;
     }
     setDialog(null);
     if (dialog === "copy") void save(name);
-    else {
+    else if (name.endsWith(".npk")) {
       const mod = name.split("/").pop()!.slice(0, -4);
       void open(name, `mod:${mod};\n\n`);
+    } else {
+      void open(name, "");
     }
   }
 
@@ -633,7 +761,13 @@ export function App() {
   const fixes = analysis?.quickfixes;
   const views: Record<string, ReactNode> = {
     editor: active ? (
-      <EditorPanel doc={active} editorRef={editor} cursorRef={cursor} theme={theme} />
+      <EditorPanel
+        doc={active}
+        editorRef={editor}
+        cursorRef={cursor}
+        theme={theme}
+        onCursorLine={handleCursorLine}
+      />
     ) : (
       <Empty>
         <h2>{online ? "Start a Nitpick project" : "Anvil"}</h2>
@@ -694,7 +828,8 @@ export function App() {
       <FailsafePane
         data={analysis.failsafe}
         onJumpToLine={jump}
-        {...(analysis.armEdits.length && analysis.failsafe.failsafeSpan.endLine > 1
+        onJumpToFile={(f, l) => goTo(f, l, 1)}
+        {...(analysis.armEdits.length
           ? { onSyncMissingArms: () => apply(analysis.armEdits) }
           : {})}
       />
@@ -704,12 +839,34 @@ export function App() {
       prompt
     ),
     borrows: analysis?.borrows ? (
-      <BorrowSwimlanePane data={analysis.borrows} onJumpToLine={jump} />
+      <BorrowSwimlanePane
+        data={analysis.borrows}
+        {...(analysis.functions ? { functions: analysis.functions } : {})}
+        onSelectFunction={(fn) => void refreshBorrowsFor(fn)}
+        onJumpToLine={jump}
+      />
+    ) : analysis?.sectionErrors?.borrows ? (
+      <Empty>{analysis.sectionErrors.borrows}</Empty>
     ) : (
       prompt
     ),
     limits: analysis?.limits ? (
-      <LimitStudioPane data={analysis.limits} onJumpToLine={jump} />
+      <LimitStudioPane
+        data={analysis.limits}
+        onJumpToLine={jump}
+        onCheckSubsumption={async (subRule, superRule) => {
+          if (!active) return null;
+          const res = await evalLimitSamples(active.model.getValue(), { subRule, superRule });
+          return res?.subsumption
+            ? {
+                subsumed: res.subsumption.subsumed,
+                counterexample: res.subsumption.counterexample,
+              }
+            : null;
+        }}
+      />
+    ) : analysis?.sectionErrors?.limits ? (
+      <Empty>{analysis.sectionErrors.limits}</Empty>
     ) : (
       prompt
     ),
@@ -720,6 +877,29 @@ export function App() {
         onRunTier2={() => void analyze(true, 2)}
         onCancel={() => void cancelVerification()}
         onJumpToLine={jump}
+        onGenerateRepro={(row) => {
+          void fetchProofRepro({
+            obligationId: row.id,
+            symbol: row.symbol,
+            kind: row.kind,
+            line: row.line,
+            relPath: path,
+            counterexample: row.candidateCounterexample,
+          }).then((res) => {
+            if (!res) {
+              setStatus("Could not synthesize repro harness");
+              return;
+            }
+            const safe = row.id.replace(/[^A-Za-z0-9_]/g, "_");
+            let name = `repro_${safe}.npk`;
+            let suffix = 2;
+            while (files.includes(name)) {
+              name = `repro_${safe}_${suffix++}.npk`;
+            }
+            void open(name, res.code);
+            setStatus(`Opened repro draft ${name}`);
+          });
+        }}
       />
     ) : (
       <Empty>
@@ -729,33 +909,39 @@ export function App() {
         </button>
       </Empty>
     ),
-    diffopt: diffOpt ? (
-      <DiffOptLocksPane
-        diffOpt={diffOpt}
-        {...(analysis?.packageGraph ? { packageGraph: analysis.packageGraph } : {})}
-        onRunDualOpt={() => void compare()}
-      />
-    ) : (
-      <Empty>
-        Compare stdout, stderr and exit codes for the saved file.
-        <button className="npk-btn" disabled={busyAction === "compare" || !isNpk} onClick={() => void compare()}>
-          Run -O0 and -O2
-        </button>
-      </Empty>
-    ),
+    diffopt:
+      diffOpt || analysis?.packageGraph ? (
+        <DiffOptLocksPane
+          diffOpt={diffOpt}
+          {...(analysis?.packageGraph ? { packageGraph: analysis.packageGraph } : {})}
+          busy={busyAction === "compare" || !isNpk}
+          onRunDualOpt={(args) => void compare(args)}
+        />
+      ) : (
+        <Empty>
+          Compare stdout, stderr and exit codes for the saved file.
+          <button
+            className="npk-btn"
+            disabled={busyAction === "compare" || !isNpk}
+            onClick={() => void compare()}
+          >
+            Run -O0 and -O2
+          </button>
+        </Empty>
+      ),
     debug: (
       <DebugTrapPane
         lldbDapAvailable={doctor?.lldb_dap?.ok ?? false}
         source={isNpk ? path : ""}
         report={trap}
         tracing={tracing}
-        onRun={() => void traceTrap()}
+        onRun={(args) => void traceTrap(args)}
         onJumpToLine={jump}
+        onJumpToFile={(f, l) => goTo(f, l, 1)}
       />
     ),
     docs: (
       <OfflineDocsPane
-        key={docsQuery}
         initialQuery={docsQuery}
         {...docs}
         section={docSection}
@@ -766,11 +952,15 @@ export function App() {
           setDocSection(null);
         }}
         onLoadExample={(ex) => {
-          if (files.includes(ex.filename))
-            return setStatus(
-              `${ex.filename} already exists. Choose another workspace to load this example.`,
-            );
-          void open(ex.filename, ex.source);
+          let target = ex.filename;
+          if (files.includes(target)) {
+            const stem = target.replace(/\.npk$/, "");
+            let n = 2;
+            do {
+              target = `${stem}_${n++}.npk`;
+            } while (files.includes(target));
+          }
+          void open(target, ex.source);
         }}
       />
     ),
@@ -778,14 +968,24 @@ export function App() {
       <SettingsPane
         config={config}
         {...(doctor ? { doctor } : {})}
+        workspaceRoot={workspaceRoot}
+        onRefreshDoctor={() => {
+          void fetchDoctor().then((data) => {
+            setDoctor(data ?? undefined);
+            setStatus(data ? "Refreshed toolchain doctor" : "Doctor check failed");
+          });
+        }}
         onPatchConfig={async (patch) => {
-          const updated = await patchConfig(patch);
-          if (updated) {
-            invalidate();
-            if (active) monaco.editor.setModelMarkers(active.model, "nitpickd", []);
-            setConfig(updated);
+          const res = await patchConfig(patch);
+          if ("error" in res) {
+            setStatus(`Settings update failed · ${res.error}`);
+            return res.error;
           }
-          setStatus(updated ? "Updated .nitpick/ide.toml" : "Settings update failed");
+          invalidate();
+          if (active) monaco.editor.setModelMarkers(active.model, "nitpickd", []);
+          setConfig(res.config);
+          setStatus("Updated .nitpick/ide.toml");
+          return null;
         }}
       />
     ) : (
@@ -800,6 +1000,8 @@ export function App() {
         proposals={activeChat?.proposals ?? []}
         ollamaModels={models}
         busyProposalId={busyProposalId}
+        proposalError={proposalError}
+        onOpenFile={(f) => goTo(f, 1, 1)}
         onSendMessage={async (msg) => {
           const sent = await postChat(msg, threadId);
           if (sent) await refreshChat();
@@ -807,7 +1009,7 @@ export function App() {
           return sent;
         }}
         onApproveProposal={(id) => void decide(id, true)}
-        onRejectProposal={(id) => void decide(id, false)}
+        onRejectProposal={(id, feedback) => void decide(id, false, feedback)}
       />
     ),
   };

@@ -12,7 +12,73 @@ use nitpick_proto::domain::{DualLegDiffReport, OptLegOutcome};
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::DiffOptRunnerPort;
 use similar::TextDiff;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+const MAX_CAPTURED_STREAM_BYTES: usize = 256 * 1024;
+
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < MAX_CAPTURED_STREAM_BYTES {
+                    let take = n.min(MAX_CAPTURED_STREAM_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("\n...[output truncated at 256 KiB]");
+    }
+    text
+}
 
 pub fn discover_runtime() -> Option<PathBuf> {
     std::env::var_os("NPKRT_O")
@@ -248,30 +314,57 @@ impl DiffOptRunnerService {
         timeout_ms: u64,
     ) -> ProtoResult<(OptLegOutcome, String)> {
         let (bin_path, ir_text) = self.build_leg(label, ll_path, work_dir).await?;
-        let output = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            Command::new(&bin_path)
-                .current_dir(work_dir)
-                .kill_on_drop(true)
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-        )
-        .await
-        .map_err(|_| NitpickProtoError::OracleExecFailed {
-            detail: format!("binary timed out after {timeout_ms}ms"),
-        })?
-        .map_err(|e| NitpickProtoError::OracleExecFailed {
-            detail: format!("failed to run binary: {e}"),
-        })?;
+        let mut cmd = Command::new(&bin_path);
+        cmd.current_dir(work_dir)
+            .kill_on_drop(true)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| NitpickProtoError::OracleExecFailed {
+                detail: format!("failed to run binary: {e}"),
+            })?;
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let run = async {
+            let (status, stdout, stderr) = tokio::join!(
+                child.wait(),
+                read_capped(stdout_pipe),
+                read_capped(stderr_pipe)
+            );
+            status.map(|s| (s, stdout, stderr))
+        };
+        let (status, stdout, stderr) =
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
+                Ok(res) => {
+                    pg_guard.disarm();
+                    res.map_err(|e| NitpickProtoError::OracleExecFailed {
+                        detail: format!("failed to run binary: {e}"),
+                    })?
+                }
+                Err(_) => {
+                    pg_guard.kill_now();
+                    let _ = child.kill().await;
+                    return Err(NitpickProtoError::OracleExecFailed {
+                        detail: format!("binary timed out after {timeout_ms}ms"),
+                    });
+                }
+            };
 
         Ok((
             OptLegOutcome {
                 opt_label: label.to_owned(),
-                exit_code: exit_code_of(&output.status),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                exit_code: exit_code_of(&status),
+                stdout,
+                stderr,
                 trapped_failsafe_error: None,
             },
             ir_text,

@@ -102,10 +102,16 @@ impl Z3VerifierService {
                 return;
             };
             let run = worker
-                .run_batches(&rows, &scripts, rlimit, timeout_ms, |i, state| {
+                .run_batches(&rows, &scripts, tier, rlimit, timeout_ms, |i, upd| {
                     if let Ok(mut lock) = output.lock() {
                         if let Ok(ref mut obligations) = *lock {
-                            obligations[i].state = state;
+                            obligations[i].state = upd.state;
+                            if upd.wall_ms.is_some() {
+                                obligations[i].wall_ms = upd.wall_ms;
+                            }
+                            if upd.counterexample.is_some() {
+                                obligations[i].candidate_counterexample = upd.counterexample;
+                            }
                         }
                     }
                 })

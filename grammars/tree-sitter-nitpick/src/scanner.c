@@ -4,6 +4,7 @@
 enum TokenType {
   TEMPLATE_CHARS,
   BLOCK_COMMENT,
+  ERROR_SENTINEL,
 };
 
 void *tree_sitter_nitpick_external_scanner_create(void) { return NULL; }
@@ -17,6 +18,13 @@ void tree_sitter_nitpick_external_scanner_deserialize(void *payload, const char 
 
 bool tree_sitter_nitpick_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
   (void)payload;
+
+  // During error recovery Tree-sitter sets all valid_symbols to true, including
+  // ERROR_SENTINEL. Bail out so TEMPLATE_CHARS never swallows the rest of the file.
+  if (valid_symbols[ERROR_SENTINEL]) {
+    return false;
+  }
+
   if (valid_symbols[TEMPLATE_CHARS]) {
     bool has_content = false;
     while (lexer->lookahead != 0) {

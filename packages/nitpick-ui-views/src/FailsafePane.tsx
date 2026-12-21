@@ -4,12 +4,34 @@ import { CONDITIONAL_TRAP_ERRORS, UNCONDITIONAL_FLOOR_ERRORS } from "@nitpick/pr
 export interface FailsafePaneProps {
   readonly data: FailsafePathsResponse;
   readonly onJumpToLine?: (line: number) => void;
+  readonly onJumpToFile?: (relPath: string, line: number) => void;
   readonly onSyncMissingArms?: () => void;
 }
 
-export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: FailsafePaneProps) {
+function uriToRelHint(uri: string): string | undefined {
+  if (!uri) return undefined;
+  return uri.startsWith("file:///") ? uri.slice("file:///".length) : uri;
+}
+
+export function FailsafePane({
+  data,
+  onJumpToLine,
+  onJumpToFile,
+  onSyncMissingArms,
+}: FailsafePaneProps) {
   const armMap = new Map(data.requiredArms.map((a) => [a.errorId, a]));
   const userArms = data.requiredArms.filter((a) => a.category === "user_error");
+
+  const jumpHop = (uri: string, line: number) => {
+    if (onJumpToFile && uri && uri !== data.failsafeSpan.uri) {
+      const target = uriToRelHint(uri);
+      if (target) {
+        onJumpToFile(target, line);
+        return;
+      }
+    }
+    onJumpToLine?.(line);
+  };
 
   return (
     <div className="npk-pane">
@@ -18,6 +40,7 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
           <span className="npk-pane-title">Failsafe Reachability (REACH-002)</span>
           <span className="npk-badge npk-badge-muted">
             {data.requiredArms.length} required · {data.missingArms.length} missing
+            {data.deadArms.length > 0 ? ` · ${data.deadArms.length} dead` : ""}
           </span>
         </div>
         {onSyncMissingArms ? (
@@ -36,15 +59,23 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
         <div className="npk-alert npk-alert-warn">
           <strong>Trap-Bypassed Defer Hazards ({data.deferHazards.length})</strong>
           {data.deferHazards.map((h, idx) => (
-            <div key={`${h.fnName}-${idx}`} className="npk-hazard-row">
+            <div key={`${h.fnName}-${h.trapLine}-${idx}`} className="npk-hazard-row">
               <button
                 type="button"
                 className="npk-link-btn"
-                onClick={() => onJumpToLine?.(h.trapLine)}
+                onClick={() => jumpHop(h.uri, h.trapLine)}
               >
                 {h.fnName}:{h.trapLine}
               </button>{" "}
-              <code>{h.trapExpr}</code> — {h.warning} (defer line {h.deferLine})
+              <code className="npk-code">{h.trapExpr}</code> — {h.warning} (
+              <button
+                type="button"
+                className="npk-link-btn"
+                onClick={() => jumpHop(h.uri, h.deferLine)}
+              >
+                defer line {h.deferLine}
+              </button>
+              )
             </div>
           ))}
         </div>
@@ -81,7 +112,11 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
             return (
               <span key={err} className={`npk-chip ${cls}`}>
                 {err}
-                {st?.exitCode != null ? ` (${st.exitCode})` : st && !st.coveredInPick ? " (MISSING)" : ""}
+                {st?.exitCode != null
+                  ? ` (${st.exitCode})`
+                  : st && !st.coveredInPick
+                    ? " (MISSING)"
+                    : ""}
               </span>
             );
           })}
@@ -90,14 +125,34 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
 
       {userArms.length > 0 ? (
         <div className="npk-section">
-          <div className="npk-section-label">User & Module Errors ({userArms.length})</div>
+          <div className="npk-section-label">User &amp; Module Errors ({userArms.length})</div>
           <div className="npk-chip-grid">
             {userArms.map((u) => (
               <span
                 key={u.errorId}
                 className={`npk-chip ${u.coveredInPick ? "npk-chip-ok" : "npk-chip-err"}`}
               >
-                {u.errorId} {u.exitCode != null ? `(${u.exitCode})` : u.coveredInPick ? "" : "(MISSING)"}
+                {u.errorId}{" "}
+                {u.exitCode != null ? `(${u.exitCode})` : u.coveredInPick ? "" : "(MISSING)"}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {data.deadArms.length > 0 ? (
+        <div className="npk-section">
+          <div className="npk-section-label">
+            Unreachable / Dead Arms ({data.deadArms.length})
+          </div>
+          <div className="npk-chip-grid">
+            {data.deadArms.map((arm) => (
+              <span
+                key={arm}
+                className="npk-chip npk-chip-warn"
+                title="Listed in failsafe pick, but no reachable trap emits this error"
+              >
+                {arm} (dead)
               </span>
             ))}
           </div>
@@ -109,8 +164,11 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
         {data.witnessPaths.length === 0 ? (
           <div className="npk-empty">No witness trap paths recorded.</div>
         ) : (
-          data.witnessPaths.map((chain) => (
-            <div key={chain.errorId + "-" + chain.hops.map(h => h.line).join("-")} className="npk-card">
+          data.witnessPaths.map((chain, cIdx) => (
+            <div
+              key={`${chain.errorId}-${chain.hops.map((h) => h.line).join("-")}-${cIdx}`}
+              className="npk-card"
+            >
               <div className="npk-card-title">{chain.errorId}</div>
               <div className="npk-hops">
                 {chain.hops.map((hop, idx) => (
@@ -119,7 +177,7 @@ export function FailsafePane({ data, onJumpToLine, onSyncMissingArms }: Failsafe
                     <button
                       type="button"
                       className="npk-link-btn"
-                      onClick={() => onJumpToLine?.(hop.line)}
+                      onClick={() => jumpHop(hop.uri, hop.line)}
                     >
                       {hop.fnName}:{hop.line}
                     </button>

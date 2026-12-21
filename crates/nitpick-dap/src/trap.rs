@@ -31,6 +31,13 @@ pub struct TrapFrame {
     /// One-based declaration line, only for functions of the entry file.
     /// This is not the location of the trapping instruction.
     pub declared_at_line: Option<u32>,
+    /// Optional relative path when a non-entry frame's module was resolved to
+    /// a sibling `.npk` file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_in_file: Option<String>,
+    /// One-based declaration line inside `declared_in_file` for non-entry frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -128,6 +135,8 @@ pub fn parse_lldb_backtrace(output: &str) -> TrapReport {
             function,
             module,
             declared_at_line: None,
+            declared_in_file: None,
+            module_line: None,
         });
     }
     let exit_status = output
@@ -151,6 +160,39 @@ pub fn parse_lldb_backtrace(output: &str) -> TrapReport {
 /// How long the program may run under the debugger before it is stopped.
 const TRAP_RUN_LIMIT: Duration = Duration::from_secs(60);
 
+/// Kills a child's process group if dropped before `disarm()`.
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 /// Builds `path` without optimisation, runs it under `lldb` until the first
 /// trap and returns the functions on the stack there.
 ///
@@ -171,22 +213,33 @@ pub async fn trap_backtrace(path: &str, program_args: &[String]) -> Result<TrapR
         .build_unoptimised(path, dir.path())
         .await
         .map_err(|e| e.to_string())?;
-    let run = tokio::process::Command::new(&lldb)
-        .args(lldb_batch_args(&binary, program_args))
+    let mut cmd = tokio::process::Command::new(&lldb);
+    cmd.args(lldb_batch_args(&binary, program_args))
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let output = tokio::time::timeout(TRAP_RUN_LIMIT, run)
-        .await
-        .map_err(|_| {
-            format!(
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run {}: {e}", lldb.display()))?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let output = match tokio::time::timeout(TRAP_RUN_LIMIT, child.wait_with_output()).await {
+        Ok(res) => {
+            pg_guard.disarm();
+            res.map_err(|e| format!("failed to run {}: {e}", lldb.display()))?
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            return Err(format!(
                 "the program did not trap or exit within {}s under lldb",
                 TRAP_RUN_LIMIT.as_secs()
-            )
-        })?
-        .map_err(|e| format!("failed to run {}: {e}", lldb.display()))?;
+            ));
+        }
+    };
     let text = String::from_utf8_lossy(&output.stdout);
     let mut report = parse_lldb_backtrace(&text);
     if !report.trapped && report.exit_status.is_none() {
@@ -203,18 +256,102 @@ pub async fn trap_backtrace(path: &str, program_args: &[String]) -> Result<TrapR
     Ok(report)
 }
 
+fn declared_module_name(source: &str) -> Option<String> {
+    let root = parse_syntax_tree(source);
+    let mod_node = root.children().find(|n| n.kind() == SyntaxKind::ModDecl)?;
+    let mod_text = mod_node.text().to_string();
+    let (tokens, _) = nitpick_syntax::lex(&mod_text);
+    let code: Vec<_> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    code.windows(3).find_map(|w| {
+        (w[0].text == "mod" && w[1].kind == SyntaxKind::Colon && w[2].kind == SyntaxKind::Ident)
+            .then(|| w[2].text.to_owned())
+    })
+}
+
+type SiblingModuleIndex = BTreeMap<String, (String, BTreeMap<String, u32>)>;
+
 fn locate_frames(path: &Path, source: &str, report: &mut TrapReport) {
     let declared = function_lines(source);
-    let module = path.file_stem().and_then(|s| s.to_str());
+    let file_stem = path.file_stem().and_then(|s| s.to_str());
+    let entry_mod = declared_module_name(source);
+
+    // Lazily index sibling `.npk` files only if there are non-entry frames.
+    let mut sibling_modules: Option<SiblingModuleIndex> = None;
+
     for frame in &mut report.frames {
-        if frame
+        let is_entry = frame
             .module
             .as_deref()
-            .is_none_or(|name| Some(name) == module)
-        {
+            .is_none_or(|name| Some(name) == file_stem || entry_mod.as_deref() == Some(name));
+        if is_entry {
             frame.declared_at_line = declared.get(&frame.function).copied();
+            continue;
+        }
+        let Some(target_mod) = frame.module.as_deref() else {
+            continue;
+        };
+        let siblings = sibling_modules.get_or_insert_with(|| index_sibling_modules(path));
+        if let Some((rel, fns)) = siblings.get(target_mod) {
+            if let Some(&ln) = fns.get(&frame.function) {
+                frame.declared_in_file = Some(rel.clone());
+                frame.module_line = Some(ln);
+            }
         }
     }
+}
+
+fn index_sibling_modules(entry_path: &Path) -> SiblingModuleIndex {
+    let mut out = BTreeMap::new();
+    let Some(base_dir) = entry_path.parent().filter(|p| p.is_dir()) else {
+        return out;
+    };
+    let mut stack = vec![base_dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in entries.flatten() {
+            if visited >= 128 {
+                return out;
+            }
+            let p = item.path();
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if ft.is_dir() {
+                if !matches!(
+                    name.as_ref(),
+                    ".git" | ".nitpick" | "target" | "build" | "node_modules"
+                ) {
+                    stack.push(p);
+                }
+            } else if ft.is_file() && name.ends_with(".npk") && p != entry_path {
+                visited += 1;
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                let rel = p
+                    .strip_prefix(base_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let fns = function_lines(&text);
+                if let Some(m) = declared_module_name(&text) {
+                    out.entry(m).or_insert_with(|| (rel.clone(), fns.clone()));
+                }
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    out.entry(stem.to_owned()).or_insert_with(|| (rel, fns));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The line each function of `source` is declared on.
@@ -339,6 +476,42 @@ mod tests {
         assert!(!clean.trapped);
         assert_eq!(clean.exit_status, Some(101));
         assert!(clean.frames.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repl_formats_balanced_nonary_and_signed_ints() {
+        assert_eq!(crate::repl::to_balanced_nonary(0), "0non");
+        assert_eq!(crate::repl::to_balanced_nonary(5), "1Dnon");
+        assert_eq!(crate::repl::to_balanced_nonary(-2), "0Bnon");
+        assert_eq!(crate::repl::to_balanced_nonary(-10), "0AAnon");
+        let s8 = crate::repl::format_value("0xFF", "int8");
+        assert!(s8.display_summary.starts_with("-1 "), "{s8:?}");
+        let ny = crate::repl::format_value("0xFFFFFFFFFFFFFFFE", "nyte");
+        assert_eq!(ny.display_summary, "0Bnon (-2)");
+    }
+
+    #[test]
+    fn locate_frames_resolves_cross_file_sibling_module() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let entry = dir.path().join("trap.npk");
+        let helper = dir.path().join("helper.npk");
+        std::fs::write(&entry, TRAPPING).map_err(|e| e.to_string())?;
+        std::fs::write(
+            &helper,
+            "mod:helper;\n\npub func:second = int32(int32:n) {\n    pass n;\n};\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut report = parse_lldb_backtrace(TRAPPED);
+        report.frames[1].module = Some("helper".to_owned());
+        locate_frames(&entry, TRAPPING, &mut report);
+        assert_eq!(report.frames[0].declared_at_line, Some(3));
+        assert_eq!(report.frames[1].declared_at_line, None);
+        assert_eq!(
+            report.frames[1].declared_in_file.as_deref(),
+            Some("helper.npk")
+        );
+        assert_eq!(report.frames[1].module_line, Some(3));
         Ok(())
     }
 }

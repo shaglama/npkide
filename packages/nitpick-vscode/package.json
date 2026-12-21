@@ -1,8 +1,8 @@
 {
   "name": "nitpick-vscode",
   "displayName": "Nitpick (Anvil Language Support)",
-  "description": "Nitpick syntax highlighting, compiler diagnostics, go to definition, completions, document symbols, quick fixes and formatting with nitpickd",
-  "version": "0.0.7",
+  "description": "Nitpick syntax highlighting, semantic tokens, compiler diagnostics, go to definition, references, folding, completions, document symbols, quick fixes, failsafe sync, and formatting with nitpickd",
+  "version": "0.0.8",
   "publisher": "alternative-intelligence-cp",
   "license": "AGPL-3.0-only",
   "engines": {
@@ -34,6 +34,34 @@
         "path": "../../grammars/textmate/nitpick.tmLanguage.json"
       }
     ],
+    "semanticTokenTypes": [
+      {
+        "id": "invalid",
+        "description": "Invalid Nitpick literal or syntax token (e.g. 0x prefix)."
+      }
+    ],
+    "semanticTokenModifiers": [
+      {
+        "id": "nitpick.wildMemory",
+        "description": "Binding or expression inside wild / wildx manual memory."
+      },
+      {
+        "id": "nitpick.fixedBinding",
+        "description": "Immutable fixed binding."
+      },
+      {
+        "id": "nitpick.limitGuarded",
+        "description": "Binding constrained by a limit<Rule> refinement."
+      },
+      {
+        "id": "nitpick.neverFails",
+        "description": "Function annotated never fails."
+      },
+      {
+        "id": "nitpick.trappingSite",
+        "description": "Trapping operator site (?!, ??!, !!!)."
+      }
+    ],
     "commands": [
       {
         "command": "nitpick.format",
@@ -44,10 +72,54 @@
         "title": "Nitpick: Inspect Failsafe Source"
       },
       {
+        "command": "nitpick.syncFailsafe",
+        "title": "Nitpick: Sync Missing Failsafe Arms"
+      },
+      {
+        "command": "nitpick.showBorrows",
+        "title": "Nitpick: Inspect Borrows at Cursor"
+      },
+      {
+        "command": "nitpick.showLimits",
+        "title": "Nitpick: Inspect Limit Rules"
+      },
+      {
+        "command": "nitpick.lookupDocs",
+        "title": "Nitpick: Lookup Bundled Docs at Cursor"
+      },
+      {
         "command": "nitpick.restartServer",
         "title": "Nitpick: Restart Language Server"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "nitpick.format",
+          "when": "editorLangId == nitpick"
+        },
+        {
+          "command": "nitpick.showFailsafe",
+          "when": "editorLangId == nitpick"
+        },
+        {
+          "command": "nitpick.syncFailsafe",
+          "when": "editorLangId == nitpick"
+        },
+        {
+          "command": "nitpick.showBorrows",
+          "when": "editorLangId == nitpick"
+        },
+        {
+          "command": "nitpick.showLimits",
+          "when": "editorLangId == nitpick"
+        },
+        {
+          "command": "nitpick.lookupDocs",
+          "when": "editorLangId == nitpick"
+        }
+      ]
+    },
     "configuration": {
       "title": "Nitpick",
       "properties": {

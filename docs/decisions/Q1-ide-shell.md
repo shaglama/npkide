@@ -44,8 +44,8 @@ Anvil uses React 19, Monaco and Dockview, built with Vite 6. The browser and opt
 
 The VS Code extension ships as a VSIX with a bundled language client. Both it and the Neovim integration launch `nitpickd --lsp`. See the [release decisions](../../meta/0.0.2.md) for the limits of each interface.
 
-## 5. Shell and editor checks in 0.0.7
+## 5. Shell and editor checks in 0.0.8
 
-The browser and Electron load the same production assets. The desktop launcher resolves a relative workspace and `NITPICKD_BIN` from the directory where npm was invoked. It closes the local daemon on exit. Electron stays optional and outside the Linux archive.
+The browser and Electron load the same production assets. The workbench reuses a single Monaco editor instance across Dockview layout resets and theme switches, preserving cursor and undo state. The Electron launcher resolves a relative workspace and `NITPICKD_BIN` from the directory where npm was invoked, surfaces native error dialogs on missing assets or unexpected daemon crashes, and closes the local daemon on exit. Electron stays optional and outside the Linux archive.
 
-The browser suite exercises a live daemon with Playwright. The desktop test launches Electron in a temporary profile, opens a workspace with spaces in its path and checks session cleanup. The VS Code test builds and extracts the VSIX and runs its bundled client in an isolated extension host. The Neovim test opens a Nitpick file and exercises the LSP client. See [Verify a checkout](../../README.md#verify-a-checkout) for commands.
+The browser suite exercises a live daemon with Playwright. The VS Code test builds the VSIX, installs it with `code --install-extension`, verifies the installed package via `--list-extensions`, and runs its bundled client in an isolated extension host. See [Verify a checkout](../../README.md#verify-a-checkout) for commands.

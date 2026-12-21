@@ -44,6 +44,10 @@ fn main() -> ExitCode {
             "--max-width" => {
                 if let Some(val) = args.get(i + 1) {
                     if let Ok(n) = val.parse::<u32>() {
+                        if n == 0 {
+                            eprintln!("invalid --max-width value: {val} (must be >= 1)");
+                            return ExitCode::from(2);
+                        }
                         max_width = n;
                         i += 1;
                     } else {
@@ -83,12 +87,14 @@ fn main() -> ExitCode {
         }
         return match fmt.format_source(&buf, &cfg) {
             Ok(out) => {
-                if show_diff {
+                if show_diff && out.changed {
                     print!(
                         "{}",
-                        TextDiff::from_lines(&buf, &out.formatted_text).unified_diff()
+                        TextDiff::from_lines(&buf, &out.formatted_text)
+                            .unified_diff()
+                            .header("<stdin>", "<stdin>")
                     );
-                } else {
+                } else if !check && !show_diff {
                     print!("{}", out.formatted_text);
                 }
                 if check && out.changed {

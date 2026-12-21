@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nitpick_proto::domain::{
     BindingLifecycle, BorrowClaim, BorrowSwimlaneModel, CompilerDiagnostic, LineColRange,
@@ -9,15 +9,12 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::ProtoResult;
 use nitpick_proto::ports::BorrowModelPort;
-use nitpick_syntax::{declared_func_name, lex, parse_syntax_tree, LexToken, SyntaxKind};
-
-fn byte_to_line(source: &str, byte_offset: usize) -> u32 {
-    let capped = byte_offset.min(source.len());
-    u32::try_from(source[..capped].bytes().filter(|&b| b == b'\n').count() + 1).unwrap_or(1)
-}
+use nitpick_syntax::{
+    declared_func_name, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind, SyntaxNode,
+};
 
 fn is_owning_type(ty: &str) -> bool {
-    matches!(ty, "string" | "OwnedFd" | "Buffer")
+    matches!(ty, "string" | "OwnedFd" | "Buffer" | "buffer")
         || ty.starts_with("List<")
         || ty.starts_with("Bridge")
 }
@@ -37,7 +34,7 @@ fn plain_calls(tokens: &[LexToken<'_>]) -> Vec<usize> {
         .collect()
 }
 
-/// The binding a line assigns to: `p` in `wild int8->:p = alloc(64)`.
+/// The binding a statement assigns to: `p` in `wild int8->:p = alloc(64)`.
 fn assigned_name<'a>(before_call: &[LexToken<'a>]) -> Option<&'a str> {
     let eq = before_call.iter().position(|t| t.kind == SyntaxKind::Eq)?;
     before_call[..eq]
@@ -47,24 +44,62 @@ fn assigned_name<'a>(before_call: &[LexToken<'a>]) -> Option<&'a str> {
         .map(|t| t.text)
 }
 
-/// The local a line declares: `(name, type text, is_fixed)` for
-/// `wild int8->:p = …`, `List<int32>:xs;`, `fixed int32:n = …`. The type may
-/// span several tokens; reading only its first token missed compound types
-/// entirely. `None` for lines that are not declarations.
-fn declared_binding<'a>(nt: &[LexToken<'a>]) -> Option<(&'a str, String, bool)> {
+struct ParsedBinding<'a> {
+    name: &'a str,
+    type_name: String,
+    is_fixed: bool,
+    is_nodrop: bool,
+    name_offset: u32,
+}
+
+/// The local or parameter a token slice declares:
+/// `wild int8->:p = …`, `List<int32>:xs;`, `fixed int32:n = …`,
+/// `nodrop wild int8->:buf = …`, `limit<r> int32:x = …`, or `cstring[]:_~argv`.
+fn declared_binding<'a>(nt: &[LexToken<'a>], allow_param_delim: bool) -> Option<ParsedBinding<'a>> {
     const NOT_A_DECL: &[&str] = &[
-        "if", "while", "when", "for", "loop", "pick", "pass", "fail", "return", "exit", "defer",
-        "func", "mod", "struct", "enum", "error", "trait", "impl", "extern", "use", "else",
+        "if", "while", "when", "for", "loop", "till", "pick", "pass", "fail", "return", "exit",
+        "defer", "func", "mod", "struct", "enum", "error", "trait", "impl", "extern", "use",
+        "else",
     ];
     let mut start = 0;
     let mut is_fixed = false;
+    let mut is_nodrop = false;
     while let Some(tok) = nt.get(start) {
         match tok.text {
-            "fixed" => is_fixed = true,
-            "wild" | "wildx" => {}
+            "fixed" => {
+                is_fixed = true;
+                start += 1;
+            }
+            "nodrop" => {
+                is_nodrop = true;
+                start += 1;
+            }
+            "wild" | "wildx" | "stack" | "const" => {
+                start += 1;
+            }
+            "limit"
+                if nt
+                    .get(start + 1)
+                    .is_some_and(|t| t.kind == SyntaxKind::LAngle) =>
+            {
+                let mut depth = 0usize;
+                let mut j = start + 1;
+                while let Some(t) = nt.get(j) {
+                    match t.kind {
+                        SyntaxKind::LAngle => depth += 1,
+                        SyntaxKind::RAngle => depth = depth.saturating_sub(1),
+                        SyntaxKind::Shr => depth = depth.saturating_sub(2),
+                        _ => {}
+                    }
+                    j += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                start = j;
+            }
             _ => break,
         }
-        start += 1;
     }
     let first = nt.get(start)?;
     if NOT_A_DECL.contains(&first.text)
@@ -72,7 +107,6 @@ fn declared_binding<'a>(nt: &[LexToken<'a>]) -> Option<(&'a str, String, bool)> 
     {
         return None;
     }
-    // First top-level `:` ends the type; an `=` first means assignment.
     let mut depth: i32 = 0;
     let mut colon = None;
     for (i, tok) in nt.iter().enumerate().skip(start) {
@@ -102,10 +136,18 @@ fn declared_binding<'a>(nt: &[LexToken<'a>]) -> Option<(&'a str, String, bool)> 
     match after {
         None => {}
         Some(t) if matches!(t.kind, SyntaxKind::Eq | SyntaxKind::Semi) => {}
+        Some(t)
+            if allow_param_delim && matches!(t.kind, SyntaxKind::Comma | SyntaxKind::RParen) => {}
         _ => return None,
     }
     let type_name: String = nt[start..colon].iter().map(|t| t.text).collect();
-    Some((name.text, type_name, is_fixed))
+    Some(ParsedBinding {
+        name: name.text,
+        type_name,
+        is_fixed,
+        is_nodrop,
+        name_offset: name.start,
+    })
 }
 
 /// The first name in a call's arguments: `p` in `dalloc(p =>! wild int8->)`.
@@ -115,6 +157,171 @@ fn first_name_after<'a>(arguments: &[LexToken<'a>]) -> Option<&'a str> {
         .take_while(|t| !matches!(t.kind, SyntaxKind::RParen | SyntaxKind::Comma))
         .find(|t| t.kind == SyntaxKind::Ident)
         .map(|t| t.text)
+}
+
+fn token_span(lines: &LineIndex<'_>, base: usize, start: u32, end: u32) -> LineColRange {
+    let (start_line, start_col) = lines.line_col(base + start as usize);
+    let (end_line, end_col) = lines.line_col(base + end as usize);
+    LineColRange {
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+    }
+}
+
+fn is_assign_op(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::Eq
+            | SyntaxKind::PlusEq
+            | SyntaxKind::MinusEq
+            | SyntaxKind::StarEq
+            | SyntaxKind::SlashEq
+            | SyntaxKind::PercentEq
+            | SyntaxKind::PlusPercentEq
+            | SyntaxKind::MinusPercentEq
+            | SyntaxKind::StarPercentEq
+    )
+}
+
+/// Whether token `idx` inside `stmt` sits inside a function call argument list
+/// (`callee(...)` or `raw callee(...)`), as opposed to bare grouping parens.
+fn inside_call_args(stmt: &[LexToken<'_>], idx: usize) -> bool {
+    let mut stack: Vec<bool> = Vec::new();
+    for (i, tok) in stmt.iter().enumerate() {
+        if i == idx {
+            return stack.iter().any(|&is_call| is_call);
+        }
+        match tok.kind {
+            SyntaxKind::LParen => {
+                let is_call = i > 0
+                    && matches!(
+                        stmt[i - 1].kind,
+                        SyntaxKind::Ident | SyntaxKind::Keyword | SyntaxKind::RAngle
+                    )
+                    && !matches!(
+                        stmt[i - 1].text,
+                        "pass" | "return" | "if" | "while" | "when" | "for" | "pick" | "raw"
+                    );
+                stack.push(is_call);
+            }
+            SyntaxKind::RParen => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Extracts parameter bindings from a `ParamList` CST child.
+fn extract_params(
+    param_node: &SyntaxNode,
+    file_lines: &LineIndex<'_>,
+    bindings_map: &mut BTreeMap<String, BindingLifecycle>,
+    nodrop_bindings: &mut BTreeSet<String>,
+) {
+    let base = usize::from(param_node.text_range().start());
+    let text = param_node.text().to_string();
+    let (tokens, _) = lex(&text);
+    let nt: Vec<_> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    // Strip outer `(` and `)`.
+    let inner = if nt.first().is_some_and(|t| t.kind == SyntaxKind::LParen)
+        && nt.last().is_some_and(|t| t.kind == SyntaxKind::RParen)
+        && nt.len() >= 2
+    {
+        &nt[1..nt.len() - 1]
+    } else {
+        &nt[..]
+    };
+    let mut seg_start = 0usize;
+    let mut depth = 0usize;
+    for i in 0..=inner.len() {
+        let split = if i == inner.len() {
+            true
+        } else {
+            match inner[i].kind {
+                SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LAngle => {
+                    depth += 1;
+                    false
+                }
+                SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RAngle => {
+                    depth = depth.saturating_sub(1);
+                    false
+                }
+                SyntaxKind::Shr => {
+                    depth = depth.saturating_sub(2);
+                    false
+                }
+                SyntaxKind::Comma if depth == 0 => true,
+                _ => false,
+            }
+        };
+        if split {
+            let seg = &inner[seg_start..i];
+            if let Some(parsed) = declared_binding(seg, true) {
+                let param_line = file_lines.line(base + parsed.name_offset as usize);
+                if parsed.is_nodrop {
+                    nodrop_bindings.insert(parsed.name.to_owned());
+                }
+                bindings_map
+                    .entry(parsed.name.to_owned())
+                    .or_insert_with(|| BindingLifecycle {
+                        name: parsed.name.to_owned(),
+                        is_owning: is_owning_type(&parsed.type_name),
+                        type_name: parsed.type_name,
+                        is_fixed: parsed.is_fixed,
+                        init_line: Some(param_line),
+                        moved_at_line: None,
+                    });
+            }
+            seg_start = i + 1;
+        }
+    }
+}
+
+/// Splits the function body tokens (starting from its opening `{`) into logical
+/// statement chunks ending on top-level `;`, `{`, or `}`.
+fn split_body_statements<'a>(body_tokens: &[LexToken<'a>]) -> Vec<Vec<LexToken<'a>>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for &tok in body_tokens {
+        match tok.kind {
+            SyntaxKind::LParen => {
+                paren_depth += 1;
+                cur.push(tok);
+            }
+            SyntaxKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(tok);
+            }
+            SyntaxKind::LBracket => {
+                bracket_depth += 1;
+                cur.push(tok);
+            }
+            SyntaxKind::RBracket => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur.push(tok);
+            }
+            SyntaxKind::Semi | SyntaxKind::LBrace | SyntaxKind::RBrace
+                if paren_depth == 0 && bracket_depth == 0 =>
+            {
+                if tok.kind == SyntaxKind::RBrace && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                cur.push(tok);
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(tok),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[derive(Debug, Default)]
@@ -133,17 +340,38 @@ impl BorrowAnalyzer {
         }
     }
 
-    fn extract_function_block(&self, fn_name: &str) -> Option<(u32, String)> {
+    /// Declared functions in source order, with `failsafe` moved to the end
+    /// when other functions exist.
+    pub fn function_names(&self) -> Vec<String> {
+        let root = parse_syntax_tree(&self.source_text);
+        let mut names = Vec::new();
+        let mut has_failsafe = false;
+        for node in root.children() {
+            if node.kind() != SyntaxKind::FuncDecl {
+                continue;
+            }
+            if let Some(name) = declared_func_name(&node.text().to_string()) {
+                if name == "failsafe" {
+                    has_failsafe = true;
+                } else if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if has_failsafe {
+            names.push("failsafe".to_owned());
+        }
+        names
+    }
+
+    fn find_function_node(&self, fn_name: &str) -> Option<SyntaxNode> {
         let root = parse_syntax_tree(&self.source_text);
         for node in root.children() {
             if node.kind() != SyntaxKind::FuncDecl {
                 continue;
             }
-            let text = node.text().to_string();
-            if declared_func_name(&text).as_deref() == Some(fn_name) {
-                let start_line =
-                    byte_to_line(&self.source_text, usize::from(node.text_range().start()));
-                return Some((start_line, text));
+            if declared_func_name(&node.text().to_string()).as_deref() == Some(fn_name) {
+                return Some(node);
             }
         }
         None
@@ -159,105 +387,150 @@ impl BorrowModelPort for BorrowAnalyzer {
     ) -> ProtoResult<BorrowSwimlaneModel> {
         let mut claims: Vec<BorrowClaim> = Vec::new();
         let mut bindings_map: BTreeMap<String, BindingLifecycle> = BTreeMap::new();
+        let mut nodrop_bindings: BTreeSet<String> = BTreeSet::new();
+        let mut borrow_locals: BTreeSet<String> = BTreeSet::new();
         let mut escape_violations: Vec<CompilerDiagnostic> = Vec::new();
-        // Outstanding `wild` allocations per binding, as a stack of lines:
-        // a free pairs with the most recent allocation, so allocating into
-        // the same name twice and freeing once leaves the first one leaked.
         let mut wild_outstanding: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut wildx_states: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut wildx_violations: Vec<CompilerDiagnostic> = Vec::new();
 
-        // Count refs reported by real `npkc --dump-refs` for diagnostic enrichment
         let _has_dump_refs = !bundle.raw_escape_refs.is_empty();
+        let file_lines = LineIndex::new(&self.source_text);
 
-        if let Some((base_line, fn_text)) = self.extract_function_block(fn_name) {
+        if let Some(fn_node) = self.find_function_node(fn_name) {
+            for child in fn_node.children() {
+                if child.kind() == SyntaxKind::ParamList {
+                    extract_params(&child, &file_lines, &mut bindings_map, &mut nodrop_bindings);
+                    break;
+                }
+            }
+
+            let fn_base = usize::from(fn_node.text_range().start());
+            let fn_end = usize::from(fn_node.text_range().end());
+            let mut block_end_line = file_lines.line(fn_end.saturating_sub(1));
+            let fn_text = fn_node.text().to_string();
+            let (all_tokens, _) = lex(&fn_text);
+            let nt_all: Vec<_> = all_tokens
+                .into_iter()
+                .filter(|t| !t.kind.is_trivia())
+                .collect();
+
+            // Start scanning at the function body's opening `{`.
+            let body_start_idx = nt_all.iter().position(|t| t.kind == SyntaxKind::LBrace);
+            let body_tokens = body_start_idx.map_or(&[][..], |idx| &nt_all[idx..]);
+            let stmts = split_body_statements(body_tokens);
+
             let mut brace_depth: usize = 0;
-            let mut block_end_line =
-                base_line + u32::try_from(fn_text.lines().count()).unwrap_or(1);
-            // Open claims by binding (for `$$m` conflicts) and every open
-            // claim with the brace depth of its block, so a claim ends where
-            // its block ends instead of living to the end of the function.
             let mut open_mut_claims: BTreeMap<String, (usize, u32)> = BTreeMap::new();
             let mut open_claims: Vec<(usize, usize)> = Vec::new();
             let mut claim_counter: u32 = 1;
 
-            for (idx, line_raw) in fn_text.lines().enumerate() {
-                let line_no = base_line + u32::try_from(idx).unwrap_or(0);
-                let line = line_raw.trim();
+            for stmt in &stmts {
+                if stmt.is_empty() {
+                    continue;
+                }
+                let first_tok = stmt[0];
+                let last_tok = stmt[stmt.len() - 1];
+                let stmt_line = file_lines.line(fn_base + first_tok.start as usize);
+                let stmt_end_line = file_lines.line(fn_base + last_tok.start as usize);
+                let stmt_range = token_span(&file_lines, fn_base, first_tok.start, last_tok.end);
 
-                // Track local declarations & fixed/owning metadata
-                let (tokens, _) = lex(line);
-                let nt: Vec<_> = tokens.into_iter().filter(|t| !t.kind.is_trivia()).collect();
+                // Leading `}` closes the current block before anything else.
+                if first_tok.kind == SyntaxKind::RBrace {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if brace_depth == 0 {
+                        block_end_line = stmt_line;
+                    }
+                    let mut still_open = Vec::new();
+                    for (claim_idx, claim_depth) in open_claims.drain(..) {
+                        if claim_depth > brace_depth {
+                            if let Some(claim) = claims.get_mut(claim_idx) {
+                                claim.lexical_end_line = stmt_line;
+                            }
+                            open_mut_claims.retain(|_, (idx, _)| *idx != claim_idx);
+                        } else {
+                            still_open.push((claim_idx, claim_depth));
+                        }
+                    }
+                    open_claims = still_open;
+                    continue;
+                }
 
-                // Braces are counted from tokens: a `"}"` string or a `// }`
-                // comment must not close the block early.
-                brace_depth += nt.iter().filter(|t| t.kind == SyntaxKind::LBrace).count();
-
-                if let Some((name, type_name, is_fixed)) = declared_binding(&nt) {
+                // Track local declarations & fixed/owning/nodrop metadata.
+                let mut declared_name: Option<&str> = None;
+                if let Some(parsed) = declared_binding(stmt, false) {
+                    declared_name = Some(parsed.name);
+                    if parsed.is_nodrop {
+                        nodrop_bindings.insert(parsed.name.to_owned());
+                    }
                     bindings_map
-                        .entry(name.to_owned())
+                        .entry(parsed.name.to_owned())
                         .or_insert_with(|| BindingLifecycle {
-                            name: name.to_owned(),
-                            is_owning: is_owning_type(&type_name),
-                            type_name,
-                            is_fixed,
-                            init_line: Some(line_no),
+                            name: parsed.name.to_owned(),
+                            is_owning: is_owning_type(&parsed.type_name),
+                            type_name: parsed.type_name,
+                            is_fixed: parsed.is_fixed,
+                            init_line: Some(stmt_line),
                             moved_at_line: None,
                         });
                 }
 
-                // Track move(...) sites
-                for w in nt.windows(3) {
-                    if w[0].text == "move" && w[1].text == "(" && w[2].kind == SyntaxKind::Ident {
+                // Track `move(ident)` sites (transfers ownership of `wild` pointers too).
+                for w in stmt.windows(3) {
+                    if w[0].text == "move"
+                        && w[1].kind == SyntaxKind::LParen
+                        && w[2].kind == SyntaxKind::Ident
+                    {
+                        let moved_line = file_lines.line(fn_base + w[0].start as usize);
                         if let Some(b) = bindings_map.get_mut(w[2].text) {
-                            b.moved_at_line = Some(line_no);
+                            b.moved_at_line = Some(moved_line);
                         }
+                        wild_outstanding.remove(w[2].text);
                     }
                 }
 
-                // Track lexical borrows: `$$m x`, `$$i x`, `@x`
-                let is_call_arg_line = nt.iter().any(|t| t.kind == SyntaxKind::LParen)
-                    && nt.iter().any(|t| t.kind == SyntaxKind::RParen)
-                    && !nt.windows(2).any(|w| {
-                        w[0].kind == SyntaxKind::Eq
-                            && matches!(w[1].kind, SyntaxKind::BorrowMut | SyntaxKind::BorrowImm)
-                    });
-                for i in 0..nt.len() {
-                    let sigil = match nt[i].kind {
+                let is_return_stmt = stmt
+                    .first()
+                    .is_some_and(|t| matches!(t.text, "pass" | "return"));
+
+                // Track lexical borrows: `$$m x`, `$$i x`, `@x`.
+                let mut stmt_assigned_borrow = false;
+                for i in 0..stmt.len() {
+                    let sigil = match stmt[i].kind {
                         SyntaxKind::BorrowMut => Some("$$m"),
                         SyntaxKind::BorrowImm => Some("$$i"),
                         SyntaxKind::At => Some("@"),
                         _ => None,
                     };
-                    if let (Some(sig), Some(target)) = (sigil, nt.get(i + 1)) {
+                    if let (Some(sig), Some(target)) = (sigil, stmt.get(i + 1)) {
                         if target.kind == SyntaxKind::Ident {
                             let id = format!("c{claim_counter}");
                             claim_counter += 1;
-                            let end_line = if is_call_arg_line {
-                                line_no
+                            let in_call = inside_call_args(stmt, i);
+                            let claim_line = file_lines.line(fn_base + stmt[i].start as usize);
+                            let end_line = if in_call {
+                                stmt_end_line
                             } else {
                                 block_end_line
                             };
-                            if sig == "$$m" && !is_call_arg_line {
+                            if sig == "$$m" && !in_call {
                                 open_mut_claims
-                                    .insert(target.text.to_owned(), (claims.len(), line_no));
+                                    .insert(target.text.to_owned(), (claims.len(), claim_line));
                             }
-                            if !is_call_arg_line {
+                            if !in_call {
                                 open_claims.push((claims.len(), brace_depth));
+                                stmt_assigned_borrow = true;
                             }
                             claims.push(BorrowClaim {
                                 claim_id: id,
                                 binding: target.text.to_owned(),
                                 sigil: sig.to_owned(),
-                                decl_line: line_no,
+                                decl_line: claim_line,
                                 lexical_end_line: end_line,
                                 conflicts_with: Vec::new(),
                             });
-                            // Detect escaping borrow on `pass` / `return`
-                            if nt
-                                .first()
-                                .is_some_and(|t| matches!(t.text, "pass" | "return"))
-                            {
+                            // BORROW-011: only direct top-level borrow return, never a call arg.
+                            if is_return_stmt && !in_call {
                                 escape_violations.push(CompilerDiagnostic {
                                     code: "BORROW-011".to_owned(),
                                     severity: "error".to_owned(),
@@ -266,27 +539,81 @@ impl BorrowModelPort for BorrowAnalyzer {
                                         target.text
                                     ),
                                     rel_path: rel_path.to_owned(),
-                                    range: LineColRange {
-                                        start_line: line_no,
-                                        start_col: 1,
-                                        end_line: line_no,
-                                        end_col: u32::try_from(line.len() + 1).unwrap_or(1),
-                                    },
+                                    range: token_span(
+                                        &file_lines,
+                                        fn_base,
+                                        stmt[i].start,
+                                        target.end,
+                                    ),
                                 });
                             }
                         }
                     }
                 }
 
-                // Detect BORROW-013: direct read/write of binding while exclusive `$$m` claim is open
-                for (borrowed, (claim_idx, open_line)) in &open_mut_claims {
-                    if line_no > *open_line
-                        && !nt.iter().any(|t| t.kind == SyntaxKind::DerefOp)
-                        && nt.iter().any(|t| t.text == borrowed.as_str())
-                        && nt.iter().any(|t| t.kind == SyntaxKind::Eq)
+                // Track locals holding a second-class borrow (`int32->:w = $$m buf;`).
+                if stmt_assigned_borrow {
+                    if let Some(lhs) = declared_name.or_else(|| assigned_name(stmt)) {
+                        borrow_locals.insert(lhs.to_owned());
+                    }
+                }
+
+                // BORROW-011: returning a local that holds a borrow (`pass w;` or `pass (w);`),
+                // excluding dereferences (`pass (<-w);`) and function calls (`pass sum(w);`).
+                if is_return_stmt && !borrow_locals.is_empty() {
+                    let expr_tokens: Vec<_> = stmt[1..]
+                        .iter()
+                        .take_while(|t| t.kind != SyntaxKind::Semi)
+                        .filter(|t| !matches!(t.kind, SyntaxKind::LParen | SyntaxKind::RParen))
+                        .copied()
+                        .collect();
+                    if expr_tokens.len() == 1
+                        && expr_tokens[0].kind == SyntaxKind::Ident
+                        && borrow_locals.contains(expr_tokens[0].text)
                     {
+                        escape_violations.push(CompilerDiagnostic {
+                            code: "BORROW-011".to_owned(),
+                            severity: "error".to_owned(),
+                            message: format!(
+                                "second-class borrow binding `{}` cannot escape `{fn_name}` via return/pass",
+                                expr_tokens[0].text
+                            ),
+                            rel_path: rel_path.to_owned(),
+                            range: token_span(
+                                &file_lines,
+                                fn_base,
+                                expr_tokens[0].start,
+                                expr_tokens[0].end,
+                            ),
+                        });
+                    }
+                }
+
+                // BORROW-013: direct read or write of a binding while an exclusive `$$m`
+                // claim on it is still open. Skip `.field` member accesses and `field:` labels.
+                for (borrowed, (claim_idx, open_line)) in &open_mut_claims {
+                    if stmt_line <= *open_line {
+                        continue;
+                    }
+                    let conflict_tok = stmt.iter().enumerate().find_map(|(k, t)| {
+                        if t.kind != SyntaxKind::Ident || t.text != borrowed.as_str() {
+                            return None;
+                        }
+                        if k > 0 && stmt[k - 1].kind == SyntaxKind::Dot {
+                            return None;
+                        }
+                        if stmt
+                            .get(k + 1)
+                            .is_some_and(|next| next.kind == SyntaxKind::Colon)
+                        {
+                            return None;
+                        }
+                        Some(*t)
+                    });
+                    if let Some(tok) = conflict_tok {
+                        let conflict_line = file_lines.line(fn_base + tok.start as usize);
                         if let Some(c) = claims.get_mut(*claim_idx) {
-                            let conflict_tag = format!("line:{line_no}");
+                            let conflict_tag = format!("line:{conflict_line}");
                             if !c.conflicts_with.contains(&conflict_tag) {
                                 c.conflicts_with.push(conflict_tag);
                             }
@@ -295,57 +622,61 @@ impl BorrowModelPort for BorrowAnalyzer {
                             code: "BORROW-013".to_owned(),
                             severity: "error".to_owned(),
                             message: format!(
-                                "exclusive claim `$$m {borrowed}` opened at line {open_line} conflicts with access at line {line_no}"
+                                "exclusive claim `$$m {borrowed}` opened at line {open_line} conflicts with access at line {conflict_line}"
                             ),
                             rel_path: rel_path.to_owned(),
-                            range: LineColRange {
-                                start_line: line_no,
-                                start_col: 1,
-                                end_line: line_no,
-                                end_col: u32::try_from(line.len() + 1).unwrap_or(1),
-                            },
+                            range: token_span(&file_lines, fn_base, tok.start, tok.end),
                         });
                     }
                 }
 
-                // Track `wild` allocations vs frees and the `wildx` one-way
-                // W^X state machine. Calls are matched by token, so
-                // `dalloc(p)` is not an `alloc(` and `a.alloc()` is a method
-                // of something else; mentions inside strings never register.
-                let line_range = |line_no: u32| LineColRange {
-                    start_line: line_no,
-                    start_col: 1,
-                    end_line: line_no,
-                    end_col: u32::try_from(line.len() + 1).unwrap_or(1),
-                };
-                for call in plain_calls(&nt) {
-                    match nt[call].text {
-                        "alloc" | "aalloc" | "calloc" | "ralloc" => {
-                            if let Some(var) = assigned_name(&nt[..call]) {
-                                wild_outstanding
-                                    .entry(var.to_owned())
-                                    .or_default()
-                                    .push(line_no);
+                // Track `wild` allocations vs frees and the `wildx` W^X state machine.
+                for call in plain_calls(stmt) {
+                    let call_line = file_lines.line(fn_base + stmt[call].start as usize);
+                    match stmt[call].text {
+                        "alloc" | "aalloc" | "calloc" => {
+                            if let Some(var) = assigned_name(&stmt[..call]) {
+                                if !nodrop_bindings.contains(var) {
+                                    wild_outstanding
+                                        .entry(var.to_owned())
+                                        .or_default()
+                                        .push(call_line);
+                                }
+                            }
+                        }
+                        "ralloc" => {
+                            if let Some(old_var) = first_name_after(&stmt[call + 2..]) {
+                                if let Some(stack) = wild_outstanding.get_mut(old_var) {
+                                    stack.pop();
+                                }
+                            }
+                            if let Some(var) = assigned_name(&stmt[..call]) {
+                                if !nodrop_bindings.contains(var) {
+                                    wild_outstanding
+                                        .entry(var.to_owned())
+                                        .or_default()
+                                        .push(call_line);
+                                }
                             }
                         }
                         "dalloc" => {
-                            if let Some(var) = first_name_after(&nt[call + 2..]) {
+                            if let Some(var) = first_name_after(&stmt[call + 2..]) {
                                 if let Some(stack) = wild_outstanding.get_mut(var) {
                                     stack.pop();
                                 }
                             }
                         }
                         "wildx_alloc" => {
-                            if let Some(var) = assigned_name(&nt[..call]) {
+                            if let Some(var) = assigned_name(&stmt[..call]) {
                                 wildx_states.insert(var.to_owned(), "ALLOCATED_RW");
                             }
                         }
                         "wildx_seal" | "wildx_write" | "wildx_call" | "wildx_free" => {
-                            let Some(var) = first_name_after(&nt[call + 2..]) else {
+                            let Some(var) = first_name_after(&stmt[call + 2..]) else {
                                 continue;
                             };
                             let state = wildx_states.get(var).copied();
-                            let violation = match (nt[call].text, state) {
+                            let violation = match (stmt[call].text, state) {
                                 (_, Some("FREED")) => Some((
                                     "NITPICK-WILDX-003",
                                     format!("use-after-free on `wildx` buffer `{var}`"),
@@ -366,13 +697,11 @@ impl BorrowModelPort for BorrowAnalyzer {
                                     severity: "error".to_owned(),
                                     message,
                                     rel_path: rel_path.to_owned(),
-                                    range: line_range(line_no),
+                                    range: stmt_range,
                                 });
                             }
-                            // A freed buffer stays freed; later calls are
-                            // violations, not state changes.
                             if state != Some("FREED") {
-                                match nt[call].text {
+                                match stmt[call].text {
                                     "wildx_seal" => {
                                         wildx_states.insert(var.to_owned(), "SEALED_RX");
                                     }
@@ -387,26 +716,52 @@ impl BorrowModelPort for BorrowAnalyzer {
                     }
                 }
 
-                let closes = nt.iter().filter(|t| t.kind == SyntaxKind::RBrace).count();
-                if closes > 0 {
-                    brace_depth = brace_depth.saturating_sub(closes);
-                    if brace_depth == 0 {
-                        block_end_line = line_no;
-                    }
-                    // Claims opened in a block that just closed end here,
-                    // and stop conflicting with later statements.
-                    let mut still_open = Vec::new();
-                    for (claim_idx, claim_depth) in open_claims.drain(..) {
-                        if claim_depth > brace_depth {
-                            if let Some(claim) = claims.get_mut(claim_idx) {
-                                claim.lexical_end_line = line_no;
-                            }
-                            open_mut_claims.retain(|_, (idx, _)| *idx != claim_idx);
+                // Direct indexed (`code[i] = ...`) or dereferenced (`<-code = ...`)
+                // writes to a `wildx` buffer after seal or free.
+                if !wildx_states.is_empty() {
+                    if let Some(eq_idx) = stmt.iter().position(|t| is_assign_op(t.kind)) {
+                        let lhs = &stmt[..eq_idx];
+                        let direct_target = if lhs.first().is_some_and(|t| {
+                            t.kind == SyntaxKind::Ident
+                                && lhs.get(1).is_some_and(|n| n.kind == SyntaxKind::LBracket)
+                        }) {
+                            Some(lhs[0].text)
+                        } else if lhs.first().is_some_and(|t| t.kind == SyntaxKind::DerefOp) {
+                            lhs[1..]
+                                .iter()
+                                .find(|t| t.kind == SyntaxKind::Ident)
+                                .map(|t| t.text)
                         } else {
-                            still_open.push((claim_idx, claim_depth));
+                            None
+                        };
+                        if let Some(var) = direct_target {
+                            let violation = match wildx_states.get(var).copied() {
+                                Some("SEALED_RX") => Some((
+                                    "NITPICK-WILDX-001",
+                                    format!("write-after-seal on `wildx` buffer `{var}`"),
+                                )),
+                                Some("FREED") => Some((
+                                    "NITPICK-WILDX-003",
+                                    format!("use-after-free on `wildx` buffer `{var}`"),
+                                )),
+                                _ => None,
+                            };
+                            if let Some((code, message)) = violation {
+                                wildx_violations.push(CompilerDiagnostic {
+                                    code: code.to_owned(),
+                                    severity: "error".to_owned(),
+                                    message,
+                                    rel_path: rel_path.to_owned(),
+                                    range: stmt_range,
+                                });
+                            }
                         }
                     }
-                    open_claims = still_open;
+                }
+
+                // Trailing `{` opens a nested block for subsequent statements.
+                if last_tok.kind == SyntaxKind::LBrace {
+                    brace_depth += 1;
                 }
             }
         }
@@ -599,6 +954,77 @@ mod tests {
         )?;
         let names: Vec<&str> = model.bindings.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["mine"]);
+        Ok(())
+    }
+
+    #[test]
+    fn borrows_fixture_has_no_false_positive_borrow_011() -> ProtoResult<()> {
+        let fixtures = load_golden_fixtures()?;
+        let b05 = fixtures
+            .iter()
+            .find(|f| f.name == "05_borrows.npk")
+            .ok_or_else(|| nitpick_proto::error::NitpickProtoError::StorageOrIo {
+                detail: "missing 05_borrows.npk".to_owned(),
+            })?;
+        let analyzer = BorrowAnalyzer::with_source(&b05.content);
+        for func in analyzer.function_names() {
+            let model =
+                analyzer.compute_borrow_swimlanes(&empty_bundle(), "05_borrows.npk", &func)?;
+            assert!(
+                model
+                    .escape_violations
+                    .iter()
+                    .all(|d| d.code != "BORROW-011"),
+                "unexpected BORROW-011 in {func}: {:?}",
+                model.escape_violations
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrow_013_skips_field_names_and_wild_supports_ralloc_move_nodrop() -> ProtoResult<()> {
+        let src = "func:main = int32() {\n    int32:buf = 1i32;\n    int32->:w = $$m buf;\n    int32:x = other.buf;\n    Cfg:c = Cfg{ buf: 2i32 };\n    discard(w);\n    discard(x);\n    discard(c);\n    wild int8->:p = alloc(16i64);\n    p = ralloc(p, 32i64);\n    sink(move(p));\n    nodrop wild int8->:nd = alloc(8i64);\n    discard(nd);\n    pass 0i32;\n};\n";
+        let m = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+            &empty_bundle(),
+            "a.npk",
+            "main",
+        )?;
+        assert!(
+            m.escape_violations.iter().all(|d| d.code != "BORROW-013"),
+            "field accesses/labels must not trigger BORROW-013: {:?}",
+            m.escape_violations
+        );
+        assert!(
+            m.wild_unpaired_alloc_lines.is_empty(),
+            "ralloc + move(p) and nodrop must not leak: {:?}",
+            m.wild_unpaired_alloc_lines
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wildx_direct_indexed_and_deref_writes_after_seal_or_free_are_flagged() -> ProtoResult<()> {
+        let src = "func:main = int32() {\n    wildx uint8->:code = wildx_alloc(64i64);\n    wildx_seal(code);\n    code[0i32] = 90hexu8;\n    wildx_free(code);\n    <-code = 0i8;\n    pass 0i32;\n};\n";
+        let m = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+            &empty_bundle(),
+            "wx_direct.npk",
+            "main",
+        )?;
+        assert!(
+            m.wildx_violations
+                .iter()
+                .any(|d| d.code == "NITPICK-WILDX-001"),
+            "expected write-after-seal on code[0]: {:?}",
+            m.wildx_violations
+        );
+        assert!(
+            m.wildx_violations
+                .iter()
+                .any(|d| d.code == "NITPICK-WILDX-003"),
+            "expected use-after-free on <-code: {:?}",
+            m.wildx_violations
+        );
         Ok(())
     }
 }

@@ -34,7 +34,7 @@ fn main() -> ExitCode {
         eprintln!("npkdb: {note}");
     }
     match args[0].as_str() {
-        "--version" => {
+        "--version" | "-V" => {
             println!("npkdb {VERSION}");
             ExitCode::SUCCESS
         }
@@ -70,7 +70,10 @@ fn main() -> ExitCode {
                 eprintln!("usage: npkdb --format-value <hex> <type>");
                 return ExitCode::from(2);
             };
-            let digits = hex_val.trim_start_matches("0x");
+            let digits = hex_val
+                .strip_prefix("0x")
+                .or_else(|| hex_val.strip_prefix("0X"))
+                .unwrap_or(hex_val);
             if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit() || c == '_') {
                 eprintln!("`{hex_val}` is not a hexadecimal value");
                 return ExitCode::from(2);
@@ -89,7 +92,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
-            let as_json = args[2.min(split)..split].iter().any(|a| a == "--json");
+            let mut as_json = false;
+            for flag in &args[2.min(split)..split] {
+                if flag == "--json" {
+                    as_json = true;
+                } else {
+                    eprintln!("unknown --trap option: {flag}");
+                    return ExitCode::from(2);
+                }
+            }
             let program_args = args.get(split + 1..).unwrap_or(&[]);
             let report = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

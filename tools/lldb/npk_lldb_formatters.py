@@ -22,47 +22,152 @@ def format_balanced_ternary(signed_val: int) -> str:
             rem = -1
             n += 1
         digits.append("1" if rem == 1 else ("T" if rem == -1 else "0"))
-    return f"{''.join(reversed(digits))}tri ({signed_val})"
+    body = "".join(reversed(digits))
+    if body.startswith("T"):
+        body = "0" + body
+    return f"{body}tri ({signed_val})"
+
+
+def format_balanced_nonary(signed_val: int) -> str:
+    if signed_val == 0:
+        return "0non (0)"
+    n = signed_val
+    digits: list[str] = []
+    neg_map = {-1: "A", -2: "B", -3: "C", -4: "D"}
+    while n != 0:
+        rem = n % 9
+        n //= 9
+        if rem > 4:
+            rem -= 9
+            n += 1
+        digits.append(str(rem) if rem >= 0 else neg_map[rem])
+    body = "".join(reversed(digits))
+    if body[0] in "ABCD":
+        body = "0" + body
+    return f"{body}non ({signed_val})"
+
+
+def _is_valid(obj: object) -> bool:
+    if obj is None:
+        return False
+    check = getattr(obj, "IsValid", None)
+    if callable(check):
+        return bool(check())
+    return True
+
+
+def _child(valobj: object, name: str) -> object | None:
+    getter = getattr(valobj, "GetChildMemberWithName", None)
+    if not callable(getter):
+        return None
+    child = getter(name)
+    return child if _is_valid(child) else None
 
 
 def npk_result_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
-    is_err = valobj.GetChildMemberWithName("is_error").GetValueAsUnsigned(0)  # type: ignore[attr-defined]
+    err_flag = _child(valobj, "is_error")
+    if err_flag is None:
+        return "Result(<unavailable>)"
+    is_err = err_flag.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
     if is_err != 0:
-        err_code = valobj.GetChildMemberWithName("err").GetValueAsSigned(0)  # type: ignore[attr-defined]
-        return f"fail(err_hash=0x{err_code & 0xFFFFFFFFFFFFFFFF:016x})"
-    val_child = valobj.GetChildMemberWithName("value")  # type: ignore[attr-defined]
-    return f"pass({val_child.GetSummary() or val_child.GetValue()})"
+        err_child = _child(valobj, "err")
+        err_code = err_child.GetValueAsSigned(0) if err_child is not None else 0  # type: ignore[attr-defined]
+        return f"fail(err_hash=0{err_code & 0xFFFFFFFFFFFFFFFF:016X}hex)"
+    val_child = _child(valobj, "value")
+    if val_child is None:
+        return "pass(<void>)"
+    summary = val_child.GetSummary() or val_child.GetValue()  # type: ignore[attr-defined]
+    if summary is None:
+        return "pass(<unavailable>)"
+    return f"pass({summary})"
 
 
 def npk_handle_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
-    idx = valobj.GetChildMemberWithName("index").GetValueAsUnsigned(0)  # type: ignore[attr-defined]
-    gen = valobj.GetChildMemberWithName("generation").GetValueAsUnsigned(0)  # type: ignore[attr-defined]
+    idx_child = _child(valobj, "index")
+    gen_child = _child(valobj, "generation")
+    if idx_child is None or gen_child is None:
+        return "Handle(<unavailable>)"
+    idx = idx_child.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
+    gen = gen_child.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
     return f"Handle(slot={idx}, gen={gen})"
 
 
 def npk_tryte_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
+    if not _is_valid(valobj):
+        return "<unavailable>"
     return format_balanced_ternary(valobj.GetValueAsSigned(0))  # type: ignore[attr-defined]
+
+
+def npk_nyte_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
+    if not _is_valid(valobj):
+        return "<unavailable>"
+    return format_balanced_nonary(valobj.GetValueAsSigned(0))  # type: ignore[attr-defined]
+
+
+def npk_string_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
+    len_child = _child(valobj, "len")
+    data_child = _child(valobj, "data") or _child(valobj, "ptr")
+    if len_child is None:
+        return "string(<unavailable>)"
+    length = len_child.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
+    preview = data_child.GetSummary() if data_child is not None else None  # type: ignore[attr-defined]
+    if preview:
+        return f"string(len={length}, {preview})"
+    return f"string(len={length})"
+
+
+def npk_list_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
+    len_child = _child(valobj, "len")
+    cap_child = _child(valobj, "cap")
+    if len_child is None:
+        return "List(<unavailable>)"
+    length = len_child.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
+    if cap_child is not None:
+        cap = cap_child.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
+        return f"List(len={length}, cap={cap})"
+    return f"List(len={length})"
 
 
 def __lldb_init_module(debugger: object, _internal_dict: dict[str, object]) -> None:
     debugger.HandleCommand(  # type: ignore[attr-defined]
-        'type summary add -x "^npk::Result<.*>$" -F npk_lldb_formatters.npk_result_summary -w nitpick'
+        'type summary add -p -r -x "^npk::Result<.*>$" -F npk_lldb_formatters.npk_result_summary -w nitpick'
     )
     debugger.HandleCommand(  # type: ignore[attr-defined]
-        'type summary add -x "^npk::(Compact)?Handle<.*>$" -F npk_lldb_formatters.npk_handle_summary -w nitpick'
+        'type summary add -p -r -x "^npk::(Compact)?Handle<.*>$" -F npk_lldb_formatters.npk_handle_summary -w nitpick'
     )
     debugger.HandleCommand(  # type: ignore[attr-defined]
-        'type summary add -x "^npk::(Trit|Tryte|Nit|Nyte)$" -F npk_lldb_formatters.npk_tryte_summary -w nitpick'
+        'type summary add -p -r -x "^npk::(Trit|Tryte)$" -F npk_lldb_formatters.npk_tryte_summary -w nitpick'
+    )
+    debugger.HandleCommand(  # type: ignore[attr-defined]
+        'type summary add -p -r -x "^npk::(Nit|Nyte)$" -F npk_lldb_formatters.npk_nyte_summary -w nitpick'
+    )
+    debugger.HandleCommand(  # type: ignore[attr-defined]
+        'type summary add -p -r -x "^npk::String$" -F npk_lldb_formatters.npk_string_summary -w nitpick'
+    )
+    debugger.HandleCommand(  # type: ignore[attr-defined]
+        'type summary add -p -r -x "^npk::List<.*>$" -F npk_lldb_formatters.npk_list_summary -w nitpick'
     )
     debugger.HandleCommand("type category enable nitpick")  # type: ignore[attr-defined]
 
 
 def _self_test() -> int:
     class _FakeChild:
-        def __init__(self, u: int = 0, s: int = 0, summary: str = "") -> None:
+        def __init__(
+            self,
+            u: int = 0,
+            s: int = 0,
+            summary: str | None = "",
+            value: str | None = None,
+            valid: bool = True,
+        ) -> None:
             self._u = u
             self._s = s
             self._summary = summary
+            self._value = value
+            self._valid = valid
+
+        def IsValid(self) -> bool:
+            return self._valid
 
         def GetValueAsUnsigned(self, _d: int = 0) -> int:
             return self._u
@@ -70,30 +175,65 @@ def _self_test() -> int:
         def GetValueAsSigned(self, _d: int = 0) -> int:
             return self._s
 
-        def GetSummary(self) -> str:
+        def GetSummary(self) -> str | None:
             return self._summary
 
-        def GetValue(self) -> str:
-            return str(self._s)
+        def GetValue(self) -> str | None:
+            if self._value is not None:
+                return self._value
+            return str(self._s) if self._valid else None
 
     class _FakeObj:
-        def __init__(self, fields: dict[str, _FakeChild], s: int = 0) -> None:
+        def __init__(self, fields: dict[str, _FakeChild], s: int = 0, valid: bool = True) -> None:
             self._fields = fields
             self._s = s
+            self._valid = valid
+
+        def IsValid(self) -> bool:
+            return self._valid
 
         def GetChildMemberWithName(self, name: str) -> _FakeChild:
-            return self._fields[name]
+            return self._fields.get(name, _FakeChild(valid=False))
 
         def GetValueAsSigned(self, _d: int = 0) -> int:
             return self._s
 
     assert format_balanced_ternary(0) == "0tri (0)"
     assert format_balanced_ternary(5) == "1TTtri (5)"
-    assert format_balanced_ternary(-6) == "T10tri (-6)"
-    assert npk_result_summary(_FakeObj({"is_error": _FakeChild(u=0), "value": _FakeChild(s=42)}), {}) == "pass(42)"
-    assert npk_result_summary(_FakeObj({"is_error": _FakeChild(u=1), "err": _FakeChild(s=0x1234)}), {}) == "fail(err_hash=0x0000000000001234)"
-    assert npk_handle_summary(_FakeObj({"index": _FakeChild(u=3), "generation": _FakeChild(u=7)}), {}) == "Handle(slot=3, gen=7)"
+    assert format_balanced_ternary(-6) == "0T10tri (-6)"
+    assert format_balanced_nonary(0) == "0non (0)"
+    assert format_balanced_nonary(5) == "1Dnon (5)"
+    assert format_balanced_nonary(-2) == "0Bnon (-2)"
+    assert format_balanced_nonary(-10) == "0AAnon (-10)"
+    assert (
+        npk_result_summary(_FakeObj({"is_error": _FakeChild(u=0), "value": _FakeChild(s=42)}), {})
+        == "pass(42)"
+    )
+    assert (
+        npk_result_summary(
+            _FakeObj({"is_error": _FakeChild(u=0), "value": _FakeChild(summary=None, value=None, valid=False)}),
+            {},
+        )
+        == "pass(<void>)"
+    )
+    assert (
+        npk_result_summary(_FakeObj({"is_error": _FakeChild(u=1), "err": _FakeChild(s=0x1234)}), {})
+        == "fail(err_hash=00000000000001234hex)"
+    )
+    assert (
+        npk_handle_summary(_FakeObj({"index": _FakeChild(u=3), "generation": _FakeChild(u=7)}), {})
+        == "Handle(slot=3, gen=7)"
+    )
     assert npk_tryte_summary(_FakeObj({}, s=5), {}) == "1TTtri (5)"
+    assert npk_nyte_summary(_FakeObj({}, s=-2), {}) == "0Bnon (-2)"
+    assert (
+        npk_string_summary(_FakeObj({"len": _FakeChild(u=5), "data": _FakeChild(summary='"hello"')}), {})
+        == 'string(len=5, "hello")'
+    )
+    assert (
+        npk_list_summary(_FakeObj({"len": _FakeChild(u=3), "cap": _FakeChild(u=8)}), {})
+        == "List(len=3, cap=8)"
+    )
     print("OK: npk_lldb_formatters.py self-test passed")
     return 0
 

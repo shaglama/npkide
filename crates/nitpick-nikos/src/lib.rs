@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{CompilerDiagnostic, LineColRange, NikosSarifReport};
@@ -29,46 +30,64 @@ pub fn parse_sarif_report(sarif_json: &str, domain: &str) -> NikosSarifReport {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let (rel_path, line, col) = res
+                        let severity = match res.get("level").and_then(Value::as_str) {
+                            Some("error") => "error",
+                            Some("note") => "info",
+                            _ => "warning",
+                        }
+                        .to_owned();
+                        let (rel_path, start_line, start_col, end_line, end_col) = res
                             .get("locations")
                             .and_then(Value::as_array)
                             .and_then(|a| a.first())
                             .and_then(|l| l.get("physicalLocation"))
                             .map(|pl| {
-                                let uri = pl
+                                let raw_uri = pl
                                     .get("artifactLocation")
                                     .and_then(|a| a.get("uri"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("")
+                                    .unwrap_or("");
+                                let uri = raw_uri
+                                    .strip_prefix("file://")
+                                    .unwrap_or(raw_uri)
                                     .to_owned();
-                                let ln = pl
-                                    .get("region")
+                                let region = pl.get("region");
+                                let ln = region
                                     .and_then(|r| r.get("startLine"))
                                     .and_then(Value::as_u64)
                                     .and_then(|v| u32::try_from(v).ok())
                                     .unwrap_or(0);
-                                let cl = pl
-                                    .get("region")
+                                let cl = region
                                     .and_then(|r| r.get("startColumn"))
                                     .and_then(Value::as_u64)
                                     .and_then(|v| u32::try_from(v).ok())
                                     .unwrap_or(1);
+                                let eln = region
+                                    .and_then(|r| r.get("endLine"))
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .unwrap_or(ln);
+                                let ecl = region
+                                    .and_then(|r| r.get("endColumn"))
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .unwrap_or_else(|| cl.saturating_add(1));
                                 if ln > 0 {
                                     debug_info_present = true;
                                 }
-                                (uri, ln.max(1), cl)
+                                (uri, ln.max(1), cl.max(1), eln.max(ln.max(1)), ecl.max(1))
                             })
-                            .unwrap_or_else(|| (String::new(), 1, 1));
+                            .unwrap_or_else(|| (String::new(), 1, 1, 1, 2));
                         findings.push(CompilerDiagnostic {
                             code: format!("NIKOS-{rule_id}"),
-                            severity: "warning".to_owned(),
+                            severity,
                             message,
                             rel_path,
                             range: LineColRange {
-                                start_line: line,
-                                start_col: col,
-                                end_line: line,
-                                end_col: col.saturating_add(1),
+                                start_line,
+                                start_col,
+                                end_line,
+                                end_col,
                             },
                         });
                     }
@@ -101,9 +120,13 @@ impl NikosAnalyzerPort for NikosAnalyzerService {
         domain: &str,
         _checkers: &[String],
     ) -> ProtoResult<NikosSarifReport> {
-        let probe = Command::new("ikos-analyzer").arg("--version").output();
+        let probe = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| Command::new("ikos-analyzer").arg("--version").output()),
+        )
+        .await;
         match probe {
-            Ok(out) if out.status.success() => Ok(NikosSarifReport {
+            Ok(Ok(Ok(out))) if out.status.success() => Ok(NikosSarifReport {
                 domain: domain.to_owned(),
                 debug_info_present: false,
                 findings: vec![CompilerDiagnostic {
@@ -122,7 +145,7 @@ impl NikosAnalyzerPort for NikosAnalyzerService {
                 }],
                 line_invariants: BTreeMap::new(),
             }),
-            Ok(out) => {
+            Ok(Ok(Ok(out))) => {
                 let err_line = String::from_utf8_lossy(&out.stderr)
                     .lines()
                     .next()
@@ -146,13 +169,47 @@ impl NikosAnalyzerPort for NikosAnalyzerService {
                     line_invariants: BTreeMap::new(),
                 })
             }
-            Err(err) => Ok(NikosSarifReport {
+            Ok(Ok(Err(err))) => Ok(NikosSarifReport {
                 domain: domain.to_owned(),
                 debug_info_present: false,
                 findings: vec![CompilerDiagnostic {
                     code: "NITPICK-NIKOS-ENV".to_owned(),
                     severity: "info".to_owned(),
                     message: format!("ikos-analyzer not found on PATH: {err}"),
+                    rel_path: emitted_ll_path.to_owned(),
+                    range: LineColRange {
+                        start_line: 1,
+                        start_col: 1,
+                        end_line: 1,
+                        end_col: 1,
+                    },
+                }],
+                line_invariants: BTreeMap::new(),
+            }),
+            Ok(Err(join_err)) => Ok(NikosSarifReport {
+                domain: domain.to_owned(),
+                debug_info_present: false,
+                findings: vec![CompilerDiagnostic {
+                    code: "NITPICK-NIKOS-ENV".to_owned(),
+                    severity: "warning".to_owned(),
+                    message: format!("ikos-analyzer probe task failed: {join_err}"),
+                    rel_path: emitted_ll_path.to_owned(),
+                    range: LineColRange {
+                        start_line: 1,
+                        start_col: 1,
+                        end_line: 1,
+                        end_col: 1,
+                    },
+                }],
+                line_invariants: BTreeMap::new(),
+            }),
+            Err(_) => Ok(NikosSarifReport {
+                domain: domain.to_owned(),
+                debug_info_present: false,
+                findings: vec![CompilerDiagnostic {
+                    code: "NITPICK-NIKOS-ENV".to_owned(),
+                    severity: "warning".to_owned(),
+                    message: "ikos-analyzer --version timed out after 5s".to_owned(),
                     rel_path: emitted_ll_path.to_owned(),
                     range: LineColRange {
                         start_line: 1,

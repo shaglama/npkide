@@ -37,36 +37,51 @@ impl OutboundHarnessService {
     }
 
     async fn http_get_local(&self, path: &str) -> ProtoResult<String> {
-        let mut stream = tokio::time::timeout(
-            Duration::from_millis(800),
-            TcpStream::connect(&self.ollama_addr),
-        )
-        .await
-        .map_err(|_| NitpickProtoError::OracleExecFailed {
-            detail: "ollama connect timeout".to_owned(),
-        })?
-        .map_err(|e| NitpickProtoError::OracleExecFailed {
-            detail: format!("ollama unreachable: {e}"),
-        })?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.ollama_addr
-        );
-        stream.write_all(req.as_bytes()).await.map_err(|e| {
-            NitpickProtoError::OracleExecFailed {
-                detail: e.to_string(),
-            }
-        })?;
-        let mut buf = Vec::new();
-        stream
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: e.to_string(),
+        const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+        let run = async {
+            let mut stream = TcpStream::connect(&self.ollama_addr).await.map_err(|e| {
+                NitpickProtoError::OracleExecFailed {
+                    detail: format!("ollama unreachable: {e}"),
+                }
             })?;
-        let raw = String::from_utf8_lossy(&buf);
-        let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-        Ok(body.to_owned())
+            // HTTP/1.0 avoids chunked transfer encoding on simple local endpoints.
+            let req = format!(
+                "GET {path} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                self.ollama_addr
+            );
+            stream.write_all(req.as_bytes()).await.map_err(|e| {
+                NitpickProtoError::OracleExecFailed {
+                    detail: e.to_string(),
+                }
+            })?;
+            let mut buf = Vec::new();
+            stream
+                .take(MAX_BODY_BYTES)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| NitpickProtoError::OracleExecFailed {
+                    detail: e.to_string(),
+                })?;
+            let raw = String::from_utf8_lossy(&buf);
+            let status = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if status != 200 {
+                return Err(NitpickProtoError::OracleExecFailed {
+                    detail: format!("ollama HTTP status {status}"),
+                });
+            }
+            let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            Ok(body.to_owned())
+        };
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .map_err(|_| NitpickProtoError::OracleExecFailed {
+                detail: "ollama request timeout".to_owned(),
+            })?
     }
 }
 
@@ -87,16 +102,14 @@ impl OutboundHarnessPort for OutboundHarnessService {
                 })?;
             guard.record_spend(estimated_usd)?;
         }
-        let redacted_last = req
+        let redacted_chars: usize = req
             .prompt_messages
-            .last()
-            .map(|(_, m)| redact_secrets(m))
-            .unwrap_or_default();
+            .iter()
+            .map(|(_, m)| redact_secrets(m).len())
+            .sum();
         Ok(format!(
             "[{} / {}] ready for turn ({} chars redacted-checked)",
-            req.profile_id,
-            req.model_id,
-            redacted_last.len()
+            req.profile_id, req.model_id, redacted_chars
         ))
     }
 
@@ -136,5 +149,25 @@ mod tests {
         assert!(!cleaned.contains("sk-1234"));
         assert!(!cleaned.contains("xai-abc"));
         assert!(cleaned.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redactor_respects_word_boundaries_and_breaker_rejects_invalid_spend() {
+        // Word-boundary safety: `task-1234567890` is NOT an `sk-` key, while
+        // quoted/delimited secrets are all redacted cleanly without cursor drift.
+        let input =
+            r#"task-1234567890 "sk-abcdef123456", (AIzaSySecretToken999), ghp_1234567890abcdef;"#;
+        let out = redact_secrets(input);
+        assert!(out.contains("task-1234567890"), "{out}");
+        assert!(!out.contains("sk-abcdef"), "{out}");
+        assert!(!out.contains("AIzaSy"), "{out}");
+        assert!(!out.contains("ghp_1234"), "{out}");
+        assert_eq!(out.matches("[REDACTED]").count(), 3, "{out}");
+
+        let mut b = SpendCircuitBreaker::new(5.0, 2);
+        assert!(b.record_spend(-0.1).is_err());
+        assert!(b.record_spend(f64::NAN).is_err());
+        assert!(b.record_spend(f64::INFINITY).is_err());
+        assert_eq!(b.spent_usd(), 0.0);
     }
 }

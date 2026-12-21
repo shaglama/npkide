@@ -432,6 +432,8 @@ export interface TrapReport {
     readonly function: string;
     readonly module: string | null;
     readonly declaredAtLine: number | null;
+    readonly declaredInFile?: string | null;
+    readonly moduleLine?: number | null;
   }[];
 }
 

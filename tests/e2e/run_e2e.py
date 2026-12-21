@@ -52,9 +52,13 @@ def check_transports() -> None:
     """MCP settings apply at startup, independently of serving the editor."""
     for setting, serve_ui in (("enabled=false", True), ("transport='uds_only'", True),
                               ("transport='uds_only'", False)):
-        with tempfile.TemporaryDirectory(prefix="anvil-transports-") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="anvil-transports-") as td,
+            tempfile.TemporaryDirectory(prefix="npk-rt-") as rt_td,
+        ):
             root = Path(td)
-            env = {**os.environ, "XDG_RUNTIME_DIR": td, "XDG_CONFIG_HOME": td}
+            rt_root = Path(rt_td)
+            env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": td}
             cfg = root / ".nitpick" / "ide.toml"
             cfg.parent.mkdir()
             cfg.write_text(f"[mcp_server]\n{setting}\n")
@@ -74,7 +78,7 @@ def check_transports() -> None:
                     else:
                         assert "http://" not in line
                     if setting == "enabled=false":
-                        assert not pointer.exists() and not (root / "nitpick").exists()
+                        assert not pointer.exists() and not (rt_root / "nitpick").exists()
                         disabled = subprocess.run([NITPICKD, "--mcp", "--workspace", root],
                                                   env=env, timeout=10, capture_output=True)
                         assert disabled.returncode and b"disabled" in disabled.stderr
@@ -107,8 +111,12 @@ def main() -> None:
     assert NITPICKD.is_file(), f"missing {NITPICKD}"
     assert (UI_DIST / "index.html").is_file(), f"missing {UI_DIST / 'index.html'}"
 
-    with tempfile.TemporaryDirectory(prefix="npkide-e2e-", dir=REPO_ROOT / "target") as td:
+    with (
+        tempfile.TemporaryDirectory(prefix="npkide-e2e-", dir=REPO_ROOT / "target") as td,
+        tempfile.TemporaryDirectory(prefix="npk-rt-") as rt_td,
+    ):
         ws = Path(td)
+        rt_root = Path(rt_td)
         hello_file = ws / "hello.npk"
         hello_text = HELLO_SRC.read_text(encoding="utf-8")
         hello_file.write_text(hello_text, encoding="utf-8")
@@ -124,7 +132,7 @@ def main() -> None:
                 "--ui-dist",
                 str(UI_DIST),
             ],
-            env={**os.environ, "XDG_RUNTIME_DIR": str(ws), "XDG_CONFIG_HOME": str(ws)},
+            env={**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(ws)},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -244,7 +252,7 @@ def main() -> None:
                     arms = report["failsafe"]["requiredArms"]
                     assert any(a["errorId"].endswith("EBadInput") for a in arms), arms
 
-            # 3. Formatter
+            # 3. Formatter + new static workbench APIs (borrows, limits/eval, proof/repro, empty chat 400)
             st, fmt_txt = http_req(
                 f"{base_url}/api/workbench/format",
                 method="POST",
@@ -252,6 +260,55 @@ def main() -> None:
             )
             assert st == 200
             assert "int32:x = 1i32 + 2i32;" in json.loads(fmt_txt)["formattedText"]
+
+            st, bor_txt = http_req(
+                f"{base_url}/api/workbench/borrows",
+                method="POST",
+                body={"relPath": "hello.npk", "content": hello_text, "fnName": "main"},
+            )
+            bor_json = json.loads(bor_txt)
+            assert st == 200 and bor_json["borrows"]["fnName"] == "main" and "main" in bor_json["functions"]
+
+            rules_src = (
+                "Rules<int32>:r_sub = { $ >= 1i32, $ <= 10i32 };\n"
+                "Rules<int32>:r_sup = { $ >= 0i32, $ <= 10i32, $ != 5i32 };\n"
+            )
+            st, lim_txt = http_req(
+                f"{base_url}/api/workbench/limits/eval",
+                method="POST",
+                body={
+                    "content": rules_src,
+                    "ruleName": "r_sub",
+                    "samples": ["5i32", "0i32"],
+                    "subRule": "r_sub",
+                    "superRule": "r_sup",
+                },
+            )
+            lim_json = json.loads(lim_txt)
+            assert st == 200 and lim_json["subsumption"]["subsumed"] is False
+            assert lim_json["subsumption"]["counterexample"] == "5i32"
+
+            st, repro_txt = http_req(
+                f"{base_url}/api/workbench/proof/repro",
+                method="POST",
+                body={
+                    "obligationId": "0001_1",
+                    "symbol": "@main",
+                    "kind": "div-zero",
+                    "line": 5,
+                    "relPath": "hello.npk",
+                    "counterexample": {"divisor": "0"},
+                },
+            )
+            repro_json = json.loads(repro_txt)
+            assert st == 200 and "func:failsafe" in repro_json["code"]
+
+            st, _ = http_req(
+                f"{base_url}/api/workbench/chat",
+                method="POST",
+                body={"threadId": "default", "markdown": "   "},
+            )
+            assert st == 400, f"expected 400 for empty chat message, got {st}"
 
             if have_npkc:
                 # 4. Real npkc shadow analysis (clean + unsaved LEX-003 overlay without mutating disk)
@@ -360,6 +417,14 @@ def main() -> None:
                 assert [(f["function"], f["declaredAtLine"]) for f in report["frames"]] == [
                     ("third", 3), ("second", 7), ("main", 12)
                 ], report
+                # Passing program args ["one"] exercises trapdemo's clean exit 101.
+                st, clean_resp = http_req(f"{base_url}/api/workbench/trap", "POST", {
+                    "relPath": "trapdemo.npk",
+                    "expectedBaseSha256": hashlib.sha256(src.read_bytes()).hexdigest(),
+                    "args": ["one"],
+                })
+                clean_rep = json.loads(clean_resp)
+                assert st == 200 and not clean_rep["trapped"] and clean_rep["exitStatus"] == 101, clean_rep
             else:
                 skipped.append("trap backtrace (no compiler, runtime, LLVM or LLDB)")
 
@@ -544,6 +609,11 @@ def main() -> None:
             assert "`hello.npk`" in prompt and "nitpick.graph.failsafe" in prompt
             resources = mcp("resources/list", {})["resources"]
             assert len(resources) == 6 and all(r["description"] for r in resources)
+            templates = mcp("resources/templates/list", {})
+            assert any(
+                t.get("uriTemplate") == "nitpick://docs/spec/{slug}"
+                for t in templates.get("resourceTemplates", [])
+            ), templates
 
             # The reference: a result's section comes back whole, by id or as a page.
             hit = call("nitpick.docs.lookup", {"query": "D-142 npk_trap route"})[0]
@@ -593,7 +663,7 @@ def main() -> None:
             proc.terminate()
             assert proc.wait(timeout=10) == 0, proc.returncode
             assert not (ws / ".nitpick" / "mcp-endpoint.json").exists()
-            assert not list((ws / "nitpick").glob("ide-session*.json")), list((ws / "nitpick").iterdir())
+            assert not list((rt_root / "nitpick").glob("ide-session*.json")), list((rt_root / "nitpick").iterdir())
             assert not token_file.exists()
             print("Workbench, docs, MCP, chat and proposal checks passed")
             for what in skipped:

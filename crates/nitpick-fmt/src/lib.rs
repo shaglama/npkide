@@ -82,6 +82,17 @@ fn is_binary_op_kind(kind: SyntaxKind) -> bool {
             | SyntaxKind::AmpEq
             | SyntaxKind::PipeEq
             | SyntaxKind::CaretEq
+            | SyntaxKind::PlusPercentEq
+            | SyntaxKind::MinusPercentEq
+            | SyntaxKind::StarPercentEq
+            | SyntaxKind::PlusPercent
+            | SyntaxKind::MinusPercent
+            | SyntaxKind::StarPercent
+            | SyntaxKind::Spaceship
+            | SyntaxKind::Coalesce
+            | SyntaxKind::CoalesceTrap
+            | SyntaxKind::PipeRight
+            | SyntaxKind::PipeLeft
             | SyntaxKind::TrapUnwrap
             | SyntaxKind::DefaultUnwrap
             | SyntaxKind::CastWide
@@ -145,7 +156,8 @@ fn is_space_after_kw(text: &str) -> bool {
             | "on"
             | "assoc"
             | "macro"
-            | "const"
+            | "fails"
+            | "end"
             | "gives"
             | "then"
             | "fall"
@@ -228,6 +240,17 @@ fn is_unary_context(prev: Option<&LexToken<'_>>) -> bool {
                     | SyntaxKind::StarEq
                     | SyntaxKind::SlashEq
                     | SyntaxKind::PercentEq
+                    | SyntaxKind::PlusPercentEq
+                    | SyntaxKind::MinusPercentEq
+                    | SyntaxKind::StarPercentEq
+                    | SyntaxKind::PlusPercent
+                    | SyntaxKind::MinusPercent
+                    | SyntaxKind::StarPercent
+                    | SyntaxKind::Spaceship
+                    | SyntaxKind::Coalesce
+                    | SyntaxKind::CoalesceTrap
+                    | SyntaxKind::PipeRight
+                    | SyntaxKind::PipeLeft
                     | SyntaxKind::Shl
                     | SyntaxKind::Shr
                     | SyntaxKind::Pipe
@@ -240,6 +263,8 @@ fn is_unary_context(prev: Option<&LexToken<'_>>) -> bool {
                     | SyntaxKind::Question
                     | SyntaxKind::DotDot
                     | SyntaxKind::DotDotDot
+                    | SyntaxKind::DotDotStar
+                    | SyntaxKind::DotDotCaret
             ) || (p.kind == SyntaxKind::Keyword
                 && (is_space_after_kw(p.text) || is_value_kw(p.text)))
         }
@@ -513,12 +538,12 @@ fn needs_space_between(
     if matches!(prev.kind, K::Comma | K::Semi) {
         return true;
     }
-    // Member access is flush. A range or spread (`0i64...n`, `..*rest`) keeps
+    // Member access (`a.b`, `a?.b`) is flush. A range or spread (`0i64...n`, `..*rest`) keeps
     // the author's spacing.
-    if prev.kind == K::Dot {
+    if matches!(prev.kind, K::Dot | K::QuestionDot) {
         return false;
     }
-    if curr.kind == K::Dot {
+    if matches!(curr.kind, K::Dot | K::QuestionDot) {
         let after_operand = matches!(
             prev.kind,
             K::Ident
@@ -529,12 +554,25 @@ fn needs_space_between(
                 | K::TemplateString
                 | K::CharLit
                 | K::RBrace
+                | K::RParen
+                | K::RBracket
                 | K::Question
         ) || (prev.kind == K::RAngle && prev_role.generic);
         return !after_operand && had_space;
     }
+    if matches!(prev.kind, K::DotDotStar | K::DotDotCaret) {
+        return false;
+    }
     if matches!(prev.kind, K::DotDot | K::DotDotDot)
-        || matches!(curr.kind, K::DotDot | K::DotDotDot)
+        || matches!(
+            curr.kind,
+            K::DotDot | K::DotDotDot | K::DotDotStar | K::DotDotCaret
+        )
+    {
+        return had_space;
+    }
+    if matches!(prev.kind, K::PlusPlus | K::MinusMinus)
+        || matches!(curr.kind, K::PlusPlus | K::MinusMinus)
     {
         return had_space;
     }
@@ -801,16 +839,38 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
         if tok.kind == SyntaxKind::LineComment {
             let directive = tok.text.trim();
             if directive == "// npkfmt: off" || directive == "// npkfmt: on" {
-                if directive.ends_with("off") && !out.is_empty() && !line_start {
+                let is_off = directive.ends_with("off");
+                if !verbatim_off {
+                    if !out.is_empty() && !line_start {
+                        let breaks = pending_newlines.clamp(1, 2);
+                        for _ in 0..breaks {
+                            out.push('\n');
+                        }
+                        line_start = true;
+                        current_col = 0;
+                    } else if pending_newlines > 1 {
+                        out.push('\n');
+                        line_start = true;
+                        current_col = 0;
+                    }
+                    if line_start {
+                        let indent_steps = open.iter().filter(|b| b.indents && !b.inline).count();
+                        for _ in 0..indent_steps {
+                            out.push_str(&indent_unit);
+                        }
+                        current_col = indent_steps * indent_unit.len();
+                    }
+                } else if !out.is_empty() && !out.ends_with('\n') && !line_start {
                     out.push('\n');
+                    current_col = 0;
                 }
                 out.push_str(tok.text);
-                current_col = tok.text.len();
+                current_col += tok.text.len();
                 line_start = false;
                 pending_newlines = 0;
                 after_line_comment = true;
                 after_block_comment = false;
-                verbatim_off = directive.ends_with("off");
+                verbatim_off = is_off;
                 continue;
             }
         }
@@ -1164,12 +1224,51 @@ impl FormatterPort for NitpickFormatter {
                 continue;
             }
             let replacement = new_lines.get(new.start..new.end).unwrap_or(&[]).join("\n");
+            let utf16_end = |line_idx: usize| -> u32 {
+                orig_lines.get(line_idx).map_or(1, |l| {
+                    u32::try_from(l.encode_utf16().count() + 1).unwrap_or(1)
+                })
+            };
+            if old.end > old.start && new.start == new.end {
+                // Pure line deletion: consume the trailing newline (or leading newline at EOF)
+                // so removed blank lines do not stay behind.
+                let (start_line, start_col, end_line, end_col) = if old.end < orig_lines.len() {
+                    (
+                        u32::try_from(old.start + 1).unwrap_or(1),
+                        1,
+                        u32::try_from(old.end + 1).unwrap_or(1),
+                        1,
+                    )
+                } else if old.start > 0 {
+                    (
+                        u32::try_from(old.start).unwrap_or(1),
+                        utf16_end(old.start - 1),
+                        u32::try_from(old.end).unwrap_or(1),
+                        utf16_end(old.end - 1),
+                    )
+                } else {
+                    (
+                        1,
+                        1,
+                        u32::try_from(old.end).unwrap_or(1),
+                        utf16_end(old.end - 1),
+                    )
+                };
+                edits.push(TextEditHunk {
+                    range: LineColRange {
+                        start_line,
+                        start_col,
+                        end_line,
+                        end_col,
+                    },
+                    new_text: String::new(),
+                });
+                continue;
+            }
             let (end_line, end_col) = if old.end > old.start {
                 (
                     u32::try_from(old.end).unwrap_or(1),
-                    orig_lines
-                        .get(old.end.saturating_sub(1))
-                        .map_or(1, |l| u32::try_from(l.len() + 1).unwrap_or(1)),
+                    utf16_end(old.end.saturating_sub(1)),
                 )
             } else {
                 // Insertion before original line `old.start + 1`.

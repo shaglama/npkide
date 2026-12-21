@@ -194,6 +194,7 @@ impl SqliteChatStore {
         let conn = Connection::open(path).map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to open chat sqlite {}: {e}", path.display()),
         })?;
+        let _ = conn.busy_timeout(Duration::from_millis(2_000));
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
         Self::init(conn)
     }

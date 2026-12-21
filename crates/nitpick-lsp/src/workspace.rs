@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lsp_server::{Message, Notification};
 use nitpick_oracle::{discover_npkc, NpkcOracle};
@@ -100,18 +100,37 @@ fn rel_path(root: &Path, path: &Path) -> Option<String> {
 /// The file a compiler diagnostic is about, or `None` for the entry file.
 /// `npkc` names a file the way the source reached it: the entry by its bare
 /// name, an import by its path from the importing file.
-fn diagnostic_file(root: &Path, entry_rel: &str, reported: &str) -> Option<PathBuf> {
+fn diagnostic_file(
+    root: &Path,
+    entry_rel: &str,
+    reported: &str,
+    open_rel_paths: &BTreeSet<String>,
+) -> Option<PathBuf> {
     let entry = Path::new(entry_rel);
-    if reported.is_empty() || reported == entry_rel || entry.file_name() == Some(reported.as_ref())
+    let reported_norm = reported.replace('\\', "/");
+    let reported_has_sep = reported_norm.contains('/');
+    if reported_norm.is_empty()
+        || reported_norm == entry_rel
+        || (!reported_has_sep && entry.file_name() == Some(reported_norm.as_str().as_ref()))
     {
         return None;
     }
-    let beside_entry = entry.parent().map(|dir| root.join(dir).join(reported));
-    [Some(root.join(reported)), beside_entry]
-        .into_iter()
-        .flatten()
-        .find(|candidate| candidate.is_file())
-        .map(|found| found.components().collect())
+    let beside_entry = entry
+        .parent()
+        .map(|dir| root.join(dir).join(&reported_norm));
+    let candidates = [Some(root.join(&reported_norm)), beside_entry];
+    for candidate in candidates.into_iter().flatten() {
+        let normalized: PathBuf = candidate.components().collect();
+        if normalized.is_file() {
+            return Some(normalized);
+        }
+        if let Some(rel) = rel_path(root, &normalized) {
+            if open_rel_paths.contains(&rel) {
+                return Some(normalized);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Default)]
@@ -130,8 +149,50 @@ pub struct Published {
     bundles: BTreeMap<String, NpkcAnalysisBundle>,
 }
 
+/// Bounds concurrent background `npkc` runs so rapid saves never fork-bomb.
+#[derive(Debug)]
+struct CompilePermitPool {
+    active: Mutex<usize>,
+    cv: Condvar,
+    limit: usize,
+}
+
+impl Default for CompilePermitPool {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+            limit: 2,
+        }
+    }
+}
+
+struct CompilePermit(Arc<CompilePermitPool>);
+
+impl CompilePermitPool {
+    fn acquire(self: &Arc<Self>) -> CompilePermit {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active >= self.limit {
+            active = self.cv.wait(active).unwrap_or_else(PoisonError::into_inner);
+        }
+        *active += 1;
+        CompilePermit(Arc::clone(self))
+    }
+}
+
+impl Drop for CompilePermit {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
 #[derive(Debug, Clone, Default)]
-pub struct SharedWorkspace(Arc<Mutex<Published>>);
+pub struct SharedWorkspace {
+    state: Arc<Mutex<Published>>,
+    permits: Arc<CompilePermitPool>,
+}
 
 fn lexical_diagnostics(text: &str) -> Vec<Value> {
     nitpick_syntax::lex(text)
@@ -184,7 +245,7 @@ fn compiler_diagnostic(diag: &CompilerDiagnostic, text: Option<&str>) -> Value {
 
 impl SharedWorkspace {
     fn lock(&self) -> MutexGuard<'_, Published> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The entry file's last finished compiler bundle, if a run has
@@ -255,6 +316,12 @@ impl SharedWorkspace {
             uri.to_owned(),
         );
         std::thread::spawn(move || {
+            let _permit = shared.permits.acquire();
+            // Skip running if a newer run already superseded this one while waiting.
+            if shared.lock().newest_run.get(&uri) != Some(&run) {
+                return;
+            }
+            let open_rel_paths: BTreeSet<String> = unsaved.keys().cloned().collect();
             let outcome = super::workspace_config(&root).and_then(|cfg| {
                 let snapshot = ShadowWorkspaceSnapshot {
                     workspace_root: root.display().to_string(),
@@ -273,7 +340,8 @@ impl SharedWorkspace {
             match outcome {
                 Ok(bundle) => {
                     for diag in &bundle.diagnostics {
-                        let file = diagnostic_file(&root, &entry_rel, &diag.rel_path);
+                        let file =
+                            diagnostic_file(&root, &entry_rel, &diag.rel_path, &open_rel_paths);
                         let target = file
                             .as_deref()
                             .map_or_else(|| uri.clone(), path_to_file_uri);
@@ -398,7 +466,19 @@ mod tests {
         );
         // The compiler names the entry file by its bare name.
         let ws = Path::new("/ws");
-        assert_eq!(diagnostic_file(ws, "src/main.npk", "main.npk"), None);
-        assert_eq!(diagnostic_file(ws, "src/main.npk", "src/main.npk"), None);
+        let empty = BTreeSet::new();
+        assert_eq!(
+            diagnostic_file(ws, "src/main.npk", "main.npk", &empty),
+            None
+        );
+        assert_eq!(
+            diagnostic_file(ws, "src/main.npk", "src/main.npk", &empty),
+            None
+        );
+        let open = BTreeSet::from(["sub/main.npk".to_owned()]);
+        assert_eq!(
+            diagnostic_file(ws, "main.npk", "sub/main.npk", &open),
+            Some(PathBuf::from("/ws/sub/main.npk"))
+        );
     }
 }

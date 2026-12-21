@@ -40,17 +40,19 @@ exec "$SELF_DIR/nitpickd" --serve-ui --ui-dist "$UI_DIST" "$@"
 
 CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension=".json" ContentType="application/json" />
-  <Default Extension=".js" ContentType="application/javascript" />
-  <Default Extension=".map" ContentType="application/octet-stream" />
-  <Default Extension=".ts" ContentType="text/plain" />
-  <Default Extension=".txt" ContentType="text/plain" />
-  <Default Extension=".md" ContentType="text/markdown" />
-  <Default Extension=".vsixmanifest" ContentType="text/xml" />
-  <Default Extension=".xml" ContentType="text/xml" />
+  <Default Extension="json" ContentType="application/json" />
+  <Default Extension="js" ContentType="application/javascript" />
+  <Default Extension="map" ContentType="application/octet-stream" />
+  <Default Extension="ts" ContentType="text/plain" />
+  <Default Extension="txt" ContentType="text/plain" />
+  <Default Extension="md" ContentType="text/markdown" />
+  <Default Extension="vsixmanifest" ContentType="text/xml" />
+  <Default Extension="xml" ContentType="text/xml" />
   <Override PartName="/extension/LICENSE" ContentType="text/plain" />
 </Types>
 """
+
+DEFAULT_SKIP_DIRS = {".nitpick", ".git", "__pycache__", "node_modules", "build", "target"}
 
 
 def read_workspace_version() -> str:
@@ -62,9 +64,15 @@ def check_version_consistency(version: str) -> None:
     """Every place the version is written down must agree, or the release
     ships an archive whose own README downloads the previous release."""
     problems: list[str] = []
-    manifests = [REPO_ROOT / "package.json", *REPO_ROOT.glob("apps/*/package.json"),
-                 *REPO_ROOT.glob("packages/*/package.json")]
+    manifests = [
+        REPO_ROOT / "package.json",
+        *REPO_ROOT.glob("apps/*/package.json"),
+        *REPO_ROOT.glob("packages/*/package.json"),
+        REPO_ROOT / "grammars" / "tree-sitter-nitpick" / "package.json",
+    ]
     for manifest in manifests:
+        if not manifest.is_file():
+            continue
         pkg = json.loads(manifest.read_text(encoding="utf-8"))
         if pkg.get("version") != version:
             problems.append(f"{manifest.relative_to(REPO_ROOT)}: version {pkg.get('version')!r}")
@@ -78,6 +86,9 @@ def check_version_consistency(version: str) -> None:
     linked = set(re.findall(r"releases/download/([^/]+)/", readme))
     if linked != {version}:
         problems.append(f"README.md download links point at {sorted(linked)}, not {version}")
+    tagged = set(re.findall(r"releases/tag/([^/)\s]+)", readme))
+    if tagged and tagged != {version}:
+        problems.append(f"README.md tag links point at {sorted(tagged)}, not {version}")
     if not (REPO_ROOT / "meta" / f"{version}.md").is_file():
         problems.append(f"meta/{version}.md (this release's notes) is missing")
     if problems:
@@ -110,13 +121,13 @@ def add_dir_to_tar(
     arc_prefix: str,
     skip_dirs: set[str] | None = None,
 ) -> None:
-    skip = skip_dirs or set()
+    skip = DEFAULT_SKIP_DIRS | (skip_dirs or set())
     for root, dirs, files in os.walk(src_dir):
         dirs[:] = sorted(d for d in dirs if d not in skip)
         root_path = Path(root)
         rel_root = root_path.relative_to(src_dir)
         for fname in sorted(files):
-            if fname.endswith(".tsbuildinfo"):
+            if fname.endswith((".tsbuildinfo", ".pyc")):
                 continue
             fpath = root_path / fname
             rel_path = (rel_root / fname).as_posix() if str(rel_root) != "." else fname
@@ -136,6 +147,11 @@ def npm_notices(packages: tuple[str, ...]) -> bytes:
     notices = []
     for name in packages:
         root = REPO_ROOT / "node_modules" / name
+        if not (root / "package.json").is_file() and "/node_modules/" in name:
+            # Support npm hoisting (e.g. vscode-languageclient/node_modules/semver -> semver).
+            hoisted = REPO_ROOT / "node_modules" / name.rsplit("/node_modules/", 1)[-1]
+            if (hoisted / "package.json").is_file():
+                root = hoisted
         package = json.loads((root / "package.json").read_text(encoding="utf-8"))
         files = sorted(p for p in root.iterdir() if p.is_file() and
                        p.name.lower().startswith(("license", "licence", "thirdpartynotices")))
@@ -197,7 +213,9 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
         add_dir_to_tar(tf, REPO_ROOT / "docs", f"{bundle_name}/docs")
         for rel in (
             "README.md",
-            "packages/nitpick-vscode/README.md", "packaging/onboarding/06_inverted_mcp_harness.md",
+            "packages/nitpick-vscode/README.md",
+            "editors/neovim-nitpick/README.md",
+            "packaging/onboarding/06_inverted_mcp_harness.md",
         ):
             add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/{rel}", mode=0o644)
         # Every release record, discovered rather than listed: a hardcoded
@@ -244,7 +262,7 @@ def build_vsix(version: str, out_dir: Path) -> Path:
     vsix_manifest = f"""<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
-    <Identity Language="en-US" Id="{ext_id}" Version="{version}" Publisher="{publisher}" />
+    <Identity Language="en-US" Id="{escape(ext_id)}" Version="{escape(version)}" Publisher="{escape(publisher)}" />
     <DisplayName>{escape(display_name)}</DisplayName>
     <Description xml:space="preserve">{escape(description)}</Description>
     <License>extension/LICENSE</License>

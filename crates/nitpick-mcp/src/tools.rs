@@ -48,6 +48,33 @@ pub fn list_tools_payload() -> Value {
     json!({ "tools": tools })
 }
 
+pub fn path_to_file_uri(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut uri = String::from("file://");
+    if !text.starts_with('/') {
+        uri.push('/');
+    }
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+pub fn list_resource_templates_payload() -> Value {
+    json!({
+        "resourceTemplates": [{
+            "uriTemplate": "nitpick://docs/spec/{slug}",
+            "name": "Offline Nitpick Spec Section",
+            "description": "Best-matching full Markdown section from the bundled Nitpick reference for a topic slug, keyword, or diagnostic code.",
+            "mimeType": "text/markdown",
+        }]
+    })
+}
+
 pub fn list_resources_payload() -> Value {
     let resources: Vec<Value> = ALL_MCP_RESOURCES
         .iter()
@@ -81,9 +108,32 @@ pub fn list_prompts_payload() -> Value {
 
 pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value, (i32, String)> {
     match uri {
-        "nitpick://workspace/manifest" => Ok(json!({
-            "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::json!({ "workspaceRoot": state.wb.workspace_root().display().to_string() }).to_string() }]
-        })),
+        "nitpick://workspace/manifest" => {
+            let root = state.wb.workspace_root();
+            let manifest_path = root.join("nitpick.toml");
+            let manifest = if manifest_path.is_file() {
+                state
+                    .manifest
+                    .load_manifest(&manifest_path.display().to_string())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let ide_config = state
+                .manifest
+                .load_ide_config(&root.display().to_string())
+                .await
+                .ok();
+            let payload = serde_json::json!({
+                "workspaceRoot": root.display().to_string(),
+                "manifest": manifest,
+                "profile": ide_config.as_ref().map(|c| &c.profile),
+            });
+            Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": payload.to_string() }]
+            }))
+        }
         "nitpick://workspace/diagnostics" => {
             let diagnostics = state
                 .wb
@@ -527,7 +577,8 @@ pub async fn dispatch_tool_call(
                 })
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
-            let dag = FailsafeGraphAnalyzer::with_source(format!("file:///{entry}"), src)
+            let uri = path_to_file_uri(&state.wb.workspace_root().join(entry));
+            let dag = FailsafeGraphAnalyzer::with_source(uri, src)
                 .compute_failsafe_dag(&bundle, filter)
                 .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(dag).unwrap_or_default()

@@ -51,9 +51,28 @@ export interface InvertedChatDockProps {
   /** Resolves `false` when the send failed, so the draft can be kept. */
   readonly onSendMessage?: (markdown: string) => Promise<boolean> | boolean | void;
   readonly onApproveProposal?: (proposalId: string) => void;
-  readonly onRejectProposal?: (proposalId: string) => void;
+  readonly onRejectProposal?: (proposalId: string, feedback?: string) => void;
+  readonly onOpenFile?: (relPath: string) => void;
+  readonly proposalError?: string | null;
   /** Proposal whose decision is in flight; its buttons are disabled. */
   readonly busyProposalId?: string | null;
+}
+
+function renderDiffLines(diff: string) {
+  return diff.split("\n").map((line, i) => {
+    const cls = line.startsWith("@@")
+      ? "npk-diff-hunk"
+      : line.startsWith("+") && !line.startsWith("+++")
+        ? "npk-diff-add"
+        : line.startsWith("-") && !line.startsWith("---")
+          ? "npk-diff-del"
+          : undefined;
+    return (
+      <span key={i} className={cls} style={{ display: "block" }}>
+        {line}
+      </span>
+    );
+  });
 }
 
 export function InvertedChatDock({
@@ -66,14 +85,22 @@ export function InvertedChatDock({
   onSendMessage,
   onApproveProposal,
   onRejectProposal,
+  onOpenFile,
+  proposalError,
   busyProposalId,
 }: InvertedChatDockProps) {
   const [drafts, setDrafts] = useState(() => new Map<string, string>());
+  const [rejectNotes, setRejectNotes] = useState(() => new Map<string, string>());
+  const [addingThread, setAddingThread] = useState(false);
+  const [newThreadName, setNewThreadName] = useState("");
   const draft = drafts.get(threadId) ?? "";
   const [sending, setSending] = useState(false);
   const pending = proposals.filter((p) => p.status === "pending_user_approval");
+  const resolved = proposals.filter((p) => p.status !== "pending_user_approval");
+  const allThreads = threads.includes(threadId) ? threads : [...threads, threadId];
 
-  const latestTurn = [...messages].reverse().find((m) => m.role === "user" || m.quickChoices);
+  // Quick choices belong only to the very last message in the thread.
+  const latestMessage = messages.at(-1);
   const scroll = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
 
@@ -110,7 +137,7 @@ export function InvertedChatDock({
   return (
     <div className="npk-pane npk-chat-dock">
       <div className="npk-pane-header">
-        <span className="npk-pane-title">Inverted MCP AI Chat & Gated Diffs</span>
+        <span className="npk-pane-title">Inverted MCP AI Chat &amp; Gated Diffs</span>
         {ollamaModels === null ? (
           <span className="npk-badge npk-badge-muted">Ollama: unknown</span>
         ) : ollamaModels.length > 0 ? (
@@ -121,60 +148,150 @@ export function InvertedChatDock({
       </div>
 
       {onThreadChange ? (
-        <label className="npk-inline-row">
-          Chat thread
-          <select
-            className="npk-select"
-            aria-label="Chat thread"
-            style={{ minWidth: 0, flex: 1 }}
-            value={threadId}
+        <div className="npk-inline-row" style={{ flexWrap: "wrap" }}>
+          <label className="npk-inline-row" style={{ flex: 1, minWidth: 0 }}>
+            Chat thread
+            <select
+              className="npk-select"
+              aria-label="Chat thread"
+              style={{ minWidth: 0, flex: 1 }}
+              value={threadId}
+              disabled={sending || !!busyProposalId}
+              onChange={(e) => onThreadChange(e.target.value)}
+            >
+              {allThreads.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="npk-btn"
             disabled={sending || !!busyProposalId}
-            onChange={(e) => onThreadChange(e.target.value)}
+            onClick={() => setAddingThread((v) => !v)}
           >
-            {threads.map((id) => (
-              <option key={id} value={id}>{id}</option>
-            ))}
-          </select>
-        </label>
+            + New thread
+          </button>
+        </div>
+      ) : null}
+
+      {addingThread && onThreadChange ? (
+        <form
+          className="npk-inline-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const clean = newThreadName.trim();
+            if (!clean) return;
+            onThreadChange(clean);
+            setNewThreadName("");
+            setAddingThread(false);
+          }}
+        >
+          <input
+            type="text"
+            className="npk-input npk-mono"
+            aria-label="New thread name"
+            value={newThreadName}
+            onChange={(e) => setNewThreadName(e.target.value)}
+            placeholder="e.g. audit-borrows"
+          />
+          <button type="submit" className="npk-btn npk-btn-primary">
+            Create
+          </button>
+        </form>
+      ) : null}
+
+      {proposalError ? (
+        <div className="npk-alert npk-alert-err" role="alert">
+          {proposalError}
+        </div>
       ) : null}
 
       {pending.length > 0 ? (
         <div className="npk-section">
           <div className="npk-section-label">Pending Human-Gated Diff Proposals</div>
-          {pending.map((p) => (
-            <div key={p.proposalId} className="npk-card npk-diff-card">
-              <div className="npk-card-title-row">
-                <strong>{p.request.title}</strong>
-                <span className="npk-badge npk-badge-warn">{p.request.agentBadge}</span>
-              </div>
-              <div className="npk-sub">{p.request.rationaleMarkdown}</div>
-              {p.request.hunks.map((h, idx) => (
-                <div key={`${h.relPath}-${idx}`}>
-                  <div className="npk-mono npk-sub">{h.relPath}</div>
-                  <pre className="npk-pre">{h.unifiedDiff}</pre>
+          {pending.map((p) => {
+            const note = rejectNotes.get(p.proposalId) ?? "";
+            return (
+              <div key={p.proposalId} className="npk-card npk-diff-card">
+                <div className="npk-card-title-row">
+                  <strong>{p.request.title}</strong>
+                  <span className="npk-badge npk-badge-warn">{p.request.agentBadge}</span>
                 </div>
-              ))}
-              <div className="npk-inline-row">
-                <button
-                  type="button"
-                  className="npk-btn npk-btn-primary"
-                  disabled={busyProposalId === p.proposalId}
-                  onClick={() => onApproveProposal?.(p.proposalId)}
-                >
-                  Accept &amp; Apply
-                </button>
-                <button
-                  type="button"
-                  className="npk-btn"
-                  disabled={busyProposalId === p.proposalId}
-                  onClick={() => onRejectProposal?.(p.proposalId)}
-                >
-                  Reject
-                </button>
+                <div className="npk-sub">{p.request.rationaleMarkdown}</div>
+                {p.request.hunks.map((h, idx) => (
+                  <div key={`${h.relPath}-${idx}`}>
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        className="npk-link-btn npk-sub"
+                        onClick={() => onOpenFile(h.relPath)}
+                      >
+                        {h.relPath}
+                      </button>
+                    ) : (
+                      <div className="npk-mono npk-sub">{h.relPath}</div>
+                    )}
+                    <pre className="npk-pre">{renderDiffLines(h.unifiedDiff)}</pre>
+                  </div>
+                ))}
+                <input
+                  type="text"
+                  className="npk-input"
+                  aria-label={`Rejection feedback for ${p.request.title}`}
+                  value={note}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setRejectNotes((prev) => new Map(prev).set(p.proposalId, val));
+                  }}
+                  placeholder="Optional feedback when rejecting…"
+                />
+                <div className="npk-inline-row">
+                  <button
+                    type="button"
+                    className="npk-btn npk-btn-primary"
+                    disabled={busyProposalId === p.proposalId}
+                    onClick={() => onApproveProposal?.(p.proposalId)}
+                  >
+                    Accept &amp; Apply
+                  </button>
+                  <button
+                    type="button"
+                    className="npk-btn"
+                    disabled={busyProposalId === p.proposalId}
+                    onClick={() =>
+                      onRejectProposal?.(p.proposalId, note.trim() || undefined)
+                    }
+                  >
+                    Reject
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
+      ) : null}
+
+      {resolved.length > 0 ? (
+        <details className="npk-sub">
+          <summary>Resolved proposals ({resolved.length})</summary>
+          <div className="npk-section" style={{ marginTop: 6 }}>
+            {resolved.map((p) => (
+              <div key={p.proposalId} className="npk-card">
+                <div className="npk-card-title-row">
+                  <strong>{p.request.title}</strong>
+                  <span
+                    className={`npk-badge ${p.status === "applied" ? "npk-badge-ok" : "npk-badge-muted"}`}
+                  >
+                    {p.status}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </details>
       ) : null}
 
       <div
@@ -188,7 +305,7 @@ export function InvertedChatDock({
         {messages.length === 0 ? (
           <div className="npk-empty">
             No messages yet. Post a message below or connect an external MCP client to{" "}
-            <code>/mcp</code>.
+            <code className="npk-code">/mcp</code>.
           </div>
         ) : (
           messages.map((m) => (
@@ -201,7 +318,7 @@ export function InvertedChatDock({
                 </span>
               </div>
               <div className="npk-chat-body">{m.markdown}</div>
-              {m === latestTurn && m.quickChoices?.length ? (
+              {m === latestMessage && m.quickChoices?.length ? (
                 <div
                   role="group"
                   aria-label="Quick replies"

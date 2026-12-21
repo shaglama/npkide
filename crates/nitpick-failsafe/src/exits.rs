@@ -46,46 +46,133 @@ fn status_of(value: i128) -> u8 {
     u8::try_from(value.rem_euclid(256)).unwrap_or(u8::MAX)
 }
 
-/// The value of an integer literal such as `97i32`, `1_000u16` or `0FFhexu8`.
-fn int_literal_value(text: &str) -> Option<i128> {
-    let body = text.replace('_', "");
+/// The value of an integer literal such as `97i32`, `1_000u16`, `0FFhexu8`,
+/// `1T0t`, or `0Bnon`.
+pub(crate) fn int_literal_value(text: &str) -> Option<i128> {
+    let trimmed = text.trim();
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, trimmed),
+    };
+    let body = rest.replace('_', "");
     let digits_end = body
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(body.len());
     let body = &body[..digits_end];
-    // Drop the type suffix (`i32`, `u8`, ...), then read the base suffix.
+    if body.is_empty() {
+        return None;
+    }
+    // Drop the type suffix (`i8`..`i4096`, `u8`..`u4096`), longest first.
     let unsuffixed = [
-        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+        "i4096", "i2048", "i1024", "i512", "i256", "i128", "i64", "i32", "i16", "i8", "u4096",
+        "u2048", "u1024", "u512", "u256", "u128", "u64", "u32", "u16", "u8",
     ]
     .iter()
-    .find_map(|suffix| body.strip_suffix(suffix))
+    .find_map(|suffix| {
+        let head = body.strip_suffix(suffix)?;
+        (!head.is_empty()).then_some(head)
+    })
     .unwrap_or(body);
-    for (suffix, radix) in [("hex", 16), ("oct", 8), ("bin", 2)] {
-        if let Some(digits) = unsuffixed.strip_suffix(suffix) {
-            return i128::from_str_radix(digits, radix).ok();
-        }
+
+    let val = if let Some(digits) = unsuffixed.strip_suffix("hex") {
+        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 16).ok())?
+    } else if let Some(digits) = unsuffixed.strip_suffix("oct") {
+        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 8).ok())?
+    } else if let Some(digits) = unsuffixed.strip_suffix("bin") {
+        (!digits.is_empty()).then(|| i128::from_str_radix(digits, 2).ok())?
+    } else if let Some(digits) = unsuffixed
+        .strip_suffix("tri")
+        .or_else(|| unsuffixed.strip_suffix("ter"))
+        .or_else(|| unsuffixed.strip_suffix('t'))
+    {
+        parse_balanced_ternary(digits)
+    } else if let Some(digits) = unsuffixed
+        .strip_suffix("non")
+        .or_else(|| unsuffixed.strip_suffix('n'))
+    {
+        parse_balanced_nonary(digits)
+    } else {
+        unsuffixed.parse::<i128>().ok()
+    }?;
+
+    if negative {
+        val.checked_neg()
+    } else {
+        Some(val)
     }
-    unsuffixed.parse().ok()
 }
 
-/// Reads the value after an `exit` or `pass` keyword at `code[at]`.
+fn parse_balanced_ternary(digits: &str) -> Option<i128> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for b in digits.bytes() {
+        let d = match b {
+            b'0' => 0,
+            b'1' => 1,
+            b'T' | b't' => -1,
+            _ => return None,
+        };
+        acc = acc.checked_mul(3)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+fn parse_balanced_nonary(digits: &str) -> Option<i128> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for b in digits.bytes() {
+        let d = match b {
+            b'0'..=b'4' => i128::from(b - b'0'),
+            b'a'..=b'd' => -i128::from(b - b'a' + 1),
+            b'A'..=b'D' => -i128::from(b - b'A' + 1),
+            _ => return None,
+        };
+        acc = acc.checked_mul(9)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+/// Reads the value after an `exit` or `pass` keyword at `code[at]`, unwrapping
+/// balanced outer parentheses such as `exit(65i32);` or `exit((-1i32));`.
 fn exit_value(code: &[&LexToken<'_>], at: usize) -> ExitValue {
     let mut idx = at + 1;
+    let mut outer_parens = 0usize;
+    while code.get(idx).is_some_and(|t| t.kind == SyntaxKind::LParen) {
+        outer_parens += 1;
+        idx += 1;
+    }
     let negative = code.get(idx).is_some_and(|t| t.kind == SyntaxKind::Minus);
     if negative {
         idx += 1;
     }
-    let literal = code
+    let mut inner_parens = 0usize;
+    while code.get(idx).is_some_and(|t| t.kind == SyntaxKind::LParen) {
+        inner_parens += 1;
+        idx += 1;
+    }
+    let Some(value) = code
         .get(idx)
         .filter(|t| t.kind == SyntaxKind::IntLit)
-        .filter(|_| {
-            code.get(idx + 1)
-                .is_some_and(|t| t.kind == SyntaxKind::Semi)
-        })
-        .and_then(|t| int_literal_value(t.text));
-    match literal {
-        Some(value) => ExitValue::Literal(status_of(if negative { -value } else { value })),
-        None => ExitValue::Computed,
+        .and_then(|t| int_literal_value(t.text))
+    else {
+        return ExitValue::Computed;
+    };
+    idx += 1;
+    for _ in 0..(outer_parens + inner_parens) {
+        if code.get(idx).is_some_and(|t| t.kind == SyntaxKind::RParen) {
+            idx += 1;
+        } else {
+            return ExitValue::Computed;
+        }
+    }
+    if code.get(idx).is_some_and(|t| t.kind == SyntaxKind::Semi) {
+        ExitValue::Literal(status_of(if negative { -value } else { value }))
+    } else {
+        ExitValue::Computed
     }
 }
 
@@ -157,6 +244,16 @@ impl ExitMap {
         self.other_computed |= other.other_computed;
     }
 
+    /// Every literal exit status currently written anywhere in the file
+    /// (both inside `failsafe` arms and outside).
+    pub fn all_used_statuses(&self) -> BTreeSet<u8> {
+        let mut used = self.other_statuses.clone();
+        for arm in &self.arms {
+            used.extend(arm.exit_statuses.iter().copied());
+        }
+        used
+    }
+
     /// The arm a run that ended with `status` ended in, spelled as the arm's
     /// pattern (`lesson_01.EBadInput`, `Unreachable, HeapOom` or `*`). `None`
     /// when the status is 0, when no arm writes it, or when something else in
@@ -184,15 +281,26 @@ impl ExitMap {
     }
 }
 
-/// Reads one `pick` arm: the names between its parentheses and its exits.
+/// Reads one `pick` arm: the names between its parentheses (strictly before
+/// the arm's `{` body) and its exits.
 pub(crate) fn read_arm(text: &str, line: u32) -> FailsafeArm {
     let (tokens, _) = lex(text);
     let code: Vec<&LexToken<'_>> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
-    let open = code.iter().position(|t| t.kind == SyntaxKind::LParen);
-    let close = code.iter().position(|t| t.kind == SyntaxKind::RParen);
+    let brace = code
+        .iter()
+        .position(|t| t.kind == SyntaxKind::LBrace)
+        .unwrap_or(code.len());
+    let header = &code[..brace];
+    let open = header.iter().position(|t| t.kind == SyntaxKind::LParen);
+    let close = open.and_then(|o| {
+        header[o + 1..]
+            .iter()
+            .position(|t| t.kind == SyntaxKind::RParen)
+            .map(|rel| o + 1 + rel)
+    });
     let pattern: Vec<&str> = match (open, close) {
         (Some(open), Some(close)) if open < close => {
-            code[open + 1..close].iter().map(|t| t.text).collect()
+            header[open + 1..close].iter().map(|t| t.text).collect()
         }
         _ => Vec::new(),
     };
@@ -213,7 +321,7 @@ pub(crate) fn read_arm(text: &str, line: u32) -> FailsafeArm {
         computed_exit: false,
         line,
     };
-    let body_start = close.map_or(0, |close| close + 1);
+    let body_start = close.map_or(brace, |close| close + 1);
     for idx in body_start..code.len() {
         if code[idx].kind == SyntaxKind::Keyword && code[idx].text == "exit" {
             match exit_value(&code, idx) {

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 // @ts-expect-error Monaco ships these internals without type declarations.
 import { compile } from "monaco-editor/editor/standalone/common/monarch/monarchCompile.js";
 // @ts-expect-error Monaco ships these internals without type declarations.
@@ -69,5 +71,55 @@ describe("Nitpick Monarch grammar", () => {
     expect(tokens(["0FFhexu8"])).toEqual([["0FFhexu8", "number.hex"]]);
     expect(tokens(["0xFF"])).toEqual([["0xFF", "invalid"]]);
     expect(tokens(["wild x"])[0]).toEqual(["wild", "keyword.unsafe"]);
+  });
+
+  it("tokenizes D-147 ternary/nonary, wide suffixes, raw/block strings, and extended operators", () => {
+    for (const tri of ["0Tt", "1T01tri", "01_Tter"]) {
+      expect(tokens([tri])).toEqual([[tri, "number.ternary"]]);
+    }
+    for (const non of ["0Bnon", "4a2n", "0A_Dn"]) {
+      expect(tokens([non])).toEqual([[non, "number.nonary"]]);
+    }
+    for (const wide of ["12i256", "99u4096", "3.5flt128", "0FFhexu1024"]) {
+      const toks = tokens([wide]);
+      expect(toks).toHaveLength(1);
+      expect(toks[0]?.[0]).toBe(wide);
+      expect(toks[0]?.[1]).toMatch(/^number/);
+    }
+    const raw = tokens([`string:a = r"raw\\path";`]);
+    expect(raw.some(([, ty]) => ty === "string")).toBe(true);
+    const blk = tokens(['string:c = """line1', 'line2"""; exit']);
+    expect(blk.at(-1)).toEqual(["exit", "keyword"]);
+    for (const op of [
+      "+%=", "-%=", "*%=", "+%", "-%", "*%", "..*", "..^", "<=>",
+      "??!", "??", "?.", "|>", "<|", "++", "--",
+    ]) {
+      const toks = tokens([`a ${op} b`]);
+      expect(toks.some(([txt, ty]) => txt === op && ty.startsWith("operator")), `op ${op}`).toBe(true);
+    }
+  });
+
+  it("keeps 170-keyword parity across Monarch, TextMate, and Tree-sitter grammars", () => {
+    const repoRoot = resolve(import.meta.dirname, "../../..");
+    const tm = JSON.parse(
+      readFileSync(resolve(repoRoot, "grammars/textmate/nitpick.tmLanguage.json"), "utf8"),
+    ) as { repository: { keywords: { patterns: Array<{ match: string }> } } };
+    const tmKeywords = new Set<string>();
+    for (const pat of tm.repository.keywords.patterns) {
+      const m = /\(([^)]+)\)/.exec(pat.match);
+      if (m?.[1]) {
+        for (const kw of m[1].split("|")) tmKeywords.add(kw);
+      }
+    }
+    for (const kw of ALL_170_KEYWORDS) {
+      expect(tmKeywords.has(kw), `TextMate missing keyword ${kw}`).toBe(true);
+    }
+    const tsGrammar = readFileSync(
+      resolve(repoRoot, "grammars/tree-sitter-nitpick/grammar.js"),
+      "utf8",
+    );
+    for (const kw of ALL_170_KEYWORDS) {
+      expect(tsGrammar.includes(`"${kw}"`), `Tree-sitter grammar missing keyword ${kw}`).toBe(true);
+    }
   });
 });

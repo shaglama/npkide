@@ -127,11 +127,10 @@ pub fn probe_tools() -> Vec<ToolProbe> {
         .filter(|p| p.is_file())
         .or_else(|| on_path("npkg"))
         .or_else(|| on_path("builder"));
-    let ikos = PathBuf::from("/usr/local/bin/ikos-analyzer");
-    let ikos = ikos
-        .is_file()
-        .then_some(ikos)
-        .or_else(|| on_path("ikos-analyzer"));
+    let ikos = on_path("ikos-analyzer").or_else(|| {
+        let fallback = PathBuf::from("/usr/local/bin/ikos-analyzer");
+        fallback.is_file().then_some(fallback)
+    });
     let paths = [
         ("npkrt.o", true, nitpick_diffopt::discover_runtime()),
         ("npkc", true, discover_npkc(None)),

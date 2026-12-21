@@ -52,18 +52,7 @@ fn sha256_hex(source: &str) -> String {
 }
 
 fn byte_to_line_col(source: &str, byte_offset: usize) -> (u32, u32) {
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    let capped = byte_offset.min(source.len());
-    for ch in source[..capped].chars() {
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += ch.len_utf16() as u32;
-        }
-    }
-    (line, col)
+    LineIndex::new(source).line_col(byte_offset)
 }
 
 fn convert_prefixed_literal(text: &str) -> Option<String> {
@@ -73,18 +62,38 @@ fn convert_prefixed_literal(text: &str) -> Option<String> {
         b'o' | b'O' => (8, "oct", 16),
         _ => return None,
     };
-    let digits = text.get(2..)?.replace('_', "");
+    let rest = text.get(2..)?;
+    let mut explicit_type = None;
+    let mut digit_part = rest;
+    for ty in [
+        "i4096", "i2048", "i1024", "i512", "i256", "i128", "i64", "i32", "i16", "i8", "u4096",
+        "u2048", "u1024", "u512", "u256", "u128", "u64", "u32", "u16", "u8",
+    ] {
+        if let Some(stem) = rest.strip_suffix(ty) {
+            if !stem.is_empty() {
+                explicit_type = Some(ty);
+                digit_part = stem;
+                break;
+            }
+        }
+    }
+    let digits = digit_part.replace('_', "");
     let value = u128::from_str_radix(&digits, base).ok()?;
-    let bits = (128 - value.leading_zeros()).max(min_width);
     let prefix = if digits.starts_with(|c: char| c.is_ascii_digit()) {
         ""
     } else {
         "0"
     };
+    let width_suffix = match explicit_type {
+        Some(ty) => ty.to_owned(),
+        None => {
+            let bits = (128 - value.leading_zeros()).max(min_width);
+            format!("u{}", bits.next_power_of_two())
+        }
+    };
     Some(format!(
-        "{prefix}{}{suffix}u{}",
+        "{prefix}{}{suffix}{width_suffix}",
         digits.to_ascii_uppercase(),
-        bits.next_power_of_two()
     ))
 }
 
@@ -148,11 +157,33 @@ fn range_of(source: &str, start_byte: usize, end_byte: usize) -> LineColRange {
     }
 }
 
-/// Whether `code[lo..hi]` contains `.name` as two adjacent tokens.
-fn has_field_access(code: &[&LexToken<'_>], lo: usize, hi: usize, name: &str) -> bool {
-    (lo..hi.saturating_sub(1)).any(|i| {
-        code.get(i).is_some_and(|t| t.kind == SyntaxKind::Dot)
-            && code.get(i + 1).is_some_and(|t| t.text == name)
+/// Receiver identifier for `!<ident>.is_error` within `code[lo..hi]`.
+fn negated_is_error_receiver<'a>(code: &[&LexToken<'a>], lo: usize, hi: usize) -> Option<&'a str> {
+    for i in lo..hi.saturating_sub(3) {
+        if code[i].kind == SyntaxKind::Bang
+            && code[i + 1].kind == SyntaxKind::Ident
+            && code[i + 2].kind == SyntaxKind::Dot
+            && code[i + 3].text == "is_error"
+        {
+            return Some(code[i + 1].text);
+        }
+    }
+    None
+}
+
+/// Whether `code[lo..hi]` accesses `<receiver>.value`.
+fn has_receiver_field(
+    code: &[&LexToken<'_>],
+    lo: usize,
+    hi: usize,
+    receiver: &str,
+    field: &str,
+) -> bool {
+    (lo..hi.saturating_sub(2)).any(|i| {
+        code[i].kind == SyntaxKind::Ident
+            && code[i].text == receiver
+            && code[i + 1].kind == SyntaxKind::Dot
+            && code[i + 2].text == field
     })
 }
 
@@ -193,9 +224,10 @@ fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix
             }
         }
         let Some(amp_idx) = amp_idx else { continue };
-        if !has_field_access(&code, i + 2, amp_idx, "is_error")
-            || !has_field_access(&code, amp_idx + 1, rparen_idx, "value")
-        {
+        let Some(receiver) = negated_is_error_receiver(&code, i + 2, amp_idx) else {
+            continue;
+        };
+        if !has_receiver_field(&code, amp_idx + 1, rparen_idx, receiver, "value") {
             continue;
         }
         let Some(lbrace_idx) = (rparen_idx + 1 < code.len()
@@ -246,21 +278,31 @@ fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix
             continue;
         }
         let rbrace = code[rbrace_idx];
+        let body_start = lbrace.end as usize;
+        let body_end = rbrace.start as usize;
+        let raw_body = source.get(body_start..body_end).unwrap_or("");
+        let mut indented_body = String::with_capacity(raw_body.len() + 32);
+        let mut first_line = true;
+        for segment in raw_body.split_inclusive('\n') {
+            if first_line {
+                indented_body.push_str(segment);
+                first_line = false;
+            } else if segment.trim().is_empty() {
+                indented_body.push_str(segment);
+            } else {
+                indented_body.push_str("    ");
+                indented_body.push_str(segment);
+            }
+        }
         fixes.push(CodeFix {
             code: "NITPICK-TAINT-001".to_owned(),
             title: "Split compound Result guard into taint-safe nested `if`".to_owned(),
-            edits: vec![
-                TextEditHunk {
-                    range: range_of(source, line_start, lbrace.end as usize),
-                    new_text: format!("{indent}if ({guard}) {{\n{indent}    if ({cond}) {{"),
-                },
-                // The extra closing brace for the new inner `if`, inserted
-                // just before the original block's closing brace.
-                TextEditHunk {
-                    range: range_of(source, rbrace.start as usize, rbrace.start as usize),
-                    new_text: format!("    }}\n{indent}"),
-                },
-            ],
+            edits: vec![TextEditHunk {
+                range: range_of(source, line_start, rbrace.end as usize),
+                new_text: format!(
+                    "{indent}if ({guard}) {{\n{indent}    if ({cond}) {{{indented_body}{indent}    }}\n{indent}}}"
+                ),
+            }],
         });
     }
     fixes
@@ -279,11 +321,23 @@ fn postfix_operand_start(code: &[&LexToken<'_>], end: usize) -> Option<usize> {
             | SyntaxKind::StringLit
             | SyntaxKind::CharLit
             | SyntaxKind::TemplateString => Some(end - 1),
+            SyntaxKind::Keyword if matches!(tok.text, "Self" | "move") => Some(end - 1),
             SyntaxKind::RParen => {
                 matching_open(code, end - 1, SyntaxKind::LParen, SyntaxKind::RParen)
             }
             SyntaxKind::RBracket => {
                 matching_open(code, end - 1, SyntaxKind::LBracket, SyntaxKind::RBracket)
+            }
+            SyntaxKind::RAngle => {
+                let open = matching_open(code, end - 1, SyntaxKind::LAngle, SyntaxKind::RAngle)?;
+                if open >= 2
+                    && code[open - 1].kind == SyntaxKind::Colon
+                    && code[open - 2].kind == SyntaxKind::Colon
+                {
+                    primary_end(code, open - 2)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -291,8 +345,8 @@ fn postfix_operand_start(code: &[&LexToken<'_>], end: usize) -> Option<usize> {
     let mut start = primary_end(code, end)?;
     loop {
         // A leading `(` or `[` is a call/index suffix when a callee or base
-        // precedes it (`read_val(…)`, `a[i]`); include that base. When none
-        // precedes, it is a parenthesized operand and already complete.
+        // precedes it (`read_val(…)`, `move(br)`, `f::<T>(a)`, `a[i]`); include
+        // that base. Statement keywords (`pass (x)`) are not callees.
         if matches!(code[start].kind, SyntaxKind::LParen | SyntaxKind::LBracket) {
             match primary_end(code, start) {
                 Some(prev) => {
@@ -378,9 +432,23 @@ fn detect_precedence_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<Co
     fixes
 }
 
-/// Statement heads that already dispose of a result, or are not calls at all.
+/// Statement heads and void memory builtins that need no `discard(...)`.
 /// Compared as whole names: `exit_handler();` is an ordinary call.
-const NON_BARE_CALLS: &[&str] = &["discard", "drop", "exit", "pass", "fail", "relay", "return"];
+const NON_BARE_CALLS: &[&str] = &[
+    "discard",
+    "drop",
+    "exit",
+    "pass",
+    "fail",
+    "relay",
+    "return",
+    "dalloc",
+    "wildx_seal",
+    "wildx_write",
+    "wildx_free",
+    "assert_static",
+    "prove",
+];
 
 fn detect_bare_call_quickfixes(source: &str, root: &SyntaxNode) -> Vec<CodeFix> {
     let mut fixes = Vec::new();
@@ -485,7 +553,9 @@ impl SyntaxEnginePort for SyntaxEngine {
     fn semantic_tokens(&self, cst: &LosslessCstHandle) -> Vec<SemanticTokenRow> {
         let (tokens, _) = lex(&cst.lossless_text);
         let mut out = Vec::new();
-        let mut prev_non_trivia: Option<&str> = None;
+        let mut prev_kind: Option<SyntaxKind> = None;
+        let mut decl_fixed = false;
+        let mut decl_limit = false;
 
         for tok in &tokens {
             if tok.kind.is_trivia() {
@@ -502,14 +572,20 @@ impl SyntaxEnginePort for SyntaxEngine {
                 SyntaxKind::Keyword => {
                     match tok.text {
                         "wild" | "wildx" => modifiers.push("nitpick.wildMemory".to_owned()),
-                        "fixed" => modifiers.push("nitpick.fixedBinding".to_owned()),
-                        "limit" => modifiers.push("nitpick.limitGuarded".to_owned()),
+                        "fixed" => {
+                            decl_fixed = true;
+                            modifiers.push("nitpick.fixedBinding".to_owned());
+                        }
+                        "limit" => {
+                            decl_limit = true;
+                            modifiers.push("nitpick.limitGuarded".to_owned());
+                        }
                         "never" | "raw" => modifiers.push("nitpick.neverFails".to_owned()),
                         _ => {}
                     }
                     "keyword"
                 }
-                SyntaxKind::TrapUnwrap | SyntaxKind::TrapPanic => {
+                SyntaxKind::TrapUnwrap | SyntaxKind::TrapPanic | SyntaxKind::CoalesceTrap => {
                     modifiers.push("nitpick.trappingSite".to_owned());
                     "operator"
                 }
@@ -524,20 +600,35 @@ impl SyntaxEnginePort for SyntaxEngine {
                     "string"
                 }
                 SyntaxKind::Ident => {
-                    if prev_non_trivia == Some("fixed") {
-                        modifiers.push("nitpick.fixedBinding".to_owned());
-                    }
-                    if prev_non_trivia == Some("limit") {
-                        modifiers.push("nitpick.limitGuarded".to_owned());
+                    if prev_kind == Some(SyntaxKind::Colon) {
+                        if decl_fixed {
+                            modifiers.push("nitpick.fixedBinding".to_owned());
+                            decl_fixed = false;
+                        }
+                        if decl_limit {
+                            modifiers.push("nitpick.limitGuarded".to_owned());
+                            decl_limit = false;
+                        }
                     }
                     "variable"
                 }
+                SyntaxKind::Semi
+                | SyntaxKind::Eq
+                | SyntaxKind::LBrace
+                | SyntaxKind::RBrace
+                | SyntaxKind::Comma
+                | SyntaxKind::RParen => {
+                    decl_fixed = false;
+                    decl_limit = false;
+                    prev_kind = Some(tok.kind);
+                    continue;
+                }
                 _ => {
-                    prev_non_trivia = Some(tok.text);
+                    prev_kind = Some(tok.kind);
                     continue;
                 }
             };
-            prev_non_trivia = Some(tok.text);
+            prev_kind = Some(tok.kind);
             out.push(SemanticTokenRow {
                 line: line_zero,
                 start_col: col_zero,
@@ -743,7 +834,7 @@ mod tests {
         let fix = only_fix(&engine, src, "NITPICK-TAINT-001");
         assert_eq!(
             apply_fix(src, &fix),
-            "if (!r.is_error) {\n    if (r.value > 0i32) {\n    exit 0i32;\n    }\n}"
+            "if (!r.is_error) {\n    if (r.value > 0i32) {\n        exit 0i32;\n    }\n}"
         );
         // Same-line bodies and `else` are refused, never mangled.
         for refused in [
@@ -878,5 +969,75 @@ mod tests {
         assert!(tokens
             .iter()
             .any(|t| t.text == "1T01tri" && t.kind == SyntaxKind::IntLit));
+    }
+
+    #[test]
+    fn extended_operators_raw_block_strings_and_d147_literals_lex_cleanly() {
+        let src = r####"
+            trit:a = 0Tt;
+            nyte:b = 0Bnon;
+            string:r1 = r"raw\npath";
+            string:blk = """multi
+line""";
+            int32:x = obj?.val ?? 1i32;
+            int32:y = may_fail() ??! E9;
+            int32:w = (x +% 1i32) -% (x *% 2i32);
+            w +%= 1i32;
+            w -%= 1i32;
+            w *%= 2i32;
+            int32:cmp = x <=> y;
+            range:rg1 = 0i32..*10i32;
+            range:rg2 = 0i32..^10i32;
+            int32:p = x |> f <| y;
+            w++;
+            w--;
+        "####;
+        let (tokens, diags) = lex(src);
+        assert!(diags.is_empty(), "unexpected lex diagnostics: {diags:?}");
+        for (expected_text, expected_kind) in [
+            ("0Tt", SyntaxKind::IntLit),
+            ("0Bnon", SyntaxKind::IntLit),
+            ("?.", SyntaxKind::QuestionDot),
+            ("??", SyntaxKind::Coalesce),
+            ("??!", SyntaxKind::CoalesceTrap),
+            ("+%", SyntaxKind::PlusPercent),
+            ("-%", SyntaxKind::MinusPercent),
+            ("*%", SyntaxKind::StarPercent),
+            ("+%=", SyntaxKind::PlusPercentEq),
+            ("-%=", SyntaxKind::MinusPercentEq),
+            ("*%=", SyntaxKind::StarPercentEq),
+            ("<=>", SyntaxKind::Spaceship),
+            ("..*", SyntaxKind::DotDotStar),
+            ("..^", SyntaxKind::DotDotCaret),
+            ("|>", SyntaxKind::PipeRight),
+            ("<|", SyntaxKind::PipeLeft),
+            ("++", SyntaxKind::PlusPlus),
+            ("--", SyntaxKind::MinusMinus),
+        ] {
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| t.text == expected_text && t.kind == expected_kind),
+                "missing token {expected_text:?} ({expected_kind:?}) in {tokens:?}"
+            );
+        }
+        assert!(
+            tokens
+                .iter()
+                .filter(|t| t.kind == SyntaxKind::StringLit)
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn taint_fix_handles_block_comment_before_brace() {
+        let engine = SyntaxEngine::new();
+        let src = "if (!r.is_error && r.value > 0i32) /* guard */ {\n    exit 0i32;\n}";
+        let fix = only_fix(&engine, src, "NITPICK-TAINT-001");
+        let applied = apply_fix(src, &fix);
+        assert!(applied.contains("if (!r.is_error)"));
+        assert!(applied.contains("if (r.value > 0i32)"));
+        assert_eq!(applied.matches('{').count(), applied.matches('}').count());
     }
 }

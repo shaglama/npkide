@@ -1,4 +1,6 @@
-// Lesson 5: Check the division obligations using Verify Z3
+// Lesson 5: Check division obligations using Verify Z3.
+// `_!` unwraps a Result directly (raw) when the callee is `never fails` or
+// its failure is intentionally delegated to `func:failsafe`.
 mod:lesson_05;
 
 Rules<int32>:r_pos = { $ >= 1i32, $ <= 100i32 };
@@ -16,7 +18,9 @@ func:main = int32(cstring[]:_~argv) {
 func:failsafe = int32(Error:e) {
     pick (e) {
         (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) { exit 70i32; },
-        (LimitViolated, DivByZero, DivOverflow) { exit 65i32; },
+        (LimitViolated) { exit 65i32; },
+        (DivByZero) { exit 66i32; },
+        (DivOverflow) { exit 67i32; },
         (*) { exit 1i32; }
     }
     exit 1i32;

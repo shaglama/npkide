@@ -13,7 +13,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkspaceManifestPort;
-use nitpick_syntax::{parse_syntax_tree, SyntaxKind};
+use nitpick_syntax::{lex, parse_syntax_tree, SyntaxKind};
 use toml_edit::DocumentMut;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum ItemKind {
     Error,
     Rules,
     Extern,
+    Unit,
+    Macro,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,25 +47,114 @@ pub struct ItemTree {
     pub interface_blake3: String,
 }
 
-fn extract_decl_name(text: &str, keyword: &str) -> String {
-    if let Some(pos) = text.find(&format!("{keyword}:")) {
-        let rest = &text[pos + keyword.len() + 1..];
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '"')
-            .collect();
-        return name.trim_matches('"').to_owned();
-    }
-    if keyword == "Rules" {
-        if let Some(pos) = text.find(">:") {
-            let rest = &text[pos + 2..];
-            return rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
+fn extract_decl_name_and_pub(text: &str, keyword: &str) -> (String, bool) {
+    let (tokens, _) = lex(text);
+    let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+    let mut i = 0;
+    let mut is_pub = false;
+    while i < code.len() {
+        // Skip leading `#[...]` attributes
+        if code[i].kind == SyntaxKind::Hash
+            && code
+                .get(i + 1)
+                .is_some_and(|t| t.kind == SyntaxKind::LBracket)
+        {
+            i += 2;
+            let mut depth = 1usize;
+            while i < code.len() && depth > 0 {
+                match code[i].kind {
+                    SyntaxKind::LBracket => depth += 1,
+                    SyntaxKind::RBracket => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
         }
+        if code[i].kind == SyntaxKind::Keyword && code[i].text == "pub" {
+            is_pub = true;
+            i += 1;
+            continue;
+        }
+        if code[i].kind == SyntaxKind::Keyword && code[i].text == keyword {
+            let mut j = i + 1;
+            if keyword == "Rules" && code.get(j).is_some_and(|t| t.kind == SyntaxKind::LAngle) {
+                let mut depth = 0usize;
+                while j < code.len() {
+                    match code[j].kind {
+                        SyntaxKind::LAngle => depth += 1,
+                        SyntaxKind::RAngle => {
+                            depth = depth.saturating_sub(1);
+                            j += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        SyntaxKind::Shr => {
+                            depth = depth.saturating_sub(2);
+                            j += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if code.get(j).is_some_and(|t| t.kind == SyntaxKind::Colon) {
+                j += 1;
+                // Blanket impl `impl:<T: Trait>:Target:Trait`
+                if keyword == "impl" && code.get(j).is_some_and(|t| t.kind == SyntaxKind::LAngle) {
+                    let mut depth = 0usize;
+                    while j < code.len() {
+                        match code[j].kind {
+                            SyntaxKind::LAngle => depth += 1,
+                            SyntaxKind::RAngle => {
+                                depth = depth.saturating_sub(1);
+                                j += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if code.get(j).is_some_and(|t| t.kind == SyntaxKind::Colon) {
+                        j += 1;
+                    }
+                }
+                if let Some(name_tok) = code.get(j) {
+                    let cleaned = name_tok.text.trim_matches('"');
+                    if !cleaned.is_empty() {
+                        return (cleaned.to_owned(), is_pub);
+                    }
+                }
+            }
+            break;
+        }
+        i += 1;
     }
-    "unknown".to_owned()
+    ("unknown".to_owned(), is_pub)
+}
+
+fn normalized_interface_text(kind: ItemKind, text: &str) -> String {
+    let (tokens, _) = lex(text);
+    let mut out = String::new();
+    for tok in tokens.iter().filter(|t| !t.kind.is_trivia()) {
+        if matches!(kind, ItemKind::Func) && tok.kind == SyntaxKind::LBrace {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok.text);
+    }
+    out
 }
 
 pub fn build_item_tree(source: &str) -> ItemTree {
@@ -75,7 +166,7 @@ pub fn build_item_tree(source: &str) -> ItemTree {
     for child in root.children() {
         let kind = match child.kind() {
             SyntaxKind::ModDecl => {
-                let name = extract_decl_name(&child.text().to_string(), "mod");
+                let (name, _) = extract_decl_name_and_pub(&child.text().to_string(), "mod");
                 module_name = Some(name);
                 continue;
             }
@@ -87,13 +178,14 @@ pub fn build_item_tree(source: &str) -> ItemTree {
             SyntaxKind::ErrorDecl => (ItemKind::Error, "error"),
             SyntaxKind::RulesDecl => (ItemKind::Rules, "Rules"),
             SyntaxKind::ExternDecl => (ItemKind::Extern, "extern"),
+            SyntaxKind::UnitDecl => (ItemKind::Unit, "unit"),
+            SyntaxKind::MacroDecl => (ItemKind::Macro, "macro"),
             _ => continue,
         };
         let text = child.text().to_string();
-        let sig_slice = text.split('{').next().unwrap_or(&text).trim();
+        let sig_slice = normalized_interface_text(kind.0.clone(), &text);
         let sig_hash = blake3::hash(sig_slice.as_bytes()).to_hex().to_string();
-        let is_pub = text.trim_start().starts_with("pub ");
-        let name = extract_decl_name(&text, kind.1);
+        let (name, is_pub) = extract_decl_name_and_pub(&text, kind.1);
         iface_hasher.update(sig_slice.as_bytes());
         iface_hasher.update(b"\n");
         items.push(ItemEntry {
@@ -166,14 +258,39 @@ fn layered_config(
     workspace: Option<&toml::Value>,
 ) -> ProtoResult<LayeredIdeConfig> {
     let mut profile = IdeProfile::Standard;
-    for layer in [user, workspace].into_iter().flatten() {
+    let mut user_profile = IdeProfile::Standard;
+    for (idx, layer) in [user, workspace].into_iter().enumerate() {
+        let Some(layer) = layer else { continue };
+        let Some(table) = layer.as_table() else {
+            return Err(config_error("root must be a TOML table"));
+        };
+        for key in table.keys() {
+            if !matches!(
+                key.as_str(),
+                "profile" | "toolchain" | "formatter" | "verify" | "mcp_server"
+            ) {
+                return Err(config_error(format!("unknown top-level key `{key}`")));
+            }
+        }
         if let Some(value) = layer.get("profile") {
             profile = value
                 .clone()
                 .try_into()
                 .map_err(|e| config_error(format!("profile: {e}")))?;
+            if idx == 0 {
+                user_profile = profile;
+            }
         }
     }
+    let user_extra_picky = user
+        .and_then(|u| u.get("toolchain"))
+        .and_then(|t| t.get("extra_picky_no_wildx"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or_else(|| {
+            profile_defaults(user_profile)
+                .toolchain
+                .extra_picky_no_wildx
+        });
     let mut cfg = profile_defaults(profile);
     for (layer, is_workspace) in [(user, false), (workspace, true)] {
         let Some(layer) = layer else { continue };
@@ -212,6 +329,7 @@ fn layered_config(
             if cfg.mcp_server.transport == McpTransportMode::UdsOnly {
                 next.mcp_server.transport = McpTransportMode::UdsOnly;
             }
+            next.toolchain.extra_picky_no_wildx |= user_extra_picky;
         }
         for (key, value, min, max) in [
             (
@@ -336,6 +454,7 @@ pub fn toolchain_env(
     let mut plan = ToolchainEnv::default();
     for (key, variable, value) in [
         ("npkc_path", "NPKC", &toolchain.npkc_path),
+        ("npkg_path", "NPKG", &toolchain.npkg_path),
         ("z3_path", "Z3", &toolchain.z3_path),
     ] {
         let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
@@ -479,7 +598,15 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
         let mut dependencies = BTreeMap::new();
         if let Some(deps) = doc.get("dependencies").and_then(toml::Value::as_table) {
             for (name, spec) in deps {
-                if let Some(tbl) = spec.as_table() {
+                if let Some(ver) = spec.as_str() {
+                    dependencies.insert(
+                        name.clone(),
+                        DependencySourceReq::RegistryStub {
+                            version: ver.to_owned(),
+                            registry: "ailp-official".to_owned(),
+                        },
+                    );
+                } else if let Some(tbl) = spec.as_table() {
                     if let Some(path) = tbl.get("path").and_then(toml::Value::as_str) {
                         dependencies.insert(
                             name.clone(),

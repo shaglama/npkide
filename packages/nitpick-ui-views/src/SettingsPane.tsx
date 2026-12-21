@@ -1,4 +1,5 @@
 import type { NitpickIdeConfigV1 } from "@nitpick/protocol";
+import { useEffect, useState } from "react";
 
 export interface DoctorEntry {
   readonly found: boolean;
@@ -10,18 +11,61 @@ export interface DoctorEntry {
 export interface SettingsPaneProps {
   readonly config: NitpickIdeConfigV1;
   readonly doctor?: Readonly<Record<string, DoctorEntry>>;
-  readonly onPatchConfig?: (tomlPatch: string) => void;
+  readonly workspaceRoot?: string;
+  readonly onRefreshDoctor?: () => void;
+  readonly onPatchConfig?: (tomlPatch: string) => Promise<string | null | void> | void;
 }
 
-export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProps) {
+export function SettingsPane({
+  config,
+  doctor,
+  workspaceRoot,
+  onRefreshDoctor,
+  onPatchConfig,
+}: SettingsPaneProps) {
   const mcp = config.mcp_server;
-  const access = !mcp.enabled ? "Disabled" : mcp.transport === "uds_only" ? "Unix socket only" : "Unix socket and loopback HTTP";
+  const access = !mcp.enabled
+    ? "Disabled"
+    : mcp.transport === "uds_only"
+      ? "Unix socket only"
+      : "Unix socket and loopback HTTP";
+
+  const [maxWidth, setMaxWidth] = useState(String(config.formatter.max_width));
+  const [tier1Rlimit, setTier1Rlimit] = useState(String(config.verify.tier1_rlimit));
+  const [tier1Timeout, setTier1Timeout] = useState(String(config.verify.tier1_timeout_ms));
+  const [tier2Rlimit, setTier2Rlimit] = useState(String(config.verify.tier2_rlimit));
+  const [tier2Timeout, setTier2Timeout] = useState(String(config.verify.tier2_timeout_ms));
+  const [patchError, setPatchError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setMaxWidth(String(config.formatter.max_width));
+    setTier1Rlimit(String(config.verify.tier1_rlimit));
+    setTier1Timeout(String(config.verify.tier1_timeout_ms));
+    setTier2Rlimit(String(config.verify.tier2_rlimit));
+    setTier2Timeout(String(config.verify.tier2_timeout_ms));
+  }, [config]);
+
+  async function applyPatch(toml: string) {
+    setPatchError(null);
+    const res = await onPatchConfig?.(toml);
+    if (typeof res === "string" && res) setPatchError(res);
+  }
+
+  const stdioCommand = `nitpick-mcp-stdio --workspace ${workspaceRoot || "/absolute/path/to/project"}`;
+
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
-        <span className="npk-pane-title">Settings (.nitpick/ide.toml) & Toolchain Doctor</span>
+        <span className="npk-pane-title">Settings (.nitpick/ide.toml) &amp; Toolchain Doctor</span>
         <span className="npk-badge npk-badge-info">profile: {config.profile}</span>
       </div>
+
+      {patchError ? (
+        <div className="npk-alert npk-alert-err" role="alert">
+          {patchError}
+        </div>
+      ) : null}
 
       <div className="npk-section">
         <div className="npk-section-label">Profile Preset</div>
@@ -30,8 +74,9 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
             <button
               key={p}
               type="button"
+              aria-pressed={config.profile === p}
               className={`npk-btn ${config.profile === p ? "npk-btn-primary" : ""}`}
-              onClick={() => onPatchConfig?.(`profile = "${p}"\n`)}
+              onClick={() => void applyPatch(`profile = "${p}"\n`)}
             >
               {p}
             </button>
@@ -44,31 +89,165 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
         <table className="npk-table">
           <tbody>
             <tr>
-              <td>Formatter max_width</td>
-              <td className="npk-mono">{config.formatter.max_width}</td>
+              <th scope="row">Formatter max_width</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <span className="npk-inline-row">
+                    <input
+                      type="number"
+                      min={20}
+                      max={400}
+                      aria-label="Formatter max_width"
+                      className="npk-input npk-mono"
+                      style={{ maxWidth: 96 }}
+                      value={maxWidth}
+                      onChange={(e) => setMaxWidth(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="npk-btn"
+                      onClick={() => {
+                        const n = Number.parseInt(maxWidth, 10);
+                        if (!Number.isFinite(n) || n < 20) {
+                          setPatchError("max_width must be at least 20");
+                          return;
+                        }
+                        void applyPatch(`[formatter]\nmax_width = ${n}\n`);
+                      }}
+                    >
+                      Apply
+                    </button>
+                  </span>
+                ) : (
+                  config.formatter.max_width
+                )}
+              </td>
             </tr>
             <tr>
-              <td>Reject wildx (--extra-picky)</td>
-              <td className="npk-mono">{String(config.toolchain.extra_picky_no_wildx)}</td>
+              <th scope="row">Reject wildx (--extra-picky)</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <button
+                    type="button"
+                    className="npk-btn"
+                    aria-pressed={config.toolchain.extra_picky_no_wildx}
+                    onClick={() =>
+                      void applyPatch(
+                        `[toolchain]\nextra_picky_no_wildx = ${!config.toolchain.extra_picky_no_wildx}\n`,
+                      )
+                    }
+                  >
+                    {String(config.toolchain.extra_picky_no_wildx)}
+                  </button>
+                ) : (
+                  String(config.toolchain.extra_picky_no_wildx)
+                )}
+              </td>
             </tr>
             <tr>
-              <td>Workbench verification</td>
+              <th scope="row">Workbench verification</th>
               <td>Manual · Verify Z3</td>
             </tr>
             <tr>
-              <td>Tier 1 · Z3 limit / timeout per batch</td>
-              <td className="npk-mono">{config.verify.tier1_rlimit.toLocaleString()} / {config.verify.tier1_timeout_ms / 1000} s</td>
+              <th scope="row">Tier 1 · Z3 limit / timeout per batch</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <span className="npk-inline-row" style={{ flexWrap: "wrap" }}>
+                    <input
+                      type="number"
+                      min={1000}
+                      aria-label="Tier 1 Z3 rlimit"
+                      className="npk-input npk-mono"
+                      style={{ maxWidth: 110 }}
+                      value={tier1Rlimit}
+                      onChange={(e) => setTier1Rlimit(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      min={200}
+                      aria-label="Tier 1 Z3 timeout ms"
+                      className="npk-input npk-mono"
+                      style={{ maxWidth: 90 }}
+                      value={tier1Timeout}
+                      onChange={(e) => setTier1Timeout(e.target.value)}
+                    />
+                    <span className="npk-sub">ms</span>
+                    <button
+                      type="button"
+                      className="npk-btn"
+                      onClick={() => {
+                        const rl = Number.parseInt(tier1Rlimit, 10);
+                        const tm = Number.parseInt(tier1Timeout, 10);
+                        if (!Number.isFinite(rl) || rl < 1000 || !Number.isFinite(tm) || tm < 200) {
+                          setPatchError("Tier 1 requires rlimit >= 1000 and timeout >= 200ms");
+                          return;
+                        }
+                        void applyPatch(
+                          `[verify]\ntier1_rlimit = ${rl}\ntier1_timeout_ms = ${tm}\n`,
+                        );
+                      }}
+                    >
+                      Apply
+                    </button>
+                  </span>
+                ) : (
+                  `${config.verify.tier1_rlimit.toLocaleString()} / ${config.verify.tier1_timeout_ms / 1000} s`
+                )}
+              </td>
             </tr>
             <tr>
-              <td>Tier 2 · Z3 limit / timeout per batch</td>
-              <td className="npk-mono">{config.verify.tier2_rlimit.toLocaleString()} / {config.verify.tier2_timeout_ms / 1000} s</td>
+              <th scope="row">Tier 2 · Z3 limit / timeout per batch</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <span className="npk-inline-row" style={{ flexWrap: "wrap" }}>
+                    <input
+                      type="number"
+                      min={1000}
+                      aria-label="Tier 2 Z3 rlimit"
+                      className="npk-input npk-mono"
+                      style={{ maxWidth: 110 }}
+                      value={tier2Rlimit}
+                      onChange={(e) => setTier2Rlimit(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      min={200}
+                      aria-label="Tier 2 Z3 timeout ms"
+                      className="npk-input npk-mono"
+                      style={{ maxWidth: 90 }}
+                      value={tier2Timeout}
+                      onChange={(e) => setTier2Timeout(e.target.value)}
+                    />
+                    <span className="npk-sub">ms</span>
+                    <button
+                      type="button"
+                      className="npk-btn"
+                      onClick={() => {
+                        const rl = Number.parseInt(tier2Rlimit, 10);
+                        const tm = Number.parseInt(tier2Timeout, 10);
+                        if (!Number.isFinite(rl) || rl < 1000 || !Number.isFinite(tm) || tm < 200) {
+                          setPatchError("Tier 2 requires rlimit >= 1000 and timeout >= 200ms");
+                          return;
+                        }
+                        void applyPatch(
+                          `[verify]\ntier2_rlimit = ${rl}\ntier2_timeout_ms = ${tm}\n`,
+                        );
+                      }}
+                    >
+                      Apply
+                    </button>
+                  </span>
+                ) : (
+                  `${config.verify.tier2_rlimit.toLocaleString()} / ${config.verify.tier2_timeout_ms / 1000} s`
+                )}
+              </td>
             </tr>
             <tr>
-              <td>MCP access at startup</td>
+              <th scope="row">MCP access at startup</th>
               <td>{access}</td>
             </tr>
             <tr>
-              <td>MCP diff approval</td>
+              <th scope="row">MCP diff approval</th>
               <td>{config.mcp_server.require_diff_approval ? "Required" : "Not required"}</td>
             </tr>
           </tbody>
@@ -77,12 +256,21 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
 
       {doctor ? (
         <div className="npk-section">
-          <div className="npk-section-label">Toolchain Doctor</div>
+          <div className="npk-card-title-row">
+            <div className="npk-section-label">Toolchain Doctor</div>
+            {onRefreshDoctor ? (
+              <button type="button" className="npk-btn" onClick={onRefreshDoctor}>
+                Re-run Doctor
+              </button>
+            ) : null}
+          </div>
           <table className="npk-table">
             <tbody>
               {Object.entries(doctor).map(([name, info]) => (
                 <tr key={name}>
-                  <td className="npk-mono">{name}</td>
+                  <th scope="row" className="npk-mono">
+                    {name}
+                  </th>
                   <td>
                     <span
                       className={`npk-badge ${info.ok ? "npk-badge-ok" : info.found ? "npk-badge-err" : "npk-badge-muted"}`}
@@ -100,13 +288,28 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
         </div>
       ) : null}
 
-      {mcp.enabled && <div className="npk-section">
-        <div className="npk-section-label">Connect an MCP client over stdio</div>
-        <p>Use the absolute path to the workspace open in Anvil.</p>
-        <code className="npk-code-block">
-          nitpick-mcp-stdio --workspace /absolute/path/to/project
-        </code>
-      </div>}
+      {mcp.enabled && (
+        <div className="npk-section">
+          <div className="npk-card-title-row">
+            <div className="npk-section-label">Connect an MCP client over stdio</div>
+            <button
+              type="button"
+              className="npk-btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(stdioCommand);
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1800);
+              }}
+            >
+              {copied ? "Copied" : "Copy command"}
+            </button>
+          </div>
+          <p className="npk-sub" style={{ margin: 0 }}>
+            Use the absolute path to the workspace open in Anvil.
+          </p>
+          <code className="npk-code-block">{stdioCommand}</code>
+        </div>
+      )}
     </div>
   );
 }

@@ -18,7 +18,9 @@ use nitpick_hir::WorkspaceManifestService;
 use nitpick_limits::LimitRuleAnalyzer;
 use nitpick_oracle::NpkcOracle;
 use nitpick_pkg::PackageResolverService;
-use nitpick_proto::constants::{MCP_VERSION_2025_11_25, MCP_VERSION_2026_07_28};
+use nitpick_proto::constants::{
+    MCP_ERR_UNSUPPORTED_VERSION, MCP_VERSION_2025_11_25, MCP_VERSION_2026_07_28,
+};
 use nitpick_proto::domain::{NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
 use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
@@ -37,8 +39,8 @@ use crate::auth::{
     verify_origin_allowed, verify_token_constant_time,
 };
 use crate::tools::{
-    dispatch_tool_call, get_prompt, list_prompts_payload, list_resources_payload,
-    list_tools_payload, read_resource,
+    dispatch_tool_call, get_prompt, list_prompts_payload, list_resource_templates_payload,
+    list_resources_payload, list_tools_payload, path_to_file_uri, read_resource,
 };
 
 /// Header the workbench UI sends its token in. Deliberately not the MCP
@@ -93,21 +95,23 @@ impl AppState {
         ui_dist: Option<PathBuf>,
     ) -> Result<Self, String> {
         let docs = OfflineDocsIndex::from_bundled().map_err(|e| e.to_string())?;
-        let z3 = Z3VerifierService::in_memory().map_err(|e| e.to_string())?;
-        let chat_db = workspace_root
-            .join(".nitpick")
-            .join("state")
-            .join("workbench.sqlite3");
+        let state_dir = workspace_root.join(".nitpick").join("state");
+        let chat_db = state_dir.join("workbench.sqlite3");
+        let z3_db = state_dir.join("z3_cache.sqlite3");
         for subpath in [
             ".nitpick",
             ".nitpick/ide.toml",
             ".nitpick/state",
             ".nitpick/state/workbench.sqlite3",
+            ".nitpick/state/z3_cache.sqlite3",
         ] {
             if workspace_root.join(subpath).is_symlink() {
                 return Err(format!("linked workbench state path: {subpath}"));
             }
         }
+        let z3 = Z3VerifierService::with_cache_file(&z3_db)
+            .or_else(|_| Z3VerifierService::in_memory())
+            .map_err(|e| e.to_string())?;
         let mcp = WorkspaceManifestService::new()
             .config_for_workspace(&workspace_root)
             .map_err(|e| e.to_string())?
@@ -206,6 +210,9 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/workbench/proof/:job",
                 get(api_proof).delete(cancel_proof),
             )
+            .route("/api/workbench/proof/repro", post(api_proof_repro))
+            .route("/api/workbench/borrows", post(api_borrows))
+            .route("/api/workbench/limits/eval", post(api_limits_eval))
             .route("/api/workbench/docs", get(api_docs_search))
             .route("/api/workbench/docs/example", get(api_docs_example))
             .route("/api/workbench/docs/section", get(api_docs_section))
@@ -298,24 +305,29 @@ async fn handle_mcp_post(
     if method.starts_with("notifications/") && body.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
-    let version =
-        if params.get("protocolVersion").and_then(Value::as_str) == Some(MCP_VERSION_2025_11_25) {
-            MCP_VERSION_2025_11_25
-        } else {
-            MCP_VERSION_2026_07_28
-        };
+    let requested_version = params.get("protocolVersion").and_then(Value::as_str);
+    let version = match requested_version {
+        None | Some(MCP_VERSION_2026_07_28) => Ok(MCP_VERSION_2026_07_28),
+        Some(MCP_VERSION_2025_11_25) => Ok(MCP_VERSION_2025_11_25),
+        Some(other) => Err((
+            MCP_ERR_UNSUPPORTED_VERSION,
+            format!("unsupported MCP protocolVersion `{other}`"),
+        )),
+    };
     let result: Result<Value, (i32, String)> = match method {
         "ping" => Ok(json!({})),
-        "server/discover" | "initialize" => Ok(json!({
-            "protocolVersion": version,
-            "supportedVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25],
-            "serverInfo": { "name": "nitpickd", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": {
-                "tools": { "listChanged": false },
-                "resources": { "subscribe": false },
-                "prompts": { "listChanged": false }
-            }
-        })),
+        "server/discover" | "initialize" => version.map(|ver| {
+            json!({
+                "protocolVersion": ver,
+                "supportedVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25],
+                "serverInfo": { "name": "nitpickd", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false },
+                    "prompts": { "listChanged": false }
+                }
+            })
+        }),
         "tools/list" => Ok(list_tools_payload()),
         "tools/call" => {
             let tn = tool_name.unwrap_or("");
@@ -326,6 +338,7 @@ async fn handle_mcp_post(
             dispatch_tool_call(&state, tn, &args).await
         }
         "resources/list" => Ok(list_resources_payload()),
+        "resources/templates/list" => Ok(list_resource_templates_payload()),
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             read_resource(&state, uri).await
@@ -387,17 +400,29 @@ fn tool_report() -> Json<Value> {
 }
 
 fn collect_ws_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
-    collect_ws_files_at(root, cur, out, 0);
+    let mut visited = 0usize;
+    collect_ws_files_at(root, cur, out, 0, &mut visited);
 }
 
-fn collect_ws_files_at(root: &Path, cur: &Path, out: &mut Vec<String>, depth: usize) {
-    if depth > 24 || out.len() >= 4000 {
+fn collect_ws_files_at(
+    root: &Path,
+    cur: &Path,
+    out: &mut Vec<String>,
+    depth: usize,
+    visited: &mut usize,
+) {
+    const MAX_VISITED: usize = 20_000;
+    if depth > 24 || out.len() >= 4_000 || *visited >= MAX_VISITED {
         return;
     }
     let Ok(entries) = fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
+        if *visited >= MAX_VISITED || out.len() >= 4_000 {
+            break;
+        }
+        *visited += 1;
         let p = entry.path();
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if matches!(
@@ -409,8 +434,11 @@ fn collect_ws_files_at(root: &Path, cur: &Path, out: &mut Vec<String>, depth: us
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        if kind.is_symlink() {
+            continue;
+        }
         if kind.is_dir() {
-            collect_ws_files_at(root, &p, out, depth + 1);
+            collect_ws_files_at(root, &p, out, depth + 1, visited);
         } else if kind.is_file()
             && matches!(
                 p.extension().and_then(|s| s.to_str()),
@@ -425,11 +453,17 @@ fn collect_ws_files_at(root: &Path, cur: &Path, out: &mut Vec<String>, depth: us
 }
 
 async fn api_list_files(State(state): State<AppState>) -> Json<Value> {
-    let root = state.wb.workspace_root();
-    let mut files = Vec::new();
-    collect_ws_files(root, root, &mut files);
-    files.sort();
-    Json(json!({ "workspaceRoot": root.display().to_string(), "files": files }))
+    let root = state.wb.workspace_root().to_path_buf();
+    let root_display = root.display().to_string();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        collect_ws_files(&root, &root, &mut files);
+        files.sort();
+        files
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "workspaceRoot": root_display, "files": files }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -652,7 +686,7 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
             Default::default(),
         )
     });
-    let uri = format!("file:///{}", req.rel_path);
+    let uri = path_to_file_uri(&state.wb.workspace_root().join(&req.rel_path));
     let analyzer = FailsafeGraphAnalyzer::with_source(&uri, &req.content);
     // Section failures are reported per section: a null pane must mean
     // "nothing to show", never "this analyzer broke".
@@ -672,12 +706,22 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         .as_ref()
         .and_then(|dag| analyzer.synthesize_failsafe_arms(dag, 65).ok())
         .unwrap_or_default();
-    let target_fn = req.fn_name.as_deref().unwrap_or("main");
-    let borrows = match BorrowAnalyzer::with_source(&req.content).compute_borrow_swimlanes(
-        &bundle,
-        &req.rel_path,
-        target_fn,
-    ) {
+    let borrow_analyzer = BorrowAnalyzer::with_source(&req.content);
+    let functions = borrow_analyzer.function_names();
+    let target_fn = req
+        .fn_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            functions
+                .iter()
+                .find(|n| n.as_str() == "main")
+                .map(String::as_str)
+        })
+        .or_else(|| functions.first().map(String::as_str))
+        .unwrap_or("main");
+    let borrows = match borrow_analyzer.compute_borrow_swimlanes(&bundle, &req.rel_path, target_fn)
+    {
         Ok(m) => Some(m),
         Err(e) => {
             section_errors.insert("borrows".to_owned(), json!(e.to_string()));
@@ -789,6 +833,7 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         "quickfixes": quickfixes,
         "failsafe": failsafe,
         "borrows": borrows,
+        "functions": functions,
         "limits": limits,
         "proofStatus": proof_status,
         "proofJobId": proof_job_id,
@@ -881,10 +926,120 @@ async fn api_docs_example(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BorrowsReq {
+    rel_path: String,
+    content: String,
+    fn_name: Option<String>,
+}
+
+async fn api_borrows(Json(req): Json<BorrowsReq>) -> Response {
+    let analyzer = BorrowAnalyzer::with_source(&req.content);
+    let functions = analyzer.function_names();
+    let target = req
+        .fn_name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            functions
+                .iter()
+                .find(|n| n.as_str() == "main")
+                .map(String::as_str)
+        })
+        .or_else(|| functions.first().map(String::as_str))
+        .unwrap_or("main");
+    let empty = NpkcAnalysisBundle {
+        clean_exit: true,
+        diagnostics: Vec::new(),
+        reach_arms: Vec::new(),
+        raw_escape_refs: String::new(),
+        smt_rows: Vec::new(),
+        emitted_ll_path: None,
+    };
+    match analyzer.compute_borrow_swimlanes(&empty, &req.rel_path, target) {
+        Ok(borrows) => Json(json!({ "borrows": borrows, "functions": functions })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LimitsEvalReq {
+    content: String,
+    rule_name: Option<String>,
+    #[serde(default)]
+    samples: Vec<String>,
+    sub_rule: Option<String>,
+    super_rule: Option<String>,
+}
+
+async fn api_limits_eval(Json(req): Json<LimitsEvalReq>) -> Response {
+    let analyzer = LimitRuleAnalyzer::from_source(&req.content);
+    let evaluated = req.rule_name.as_deref().map(|rule| {
+        analyzer
+            .evaluate_samples(rule, &req.samples)
+            .into_iter()
+            .map(|(literal, ok)| json!({ "literal": literal, "ok": ok }))
+            .collect::<Vec<_>>()
+    });
+    let subsumption = match (req.sub_rule.as_deref(), req.super_rule.as_deref()) {
+        (Some(sub), Some(sup)) => match analyzer.check_rule_subsumption(sub, sup).await {
+            Ok(cex) => Some(json!({
+                "subRule": sub,
+                "superRule": sup,
+                "subsumed": cex.is_none(),
+                "counterexample": cex,
+            })),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        },
+        _ => None,
+    };
+    Json(json!({ "samples": evaluated, "subsumption": subsumption })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProofReproReq {
+    obligation_id: String,
+    symbol: Option<String>,
+    kind: Option<String>,
+    line: Option<u32>,
+    rel_path: Option<String>,
+    counterexample: Option<std::collections::BTreeMap<String, String>>,
+}
+
+async fn api_proof_repro(
+    State(state): State<AppState>,
+    Json(req): Json<ProofReproReq>,
+) -> Response {
+    let code = state.z3.synthesize_repro_with_context(
+        &req.obligation_id,
+        req.symbol.as_deref(),
+        req.kind.as_deref(),
+        req.line,
+        req.rel_path.as_deref(),
+        req.counterexample.as_ref(),
+    );
+    Json(json!({ "obligationId": req.obligation_id, "code": code })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SavedRunReq {
     rel_path: String,
     // Legacy comparison requests have no editor revision.
     expected_base_sha256: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 fn saved_entry(state: &AppState, req: &SavedRunReq) -> Result<PathBuf, (StatusCode, Json<Value>)> {
@@ -925,7 +1080,7 @@ async fn api_trap(State(state): State<AppState>, Json(req): Json<SavedRunReq>) -
         Ok(full) => full,
         Err(err) => return err.into_response(),
     };
-    match nitpick_dap::trap::trap_backtrace(&full.display().to_string(), &[]).await {
+    match nitpick_dap::trap::trap_backtrace(&full.display().to_string(), &req.args).await {
         Ok(report) => Json(report).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
@@ -938,7 +1093,7 @@ async fn api_diffopt(State(state): State<AppState>, Json(req): Json<SavedRunReq>
     };
     match state
         .diffopt
-        .run_dual_leg(&full.display().to_string(), &[], 5_000)
+        .run_dual_leg(&full.display().to_string(), &req.args, 5_000)
         .await
     {
         Ok(rep) => {
@@ -988,6 +1143,13 @@ struct ChatPostReq {
 }
 
 async fn api_chat_post(State(state): State<AppState>, Json(req): Json<ChatPostReq>) -> Response {
+    if req.markdown.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "message markdown must not be empty" })),
+        )
+            .into_response();
+    }
     let tid = req.thread_id.as_deref().unwrap_or("default");
     match state.chat.submit_user_reply(tid, &req.markdown) {
         Ok(msg) => (
@@ -1141,9 +1303,46 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
+fn escape_html_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_asset_request(rel: &str) -> bool {
+    rel.starts_with("assets/")
+        || matches!(
+            Path::new(rel).extension().and_then(|s| s.to_str()),
+            Some(
+                "js" | "mjs"
+                    | "css"
+                    | "json"
+                    | "svg"
+                    | "png"
+                    | "wasm"
+                    | "ttf"
+                    | "woff2"
+                    | "map"
+                    | "ico"
+            )
+        )
+}
+
 async fn handle_static_ui(State(state): State<AppState>, uri: Uri) -> Response {
     let Some(dist) = state.ui_dist.as_deref() else {
         return (StatusCode::NOT_FOUND, "UI bundle not mounted").into_response();
+    };
+    let Ok(canon_dist) = fs::canonicalize(dist) else {
+        return (StatusCode::NOT_FOUND, "UI bundle missing").into_response();
     };
     let req_path = uri.path().trim_start_matches('/');
     let rel = if req_path.is_empty() {
@@ -1157,21 +1356,32 @@ async fn handle_static_ui(State(state): State<AppState>, uri: Uri) -> Response {
     if !safe_ok {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
-    let mut candidate = dist.join(rel);
-    if !candidate.is_file() {
-        candidate = dist.join("index.html");
-    }
-    match fs::read(&candidate) {
+    let candidate = dist.join(rel);
+    let resolved = if candidate.is_file() {
+        match fs::canonicalize(&candidate) {
+            Ok(p) if p.starts_with(&canon_dist) => p,
+            _ => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
+        }
+    } else if is_asset_request(rel) {
+        return (StatusCode::NOT_FOUND, "asset not found").into_response();
+    } else {
+        let index = dist.join("index.html");
+        match fs::canonicalize(&index) {
+            Ok(p) if p.starts_with(&canon_dist) => p,
+            _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    };
+    match fs::read(&resolved) {
         Ok(bytes) => {
-            let ct = content_type_for(&candidate);
-            if candidate.file_name().is_some_and(|n| n == "index.html") {
+            let ct = content_type_for(&resolved);
+            if resolved.file_name().is_some_and(|n| n == "index.html") {
                 // The workbench token rides in a meta tag; the page must not
                 // be cached, or a restarted daemon's token would never reach
                 // an already-open browser.
                 let html = String::from_utf8_lossy(&bytes);
                 let meta = format!(
                     "<meta name=\"nitpick-ui-token\" content=\"{}\">",
-                    state.ui_token
+                    escape_html_attr(&state.ui_token)
                 );
                 let served = if let Some(at) = html.find("<head>") {
                     let mut out = String::with_capacity(html.len() + meta.len());

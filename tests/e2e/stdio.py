@@ -44,6 +44,15 @@ def lsp() -> None:
         request("textDocument/formatting", {
             "textDocument": doc, "options": {"tabSize": 4, "insertSpaces": True},
         }, 4),
+        request("textDocument/rangeFormatting", {
+            "textDocument": doc,
+            "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 25}},
+            "options": {"tabSize": 4, "insertSpaces": True},
+        }, 10),
+        request("textDocument/foldingRange", {"textDocument": doc}, 11),
+        request("textDocument/semanticTokens/full", {"textDocument": doc}, 12),
+        request("nitpick/borrowRanges", {"textDocument": doc, "position": {"line": 2, "character": 15}}, 13),
+        request("nitpick/limitInference", {"textDocument": doc}, 14),
         request("textDocument/didChange", {
             "textDocument": {**doc, "version": 2}, "contentChanges": [{"text": "failsafe"}],
         }),
@@ -67,12 +76,17 @@ def lsp() -> None:
         else:
             assert "result" in msg, msg
             replies[msg["id"]] = msg["result"]
-    assert len(replies) == 6
+    assert len(replies) == 11
     assert diagnostics[0][0]["code"] == "NITPICK-LEX-003" and diagnostics[1:] == [[], []]
     edit = replies[2][0]["edit"]["changes"][uri][0]
     assert edit["newText"] == "0FFhexu8" and edit["range"] == diagnostics[0][0]["range"]
     assert replies[3][0]["name"] == "main" and replies[3][0]["selectionRange"]["start"]["line"] == 1
     assert replies[4][0]["range"]["end"] == {"line": 4, "character": 2}
+    assert isinstance(replies[10], list) and replies[10]
+    assert isinstance(replies[11], list) and len(replies[11]) >= 1
+    assert isinstance(replies[12]["data"], list) and len(replies[12]["data"]) >= 5
+    assert replies[13]["fnName"] == "main"
+    assert "rules" in replies[14]
     assert "failsafe" in replies[5]["contents"]["value"].lower()
 
 
@@ -174,6 +188,12 @@ def lsp_workspace(root: Path) -> None:
         assert "pub func:twice" in reply(4)["contents"]["value"]
         send("workspace/symbol", {"query": "WIC"}, 5)
         assert reply(5) == [{"name": "twice", "kind": 12, "location": target}]
+        send("textDocument/references", {
+            "textDocument": doc, "position": {"line": 4, "character": 24},
+            "context": {"includeDeclaration": True},
+        }, 7)
+        refs = reply(7)
+        assert len(refs) >= 2 and {r["uri"] for r in refs} == {uri, (src / "helper.npk").as_uri()}, refs
         if shutil.which("npkc") or os.environ.get("NPKC"):
             # npkc emits a byte column. The editor counts UTF-16 code units.
             diags = compiler_says(1, "NITPICK-RESOLVE-002")
@@ -186,6 +206,9 @@ def lsp_workspace(root: Path) -> None:
             compiler_says(2, None)
             send("nitpick/failsafePaths", {"textDocument": doc}, 6)
             assert reply(6)["requiredArms"]
+            send("nitpick/syncFailsafeArms", {"textDocument": doc, "defaultExitCode": 65}, 8)
+            sync_res = reply(8)
+            assert sync_res["uri"] == uri and sync_res["missingArms"] == [], sync_res
             # The compiler must see both the strict profile and its override
             # when settings change on disk without restarting the server.
             config = root / ".nitpick" / "ide.toml"
@@ -229,53 +252,58 @@ def invalid_args(root: Path) -> None:
 
 
 def mcp(root: Path) -> None:
-    with subprocess.Popen(
-        [BIN / "nitpickd", "--mcp", "--workspace", root],
-        stdout=subprocess.PIPE, text=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
-    ) as server:
-        try:
-            assert server.stdout and "listening" in server.stdout.readline()
-            messages = [
-                request("initialize", {"protocolVersion": "2025-11-25"}, 1),
-                request("notifications/initialized", {}),
-                request("tools/list", {}, 2),
-                request("ping", {}, 3),
-            ]
-            result = subprocess.run(
-                [BIN / "nitpick-mcp-stdio", "--workspace", root],
-                input="".join(json.dumps(msg) + "\n" for msg in messages),
-                text=True, stdout=subprocess.PIPE, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
-                check=True, timeout=15,
-            )
-            init, tools, ping = map(json.loads, result.stdout.splitlines())
-            assert init["result"]["protocolVersion"] == "2025-11-25"
-            assert len(tools["result"]["tools"]) == 16
-            assert ping["result"] == {} and ping["id"] == 3
-            # A copied session pointer must not silently connect to another project.
-            other = root / "other"
-            (other / ".nitpick").mkdir(parents=True)
-            pointer = Path(".nitpick/mcp-endpoint.json")
-            (other / pointer).write_bytes((root / pointer).read_bytes())
-            wrong = subprocess.run(
-                [BIN / "nitpick-mcp-stdio", "--workspace", other], input="", text=True,
-                capture_output=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)}, timeout=5,
-            )
-            assert wrong.returncode == 1 and "different workspace" in wrong.stderr
-            # A dead daemon must produce a reply carrying the request's id,
-            # not silence: hard-kill leaves the session files in place.
-            server.kill()
-            server.wait(timeout=5)
-            dead = subprocess.run(
-                [BIN / "nitpick-mcp-stdio", "--workspace", root],
-                input=json.dumps(request("tools/list", {}, 7)) + "\n",
-                text=True, stdout=subprocess.PIPE,
-                env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
-                check=True, timeout=15,
-            )
-            reply = json.loads(dead.stdout.splitlines()[0])
-            assert reply["id"] == 7 and reply["error"]["code"] == -32000, reply
-        finally:
-            server.terminate()
+    with tempfile.TemporaryDirectory(prefix="npk-rt-") as rt_td:
+        env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(root)}
+        with subprocess.Popen(
+            [BIN / "nitpickd", "--mcp", "--workspace", root],
+            stdout=subprocess.PIPE, text=True, env=env,
+        ) as server:
+            try:
+                assert server.stdout and "listening" in server.stdout.readline()
+                messages = [
+                    request("initialize", {"protocolVersion": "2025-11-25"}, 1),
+                    request("notifications/initialized", {}),
+                    request("tools/list", {}, 2),
+                    request("ping", {}, 3),
+                ]
+                result = subprocess.run(
+                    [BIN / "nitpick-mcp-stdio", "--workspace", root],
+                    input="".join(json.dumps(msg) + "\n" for msg in messages) + "{not-json\n",
+                    text=True, stdout=subprocess.PIPE, env=env,
+                    check=True, timeout=15,
+                )
+                lines = [json.loads(line) for line in result.stdout.splitlines()]
+                by_id = {m.get("id"): m for m in lines if m.get("id") is not None}
+                assert by_id[1]["result"]["protocolVersion"] == "2025-11-25"
+                assert len(by_id[2]["result"]["tools"]) == 16
+                assert by_id[3]["result"] == {}
+                parse_errs = [m for m in lines if m.get("error", {}).get("code") == -32700]
+                assert len(parse_errs) == 1, lines
+                # A copied session pointer must not silently connect to another project.
+                other = root / "other"
+                (other / ".nitpick").mkdir(parents=True)
+                pointer = Path(".nitpick/mcp-endpoint.json")
+                (other / pointer).write_bytes((root / pointer).read_bytes())
+                wrong = subprocess.run(
+                    [BIN / "nitpick-mcp-stdio", "--workspace", other], input="", text=True,
+                    capture_output=True, env=env, timeout=5,
+                )
+                assert wrong.returncode == 1 and "different workspace" in wrong.stderr
+                # A dead daemon must produce a reply carrying the request's id,
+                # not silence: hard-kill leaves the session files in place.
+                server.kill()
+                server.wait(timeout=5)
+                dead = subprocess.run(
+                    [BIN / "nitpick-mcp-stdio", "--workspace", root],
+                    input=json.dumps(request("tools/list", {}, 7)) + "\n",
+                    text=True, stdout=subprocess.PIPE,
+                    env=env,
+                    check=True, timeout=15,
+                )
+                reply = json.loads(dead.stdout.splitlines()[0])
+                assert reply["id"] == 7 and reply["error"]["code"] == -32000, reply
+            finally:
+                server.terminate()
 
 
 if __name__ == "__main__":

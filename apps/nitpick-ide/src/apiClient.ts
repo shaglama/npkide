@@ -57,10 +57,80 @@ export interface AnalyzePayload {
   }[];
   readonly failsafe?: FailsafePathsResponse | null;
   readonly borrows?: BorrowRangesResponse | null;
+  readonly functions?: readonly string[];
   readonly limits?: LimitInferenceResponse | null;
   readonly proofStatus?: ProofStatusResponse | null;
   readonly proofJobId?: string | null;
   readonly packageGraph?: PackageGraphResponse | null;
+}
+
+export async function fetchBorrows(
+  relPath: string,
+  content: string,
+  fnName?: string,
+): Promise<{ borrows: BorrowRangesResponse; functions: string[] } | null> {
+  try {
+    const res = await apiFetch("/api/workbench/borrows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ relPath, content, ...(fnName ? { fnName } : {}) }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as { borrows: BorrowRangesResponse; functions: string[] };
+  } catch {
+    return null;
+  }
+}
+
+export async function evalLimitSamples(
+  content: string,
+  opts: {
+    ruleName?: string;
+    samples?: readonly string[];
+    subRule?: string;
+    superRule?: string;
+  },
+): Promise<{
+  samples: { literal: string; ok: boolean }[] | null;
+  subsumption: {
+    subRule: string;
+    superRule: string;
+    subsumed: boolean;
+    counterexample: string | null;
+  } | null;
+} | null> {
+  try {
+    const res = await apiFetch("/api/workbench/limits/eval", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content, ...opts }),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchProofRepro(opts: {
+  obligationId: string;
+  symbol?: string;
+  kind?: string;
+  line?: number;
+  relPath?: string;
+  counterexample?: Readonly<Record<string, string>> | null;
+}): Promise<{ obligationId: string; code: string } | null> {
+  try {
+    const res = await apiFetch("/api/workbench/proof/repro", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(opts),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchDoctor(): Promise<Record<string, DoctorEntry> | null> {
@@ -219,6 +289,7 @@ async function runSaved<T>(
   action: "diffopt" | "trap",
   relPath: string,
   expectedBaseSha256: string,
+  args: readonly string[] = [],
 ): Promise<T | { error: string }> {
   try {
     const res = await apiFetch(
@@ -226,7 +297,7 @@ async function runSaved<T>(
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ relPath, expectedBaseSha256 }),
+        body: JSON.stringify({ relPath, expectedBaseSha256, args }),
       },
       900_000,
     );
@@ -237,11 +308,11 @@ async function runSaved<T>(
   }
 }
 
-export const runDualOpt = (path: string, hash: string) =>
-  runSaved<DualOptDiffResponse>("diffopt", path, hash);
+export const runDualOpt = (path: string, hash: string, args: readonly string[] = []) =>
+  runSaved<DualOptDiffResponse>("diffopt", path, hash, args);
 
-export const runTrap = (path: string, hash: string) =>
-  runSaved<TrapReport>("trap", path, hash);
+export const runTrap = (path: string, hash: string, args: readonly string[] = []) =>
+  runSaved<TrapReport>("trap", path, hash, args);
 
 interface ChatSnapshot {
   threadId: string;
@@ -273,7 +344,11 @@ export async function postChat(markdown: string, threadId = "default"): Promise<
   }
 }
 
-export async function decideProposal(proposalId: string, approve: boolean): Promise<boolean> {
+export async function decideProposal(
+  proposalId: string,
+  approve: boolean,
+  feedback?: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
     const action = approve ? "approve" : "reject";
     const res = await apiFetch(
@@ -281,12 +356,19 @@ export async function decideProposal(proposalId: string, approve: boolean): Prom
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
+        body: JSON.stringify(feedback ? { feedback } : {}),
       },
     );
-    return res.ok;
+    if (!res.ok) {
+      const detail = await res.json().catch(() => null);
+      return {
+        ok: false,
+        error: detail?.error ?? `Proposal ${action} failed (HTTP ${res.status})`,
+      };
+    }
+    return { ok: true };
   } catch {
-    return false;
+    return { ok: false, error: "Could not reach nitpickd to decide proposal" };
   }
 }
 
@@ -300,17 +382,22 @@ export async function fetchConfig(): Promise<NitpickIdeConfigV1 | null> {
   }
 }
 
-export async function patchConfig(tomlPatch: string): Promise<NitpickIdeConfigV1 | null> {
+export async function patchConfig(
+  tomlPatch: string,
+): Promise<{ config: NitpickIdeConfigV1 } | { error: string }> {
   try {
     const res = await apiFetch("/api/workbench/config", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ toml_patch: tomlPatch }),
     });
-    if (!res.ok) return null;
-    return (await res.json()) as NitpickIdeConfigV1;
+    if (!res.ok) {
+      const detail = await res.json().catch(() => null);
+      return { error: detail?.error ?? `Config update failed (HTTP ${res.status})` };
+    }
+    return { config: (await res.json()) as NitpickIdeConfigV1 };
   } catch {
-    return null;
+    return { error: "Could not reach nitpickd to update settings" };
   }
 }
 

@@ -174,6 +174,38 @@ describe("Limit scratchpad", () => {
       evalClause("limit<r_pos>", 5n, new Map([["r_pos", ["$ > 0i32"]]])),
     ).toBe(true);
     expect(evalClause("limit<r_pos>", 5n)).toBeNull();
+    // D-147 balanced ternary/nonary, reversed comparisons, and wide suffixes.
+    expect(parseSimpleLiteral("0Tt")).toBe(-1n);
+    expect(parseSimpleLiteral("1T01tri")).toBe(19n);
+    expect(parseSimpleLiteral("0Bnon")).toBe(-2n);
+    expect(parseSimpleLiteral("1Dnon")).toBe(5n);
+    expect(parseSimpleLiteral("-42i4096")).toBe(-42n);
+    expect(evalClause("0i32 < $", 1n)).toBe(true);
+    expect(evalClause("10i32 >= $", 11n)).toBe(false);
+    expect(evalClause("$ == 0Bnon", -2n)).toBe(true);
+  });
+
+  it("renders Rule Subsumption Check controls when two or more rules exist", () => {
+    const html = renderToStaticMarkup(
+      <LimitStudioPane
+        data={{
+          ...MOCK_LIMIT_INFERENCE,
+          rules: [
+            ...MOCK_LIMIT_INFERENCE.rules,
+            {
+              ruleName: "r_positive",
+              targetType: "int32",
+              clauses: ["$ > 0i32"],
+              intervalSummary: "[1, +inf)",
+              includesVacantZero: false,
+            },
+          ],
+        }}
+        onCheckSubsumption={async () => ({ subsumed: true, counterexample: null })}
+      />,
+    );
+    expect(html).toContain("Rule Subsumption Check");
+    expect(html).toContain("Check subsumption");
   });
 });
 
@@ -190,7 +222,47 @@ describe("Proof and trap reports", () => {
     expect(html).not.toContain("npk-badge-ok");
   });
 
-  it("only links frames with a known declaration in the entry file", () => {
+  it("shows green 100% when discharged + checker covers all obligations and offers Repro on open rows", () => {
+    const completeHtml = renderToStaticMarkup(
+      <Z3CockpitPane
+        data={{
+          obligations: [
+            {
+              id: "1_1",
+              symbol: "@main",
+              kind: "div-zero",
+              state: "discharged",
+              tier: 1,
+              smtSha256: "a",
+              line: 3,
+            },
+            {
+              id: "1_2",
+              symbol: "@npk_failsafe",
+              kind: "exhaustive",
+              state: "checker",
+              tier: 1,
+              smtSha256: "b",
+              line: 9,
+            },
+          ],
+          elisionSummary: { total: 2, discharged: 1, open: 0, budget: 0 },
+        }}
+      />,
+    );
+    expect(completeHtml).toContain("100% discharged");
+    expect(completeHtml).toContain("npk-badge-ok");
+
+    const openHtml = renderToStaticMarkup(
+      <Z3CockpitPane
+        data={MOCK_PROOF_STATUS}
+        onGenerateRepro={() => undefined}
+      />,
+    );
+    expect(openHtml).toContain(">Repro</button>");
+  });
+
+  it("only links frames with a known declaration in the entry file, plus sibling module links", () => {
     const html = renderToStaticMarkup(
       <DebugTrapPane onJumpToLine={() => undefined} report={{
         trapped: true, exitStatus: null,
@@ -203,5 +275,57 @@ describe("Proof and trap reports", () => {
     expect(html).toContain("<span>lib.helper</span>");
     expect(html).toContain("demo.main:7</button>");
     expect(html).toContain("Links point to function declarations");
+
+    const crossFile = renderToStaticMarkup(
+      <DebugTrapPane
+        onJumpToLine={() => undefined}
+        onJumpToFile={() => undefined}
+        report={{
+          trapped: true,
+          exitStatus: null,
+          frames: [
+            {
+              symbol: "helper",
+              module: "lib",
+              function: "helper",
+              declaredAtLine: null,
+              declaredInFile: "lib.npk",
+              moduleLine: 4,
+            },
+          ],
+        }}
+      />,
+    );
+    expect(crossFile).toContain("lib.helper (lib.npk:4)</button>");
+    expect(crossFile).toContain("Balanced Nonary");
+  });
+
+  it("renders dead failsafe arms, standalone package graph, and interactive settings controls", () => {
+    const fsHtml = renderToStaticMarkup(
+      <FailsafePane
+        data={{ ...MOCK_FAILSAFE_PATHS, deadArms: ["UnusedErr"] }}
+      />,
+    );
+    expect(fsHtml).toContain("Unreachable / Dead Arms (1)");
+    expect(fsHtml).toContain("UnusedErr");
+
+    const pkgOnlyHtml = renderToStaticMarkup(
+      <DiffOptLocksPane packageGraph={MOCK_PACKAGE_GRAPH} onRunDualOpt={() => undefined} />,
+    );
+    expect(pkgOnlyHtml).toContain("Package Capability Rollup");
+    expect(pkgOnlyHtml).toContain("Run -O0 vs -O2");
+
+    const settingsHtml = renderToStaticMarkup(
+      <SettingsPane
+        config={MOCK_IDE_CONFIG}
+        workspaceRoot="/tmp/demo-ws"
+        doctor={{ npkc: { ok: true, detail: "npkc 0.1" } }}
+        onPatchConfig={async () => undefined}
+        onRefreshDoctor={() => undefined}
+      />,
+    );
+    expect(settingsHtml).toContain("/tmp/demo-ws");
+    expect(settingsHtml).toContain("Re-run Doctor");
+    expect(settingsHtml).toContain(">Apply</button>");
   });
 });

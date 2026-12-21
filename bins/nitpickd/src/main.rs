@@ -181,11 +181,8 @@ async fn run_http_server(
 
 fn bind_socket() -> std::io::Result<(tempfile::TempDir, tokio::net::UnixListener)> {
     use std::os::unix::fs::PermissionsExt;
-    let runtime = nitpick_mcp::auth::runtime_dir();
-    std::fs::create_dir_all(&runtime)?;
-    if runtime.is_symlink() {
-        return Err(std::io::Error::other("linked runtime directory"));
-    }
+    let runtime = nitpick_mcp::auth::ensure_secure_runtime_dir()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let dir = tempfile::Builder::new()
         .prefix("s-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -200,7 +197,13 @@ async fn serve_socket(
 ) -> std::io::Result<()> {
     use hyper_util::{rt::TokioIo, service::TowerToHyperService};
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let service = TowerToHyperService::new(app.clone());
         tokio::spawn(async move {
             let _ = hyper::server::conn::http1::Builder::new()

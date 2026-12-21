@@ -37,4 +37,43 @@ describe("Chat questions and streams", () => {
     expect(render([{ ...message, stream: { chunkIndex: 0, final: false } }])).toContain("Streaming");
     expect(render([{ ...message, stream: { chunkIndex: 1, final: true } }])).not.toContain("Streaming");
   });
+
+  it("renders + New thread control and pending proposal error / rejection controls", () => {
+    const html = renderToStaticMarkup(
+      <InvertedChatDock
+        messages={[question]}
+        threadId="default"
+        threads={["default"]}
+        onThreadChange={() => undefined}
+        proposalError="Base file changed"
+        proposals={[
+          {
+            proposalId: "p1",
+            status: "pending_user_approval",
+            request: {
+              agentBadge: "Agent",
+              title: "Fix failsafe",
+              rationaleMarkdown: "Add missing arm",
+              hunks: [
+                {
+                  relPath: "main.npk",
+                  expectedBaseSha256: "a".repeat(64),
+                  unifiedDiff: "@@ -1 +1 @@\n-old\n+new\n",
+                },
+              ],
+            },
+          },
+        ]}
+        ollamaModels={null}
+        onApproveProposal={async () => undefined}
+        onRejectProposal={async () => undefined}
+        onOpenFile={() => undefined}
+      />,
+    );
+    expect(html).toContain("+ New thread");
+    expect(html).toContain("Accept &amp; Apply");
+    expect(html).toContain("Reject");
+    expect(html).toContain("Base file changed");
+    expect(html).toContain("main.npk");
+  });
 });

@@ -1,15 +1,21 @@
 /// <reference types="tree-sitter-cli/dsl" />
-// Tree-sitter grammar for Nitpick (.npk) — WP-08
-// Mirrors all 170 keywords from nitpick/src/frontend/keywords.npk and external scanner for `&{}` templates.
+// Tree-sitter grammar for Nitpick (.npk)
+// Covers all 170 keywords from nitpick/src/frontend/keywords.npk, D-147 literals,
+// and an external scanner for `&{}` templates and block comments.
 
 module.exports = grammar({
   name: "nitpick",
 
-  externals: ($) => [$.template_chars, $.block_comment],
+  externals: ($) => [$.template_chars, $.block_comment, $.error_sentinel],
 
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
 
   word: ($) => $.identifier,
+
+  conflicts: ($) => [
+    [$.type_expr, $.expr],
+    [$.var_decl, $.expr_stmt],
+  ],
 
   rules: {
     source_file: ($) => repeat($._item),
@@ -25,14 +31,42 @@ module.exports = grammar({
         $.enum_decl,
         $.trait_decl,
         $.impl_decl,
-        $.extern_decl
+        $.extern_decl,
+        $.unit_decl,
+        $.macro_decl,
+        $.var_decl
       ),
 
     visibility: ($) => choice("pub", "prot", "hidden"),
 
+    memory_qualifier: ($) =>
+      choice(
+        "wild",
+        "wildx",
+        "fixed",
+        "stack",
+        "arena",
+        "shared_arena",
+        "nodrop",
+        "sealed",
+        "opaque",
+        "atomic",
+        "simd"
+      ),
+
+    atomic_ordering: ($) =>
+      choice("relaxed", "acquire", "release", "acq_rel", "seq_cst"),
+
     mod_decl: ($) => seq("mod", ":", $.identifier, ";"),
 
-    use_decl: ($) => seq("use", $.string_literal, optional(seq(".", choice("*", $.identifier))), ";"),
+    use_decl: ($) =>
+      seq(
+        "use",
+        $.string_literal,
+        optional(seq(".", choice("*", $.identifier))),
+        optional(seq("as", $.identifier)),
+        ";"
+      ),
 
     error_decl: ($) => seq(optional($.visibility), "error", ":", $.identifier, ";"),
 
@@ -56,7 +90,9 @@ module.exports = grammar({
       seq(
         optional($.visibility),
         optional("async"),
+        optional("comptime"),
         optional("pure"),
+        optional("thread"),
         optional(choice("inline", "noinline")),
         "func",
         ":",
@@ -64,6 +100,7 @@ module.exports = grammar({
         "=",
         $.type_expr,
         $.param_list,
+        optional($.where_clause),
         repeat($.contract_clause),
         $.block,
         optional(";")
@@ -72,37 +109,98 @@ module.exports = grammar({
     struct_decl: ($) =>
       seq(
         optional($.visibility),
+        optional(choice("sealed", "opaque", "simd")),
         "struct",
         ":",
         $.identifier,
+        optional(seq("<", sepBy1(",", $.identifier), ">")),
         "=",
         "{",
         repeat(seq($.field_decl, ";")),
         "}",
+        optional(seq("derive", "(", sepBy1(",", $.identifier), ")")),
+        optional(seq("defaults", $.block)),
         optional(";")
       ),
 
-    field_decl: ($) => seq(optional(choice("sealed", "hidden", "fixed")), optional($.limit_attr), $.type_expr, ":", $.identifier),
+    field_decl: ($) =>
+      seq(
+        repeat(choice("sealed", "hidden", "fixed", "nodrop", "wild", "wildx")),
+        optional($.limit_attr),
+        $.type_expr,
+        ":",
+        $.identifier,
+        optional(seq("=", $.expr))
+      ),
 
-    limit_attr: ($) => seq("limit", "<", $.identifier, ">"),
+    limit_attr: ($) =>
+      seq("limit", "<", $.identifier, optional(seq(".", $.identifier)), ">"),
 
     enum_decl: ($) =>
-      seq(optional($.visibility), "enum", ":", $.identifier, "=", "{", repeat(seq($.identifier, optional(","))), "}", optional(";")),
+      seq(
+        optional($.visibility),
+        "enum",
+        ":",
+        $.identifier,
+        "=",
+        "{",
+        repeat(seq($.identifier, optional(seq("=", $.expr)), optional(","))),
+        "}",
+        optional(";")
+      ),
 
-    trait_decl: ($) => seq(optional($.visibility), "trait", ":", $.identifier, "=", $.block, optional(";")),
+    trait_decl: ($) =>
+      seq(
+        optional($.visibility),
+        "trait",
+        ":",
+        $.identifier,
+        "=",
+        $.block,
+        optional(";")
+      ),
 
-    impl_decl: ($) => seq("impl", ":", $.identifier, optional(seq(":", $.identifier)), "=", $.block, optional(";")),
+    impl_decl: ($) =>
+      seq(
+        "impl",
+        ":",
+        $.identifier,
+        optional(seq(":", $.identifier)),
+        optional($.where_clause),
+        "=",
+        $.block,
+        optional(";")
+      ),
 
-    extern_decl: ($) => seq("extern", ":", $.string_literal, "=", $.block, optional(";")),
+    extern_decl: ($) =>
+      seq("extern", ":", $.string_literal, "=", $.block, optional(";")),
+
+    unit_decl: ($) =>
+      seq(optional($.visibility), "unit", ":", $.identifier, "=", $.expr, ";"),
+
+    macro_decl: ($) =>
+      seq(
+        optional($.visibility),
+        "macro",
+        ":",
+        $.identifier,
+        $.param_list,
+        "=",
+        $.block,
+        optional(";")
+      ),
+
+    where_clause: ($) => seq("where", sepBy1(",", $.expr)),
 
     param_list: ($) => seq("(", optional(sepBy1(",", $.param)), ")"),
 
     param: ($) =>
       seq(
-        optional(choice("$$m", "$$i", "fixed", "wild", "wildx")),
+        repeat(choice("$$m", "$$i", "fixed", "wild", "wildx", "nodrop", "stack", "move")),
         optional($.limit_attr),
         $.type_expr,
         ":",
+        optional("_~"),
         $.identifier
       ),
 
@@ -111,26 +209,62 @@ module.exports = grammar({
         seq("never", "fails"),
         "pure",
         "unbounded",
-        seq(choice("requires", "ensures", "invariant", "decreases", "acquires"), $.expr)
+        seq(
+          choice(
+            "requires",
+            "ensures",
+            "invariant",
+            "decreases",
+            "acquires",
+            "joins",
+            "gives",
+            "with",
+            "on",
+            "cfg",
+            "assoc"
+          ),
+          $.expr
+        )
       ),
 
     block: ($) => seq("{", repeat($._stmt), "}"),
 
     _stmt: ($) =>
       choice(
+        $.var_decl,
         $.pick_stmt,
         $.while_stmt,
+        $.for_stmt,
+        $.loop_stmt,
         $.if_stmt,
         $.defer_stmt,
         $.pass_stmt,
         $.fail_stmt,
+        $.relay_stmt,
+        $.return_stmt,
         $.exit_stmt,
+        $.break_stmt,
+        $.continue_stmt,
+        $.prove_stmt,
         $.expr_stmt
+      ),
+
+    var_decl: ($) =>
+      seq(
+        repeat($.memory_qualifier),
+        optional($.limit_attr),
+        $.type_expr,
+        ":",
+        optional("_~"),
+        $.identifier,
+        optional(seq("=", $.expr)),
+        ";"
       ),
 
     pick_stmt: ($) => seq("pick", "(", $.expr, ")", "{", repeat($.pick_arm), "}"),
 
-    pick_arm: ($) => seq("(", choice("*", sepBy1(",", $.expr)), ")", $.block, optional(",")),
+    pick_arm: ($) =>
+      seq("(", choice("*", sepBy1(",", $.expr)), ")", $.block, optional(",")),
 
     while_stmt: ($) =>
       seq(
@@ -142,7 +276,37 @@ module.exports = grammar({
         $.block
       ),
 
-    if_stmt: ($) => seq("if", "(", $.expr, ")", $.block, optional(seq("else", choice($.if_stmt, $.block)))),
+    for_stmt: ($) =>
+      seq(
+        "for",
+        "(",
+        $.identifier,
+        "in",
+        $.expr,
+        ")",
+        optional(choice(seq("decreases", $.expr), "unbounded")),
+        $.block
+      ),
+
+    loop_stmt: ($) =>
+      seq(
+        "loop",
+        optional(choice(seq("decreases", $.expr), "unbounded")),
+        $.block,
+        optional(seq("till", "(", $.expr, ")", ";"))
+      ),
+
+    if_stmt: ($) =>
+      seq(
+        "if",
+        "(",
+        $.expr,
+        ")",
+        optional("then"),
+        $.block,
+        optional(seq("else", choice($.if_stmt, $.block))),
+        optional("end")
+      ),
 
     defer_stmt: ($) => seq("defer", $.block),
 
@@ -150,15 +314,26 @@ module.exports = grammar({
 
     fail_stmt: ($) => seq("fail", $.expr, ";"),
 
+    relay_stmt: ($) => seq("relay", $.expr, ";"),
+
+    return_stmt: ($) => seq("return", optional($.expr), ";"),
+
     exit_stmt: ($) => seq("exit", optional("("), $.expr, optional(")"), ";"),
+
+    break_stmt: ($) => seq("break", optional($.expr), ";"),
+
+    continue_stmt: ($) => seq("continue", ";"),
+
+    prove_stmt: ($) =>
+      seq(choice("prove", "assert_static", "give", "fall"), $.expr, ";"),
 
     expr_stmt: ($) => seq($.expr, ";"),
 
     type_expr: ($) =>
       prec.right(
         seq(
-          optional(choice("wild", "wildx")),
-          choice($.identifier, $.builtin_type),
+          optional(choice("wild", "wildx", "dyn")),
+          choice($.identifier, $.builtin_type, $.concurrency_type, "Self", "any"),
           optional(seq("<", sepBy1(",", $.type_expr), ">")),
           optional(seq("[", optional($.expr), "]")),
           repeat(choice("->", "?"))
@@ -168,25 +343,102 @@ module.exports = grammar({
     expr: ($) =>
       choice(
         $.template_string,
+        $.block_string,
+        $.raw_string,
         $.string_literal,
+        $.char_literal,
         $.number_literal,
         $.invalid_prefix_number,
+        $.boolean_literal,
+        $.constant_literal,
+        $.atomic_ordering,
         $.unary_result_expr,
         $.binary_expr,
+        $.call_expr,
+        $.member_expr,
+        $.index_expr,
         $.identifier,
         seq("(", $.expr, ")")
       ),
 
-    unary_result_expr: ($) => prec.right(15, seq(choice("_?", "_!", "_~", "_^", "$$m", "$$i", "@", "<-", "!!!"), $.expr)),
+    boolean_literal: ($) => choice("true", "false"),
+
+    constant_literal: ($) => choice("ERR", "NIL", "NULL", "old", "result", "Self"),
+
+    unary_result_expr: ($) =>
+      prec.right(
+        14,
+        seq(
+          choice(
+            "_?",
+            "_!",
+            "_~",
+            "_^",
+            "$$m",
+            "$$i",
+            "@",
+            "<-",
+            "!!!",
+            "!",
+            "-",
+            "~",
+            "await",
+            "move",
+            "drop",
+            "raw",
+            "discard",
+            "is_err"
+          ),
+          $.expr
+        )
+      ),
 
     binary_expr: ($) =>
       choice(
-        prec.left(7, seq($.expr, choice("+", "-"), $.expr)),
-        prec.left(6, seq($.expr, choice("*", "/", "%"), $.expr)),
-        prec.left(10, seq($.expr, choice("==", "!=", "<", "<=", ">", ">="), $.expr)),
-        prec.left(13, seq($.expr, choice("&&", "||"), $.expr)),
-        prec.left(17, seq($.expr, choice("?!", "?|", "=>!", "=>"), $.expr))
+        prec.right(
+          1,
+          seq(
+            $.expr,
+            choice(
+              "=",
+              "+=",
+              "-=",
+              "*=",
+              "/=",
+              "%=",
+              "&=",
+              "|=",
+              "^=",
+              "<<=",
+              ">>=",
+              "+%=",
+              "-%=",
+              "*%="
+            ),
+            $.expr
+          )
+        ),
+        prec.left(2, seq($.expr, "||", $.expr)),
+        prec.left(3, seq($.expr, "&&", $.expr)),
+        prec.left(4, seq($.expr, "|", $.expr)),
+        prec.left(5, seq($.expr, "^", $.expr)),
+        prec.left(6, seq($.expr, "&", $.expr)),
+        prec.left(7, seq($.expr, choice("==", "!=", "<=>", "is"), $.expr)),
+        prec.left(8, seq($.expr, choice("<", "<=", ">", ">=", "in"), $.expr)),
+        prec.left(9, seq($.expr, choice("<<", ">>", "|>", "<|", "..", "...", "..*", "..^"), $.expr)),
+        prec.left(10, seq($.expr, choice("+", "-", "+%", "-%", "++", "--"), $.expr)),
+        prec.left(11, seq($.expr, choice("*", "/", "%", "*%"), $.expr)),
+        prec.left(13, seq($.expr, choice("?!", "??!", "?|", "??", "=>!", "=>", "as"), $.expr))
       ),
+
+    call_expr: ($) =>
+      prec.left(15, seq($.expr, "(", sepBy(",", $.expr), ")")),
+
+    member_expr: ($) =>
+      prec.left(15, seq($.expr, choice(".", "?.", "::"), $.identifier)),
+
+    index_expr: ($) =>
+      prec.left(15, seq($.expr, "[", $.expr, "]")),
 
     template_string: ($) =>
       seq(
@@ -195,18 +447,37 @@ module.exports = grammar({
         "`"
       ),
 
-    string_literal: ($) => /"([^"\\]|\\.)*"/,
+    block_string: ($) => /"""([^"\\]|\\.|"[^"]|""[^"])*"""/,
+
+    raw_string: ($) => choice(/r#"([^"]|"[^#])*"#/, /r"[^"\n]*"/),
+
+    string_literal: ($) => /"([^"\\\n]|\\.)*"/,
+
+    char_literal: ($) => /'([^'\\\n]|\\.)*'/,
 
     invalid_prefix_number: ($) => /0[xXbBoO][0-9A-Fa-f_]+/,
 
     number_literal: ($) =>
       choice(
-        /[0-9][0-9A-Fa-f_]*hex(?:u8|u16|u32|u64|u128|i8|i16|i32|i64|i128)?/,
-        /[01][01_]*bin(?:u8|u16|u32|u64|i8|i16|i32|i64)?/,
-        /[0-7][0-7_]*oct(?:u8|u16|u32|u64|i8|i16|i32|i64)?/,
-        /[01T][01T_]*(?:tri|ter|t)/,
-        /[0-4A-D][0-4A-D_]*(?:non|n)/,
-        /[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|f(?:32|64|128|256|512))?/
+        /[0-9][0-9A-Fa-f_]*hex(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096))?/,
+        /[01][01_]*bin(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096))?/,
+        /[0-7][0-7_]*oct(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096))?/,
+        /[01][01Tt_]*(?:tri|ter|t)/,
+        /[0-4][0-4A-Da-d_]*(?:non|n)/,
+        /[0-9][0-9_]*(?:\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)(?:(?:f|flt)(?:32|64|128|256|512))?/,
+        /[0-9][0-9_]*(?:[iu](?:8|16|32|64|128|256|512|1024|2048|4096)|(?:f|flt)(?:32|64|128|256|512))?/
+      ),
+
+    concurrency_type: ($) =>
+      choice(
+        "Mutex",
+        "RwLock",
+        "Guard",
+        "RGuard",
+        "Barrier",
+        "Channel",
+        "CondVar",
+        "Future"
       ),
 
     builtin_type: ($) =>

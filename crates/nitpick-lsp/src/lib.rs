@@ -14,7 +14,9 @@ use std::sync::OnceLock;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CompletionItem, CompletionItemKind,
-    CompletionOptions, InitializeParams, OneOf, Position, Range, ServerCapabilities,
+    CompletionOptions, FoldingRangeProviderCapability, InitializeParams, OneOf, Position, Range,
+    SemanticTokenModifier, SemanticTokenType, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensServerCapabilities, ServerCapabilities,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
 };
 use nitpick_borrow::BorrowAnalyzer;
@@ -23,18 +25,21 @@ use nitpick_failsafe::FailsafeGraphAnalyzer;
 use nitpick_fmt::NitpickFormatter;
 use nitpick_hir::{build_item_tree, WorkspaceManifestService};
 use nitpick_limits::LimitRuleAnalyzer;
+use nitpick_pkg::PackageResolverService;
 use nitpick_proto::constants::{
     LSP_BORROW_RANGES, LSP_DOC_AT_NODE, LSP_DUAL_OPT_DIFF, LSP_EVALUATE_RULE, LSP_FAILSAFE_PATHS,
     LSP_LIMIT_INFERENCE, LSP_NIKOS_REPORT, LSP_PACKAGE_GRAPH, LSP_PROOF_STATUS,
     LSP_SYNC_FAILSAFE_ARMS, LSP_VERIFY_ACTION,
 };
-use nitpick_proto::domain::{FormatConfig, LayeredIdeConfig, NpkcAnalysisBundle};
+use nitpick_proto::domain::{
+    FormatConfig, LayeredIdeConfig, LineColRange, NpkcAnalysisBundle, SystemFailsafeError,
+};
 use nitpick_proto::ports::{
-    BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, SyntaxEnginePort,
-    WorkspaceManifestPort,
+    BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, PackageResolverPort,
+    SyntaxEnginePort, WorkspaceManifestPort,
 };
 use nitpick_syntax::{
-    declared_func_name, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind, KEYWORDS,
+    declared_func_name, lex, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind, KEYWORDS,
 };
 use serde_json::{json, Value};
 
@@ -52,6 +57,18 @@ pub struct LspState {
     index: RefCell<WorkspaceIndex>,
 }
 
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword", "operator", "number", "string", "variable", "invalid",
+];
+
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
+    "nitpick.wildMemory",
+    "nitpick.fixedBinding",
+    "nitpick.limitGuarded",
+    "nitpick.neverFails",
+    "nitpick.trappingSite",
+];
+
 fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Options(
@@ -63,6 +80,7 @@ fn server_capabilities() -> ServerCapabilities {
             },
         )),
         definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions {
@@ -76,6 +94,25 @@ fn server_capabilities() -> ServerCapabilities {
             ..CompletionOptions::default()
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
+        document_range_formatting_provider: Some(OneOf::Left(true)),
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                legend: SemanticTokensLegend {
+                    token_types: SEMANTIC_TOKEN_TYPES
+                        .iter()
+                        .map(|t| SemanticTokenType::new(t))
+                        .collect(),
+                    token_modifiers: SEMANTIC_TOKEN_MODIFIERS
+                        .iter()
+                        .map(|m| SemanticTokenModifier::new(m))
+                        .collect(),
+                },
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+                range: Some(false),
+                ..SemanticTokensOptions::default()
+            },
+        )),
         code_action_provider: Some(lsp_types::CodeActionProviderCapability::Simple(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         ..ServerCapabilities::default()
@@ -330,10 +367,8 @@ fn short_signature(text: &str) -> String {
 /// Reload both layers on each open, save or format request so that profile
 /// changes take effect without a server restart.
 fn workspace_config(root: &Path) -> Result<LayeredIdeConfig, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .map_err(|e| e.to_string())?
-        .block_on(WorkspaceManifestService::new().load_ide_config(&root.display().to_string()))
+    WorkspaceManifestService::new()
+        .config_for_workspace(root)
         .map_err(|e| e.to_string())
 }
 
@@ -376,17 +411,218 @@ fn word_at<'a>(text: &'a str, params: &Value) -> &'a str {
     &line[start..end]
 }
 
+/// Recognizes diagnostic codes (`NITPICK-...`), decision IDs (`D-147`),
+/// Nitpick sigils (`$$m`, `$$i`, `?!`, `??!`, `=>!`, `_!`, etc.), or a plain word.
+fn token_or_code_at<'a>(text: &'a str, params: &Value) -> &'a str {
+    let line_idx = params
+        .pointer("/position/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let col = params
+        .pointer("/position/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let line = text.lines().nth(line_idx).unwrap_or_default();
+    let mut width = 0;
+    let offset = line
+        .char_indices()
+        .find_map(|(i, ch)| {
+            width += ch.len_utf16();
+            (width > col).then_some(i)
+        })
+        .unwrap_or(line.len());
+
+    // 1. Check hyphenated diagnostic/decision code spanning `offset`.
+    let code_sep = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-';
+    let cs = line[..offset].rfind(code_sep).map_or(0, |pos| {
+        pos + line[pos..].chars().next().map_or(0, char::len_utf8)
+    });
+    let ce = line[offset..]
+        .find(code_sep)
+        .map_or(line.len(), |pos| offset + pos);
+    let candidate = &line[cs..ce];
+    if candidate.starts_with("NITPICK-")
+        || candidate
+            .strip_prefix("D-")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return candidate;
+    }
+
+    // 2. Check Nitpick multi-character sigils at or overlapping `offset`.
+    const SIGILS: &[&str] = &[
+        "$$m", "$$i", "??!", "=>!", "!!!", "+%=", "-%=", "*%=", "<=>", "..*", "..^", "?!", "?|",
+        "??", "?.", "=>", "<-", "->", "_?", "_!", "_~", "_^", "+%", "-%", "*%", "|>", "<|",
+    ];
+    for &sigil in SIGILS {
+        let lo = offset.saturating_sub(sigil.len().saturating_sub(1));
+        let hi = (offset + 1).min(line.len());
+        for start in lo..hi {
+            if line.is_char_boundary(start)
+                && line[start..].starts_with(sigil)
+                && offset < start + sigil.len()
+            {
+                return &line[start..start + sigil.len()];
+            }
+        }
+    }
+
+    word_at(text, params)
+}
+
 fn doc_at(state: &LspState, params: &Value) -> Option<nitpick_proto::domain::DocCard> {
     let uri = params.pointer("/textDocument/uri")?.as_str()?;
-    let word = word_at(state.buffers.get(uri)?, params);
-    if word.is_empty() {
+    let query = token_or_code_at(state.buffers.get(uri)?, params);
+    if query.is_empty() {
         return None;
     }
     let index = state
         .docs
         .get_or_init(|| OfflineDocsIndex::from_bundled().ok())
         .as_ref()?;
-    index.lookup(word).ok().flatten()
+    index.lookup(query).ok().flatten()
+}
+
+fn find_references(state: &LspState, params: &Value) -> Vec<Value> {
+    let uri = uri_of(params);
+    let Some(text) = state.buffers.get(uri) else {
+        return Vec::new();
+    };
+    let word = word_at(text, params);
+    if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let collect_in = |doc_uri: &str, src: &str, out: &mut Vec<Value>| {
+        if !src.contains(word) {
+            return;
+        }
+        let lines = LineIndex::new(src);
+        let (tokens, _) = lex(src);
+        for tok in tokens {
+            if matches!(tok.kind, SyntaxKind::Ident | SyntaxKind::Keyword) && tok.text == word {
+                let range = Range::new(
+                    position_in(&lines, tok.start as usize),
+                    position_in(&lines, tok.end as usize),
+                );
+                out.push(json!({ "uri": doc_uri, "range": range }));
+            }
+        }
+    };
+    let mut locations = Vec::new();
+    let mut visited_uris = BTreeSet::new();
+    for (open_uri, src) in &state.buffers {
+        visited_uris.insert(open_uri.clone());
+        if let Some(p) = file_uri_to_path(open_uri) {
+            visited_uris.insert(path_to_file_uri(&p));
+        }
+        collect_in(open_uri, src, &mut locations);
+    }
+    if let Some(root) = &state.root {
+        let mut budget = 5_000usize;
+        scan_workspace(root, &mut budget, &mut |path| {
+            let doc_uri = path_to_file_uri(path);
+            if visited_uris.contains(&doc_uri) {
+                return;
+            }
+            if let Ok(src) = std::fs::read_to_string(path) {
+                collect_in(&doc_uri, &src, &mut locations);
+            }
+        });
+    }
+    locations
+}
+
+fn folding_ranges(text: &str) -> Vec<Value> {
+    let lines = LineIndex::new(text);
+    let root = parse_syntax_tree(text);
+    let mut ranges = Vec::new();
+    for node in root.descendants() {
+        let is_foldable = matches!(
+            node.kind(),
+            SyntaxKind::FuncDecl
+                | SyntaxKind::StructDecl
+                | SyntaxKind::EnumDecl
+                | SyntaxKind::TraitDecl
+                | SyntaxKind::ImplDecl
+                | SyntaxKind::RulesDecl
+                | SyntaxKind::UnitDecl
+                | SyntaxKind::MacroDecl
+                | SyntaxKind::Block
+        );
+        if is_foldable {
+            let start = lines
+                .line(usize::from(node.text_range().start()))
+                .saturating_sub(1);
+            let end = lines
+                .line(usize::from(node.text_range().end()).saturating_sub(1))
+                .saturating_sub(1);
+            if end > start {
+                ranges.push(json!({ "startLine": start, "endLine": end, "kind": "region" }));
+            }
+        }
+    }
+    let (tokens, _) = lex(text);
+    for tok in tokens {
+        if tok.kind == SyntaxKind::BlockComment {
+            let start = lines.line(tok.start as usize).saturating_sub(1);
+            let end = lines
+                .line((tok.end as usize).saturating_sub(1))
+                .saturating_sub(1);
+            if end > start {
+                ranges.push(json!({ "startLine": start, "endLine": end, "kind": "comment" }));
+            }
+        }
+    }
+    ranges
+}
+
+fn encode_semantic_tokens(rows: &[nitpick_proto::domain::SemanticTokenRow]) -> Vec<u32> {
+    let mut data = Vec::with_capacity(rows.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_col = 0u32;
+    for row in rows {
+        let Some(type_idx) = SEMANTIC_TOKEN_TYPES
+            .iter()
+            .position(|&t| t == row.token_type)
+            .and_then(|i| u32::try_from(i).ok())
+        else {
+            continue;
+        };
+        let mut mod_bits = 0u32;
+        for m in &row.modifiers {
+            if let Some(bit) = SEMANTIC_TOKEN_MODIFIERS.iter().position(|&k| k == m) {
+                mod_bits |= 1u32 << bit;
+            }
+        }
+        let delta_line = row.line.saturating_sub(prev_line);
+        let delta_start = if delta_line == 0 {
+            row.start_col.saturating_sub(prev_col)
+        } else {
+            row.start_col
+        };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(row.length);
+        data.push(type_idx);
+        data.push(mod_bits);
+        prev_line = row.line;
+        prev_col = row.start_col;
+    }
+    data
+}
+
+fn to_lsp_text_edit(edit: nitpick_proto::domain::TextEditHunk) -> TextEdit {
+    let r = edit.range;
+    TextEdit {
+        range: Range::new(
+            Position::new(
+                r.start_line.saturating_sub(1),
+                r.start_col.saturating_sub(1),
+            ),
+            Position::new(r.end_line.saturating_sub(1), r.end_col.saturating_sub(1)),
+        ),
+        new_text: edit.new_text,
+    }
 }
 
 pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
@@ -394,9 +630,11 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
     let fmt = NitpickFormatter::new();
     let result: Result<Value, (i32, String)> = match req.method.as_str() {
         "textDocument/completion" => {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
             let mut items: Vec<Value> = KEYWORDS
                 .iter()
                 .map(|kw| {
+                    seen.insert((*kw).to_owned());
                     serde_json::to_value(CompletionItem {
                         label: (*kw).to_owned(),
                         kind: Some(CompletionItemKind::KEYWORD),
@@ -405,9 +643,22 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                     .unwrap_or_default()
                 })
                 .collect();
-            // Then the names this document declares, each once.
-            if let Some(text) = state.buffers.get(uri_of(&req.params)) {
-                let mut seen: BTreeSet<String> = KEYWORDS.iter().map(|k| (*k).to_owned()).collect();
+            for err in SystemFailsafeError::ALL {
+                let label = format!("{err:?}");
+                if seen.insert(label.clone()) {
+                    items.push(json!({
+                        "label": label,
+                        "kind": CompletionItemKind::ENUM_MEMBER,
+                        "detail": if err.is_unconditional_floor() {
+                            "System failsafe error (unconditional floor)"
+                        } else {
+                            "System failsafe error (conditional)"
+                        },
+                    }));
+                }
+            }
+            let current_uri = uri_of(&req.params);
+            if let Some(text) = state.buffers.get(current_uri) {
                 for decl in declarations(text) {
                     if seen.insert(decl.name.clone()) {
                         items.push(json!({
@@ -418,10 +669,43 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                     }
                 }
             }
+            // Also offer top-level items from other open buffers and the workspace index.
+            for (u, source) in &state.buffers {
+                if u == current_uri {
+                    continue;
+                }
+                for decl in declarations(source)
+                    .into_iter()
+                    .filter(|d| d.kind.is_item())
+                {
+                    if seen.insert(decl.name.clone()) {
+                        items.push(json!({
+                            "label": decl.name,
+                            "kind": decl.kind.completion_kind(),
+                            "detail": declaration_line(source, &decl),
+                        }));
+                    }
+                }
+            }
+            if let Some(root) = &state.root {
+                let mut index = state.index.borrow_mut();
+                index.refresh(root);
+                for (name, hits) in &index.by_name {
+                    if let Some(hit) = hits.first() {
+                        if seen.insert(name.clone()) {
+                            items.push(json!({
+                                "label": name,
+                                "kind": hit.kind.completion_kind(),
+                                "detail": hit.signature.as_ref(),
+                            }));
+                        }
+                    }
+                }
+            }
             Ok(Value::Array(items))
         }
         // A name the user declared shows its declaration; any other word
-        // (a keyword, a built-in, a diagnostic code) shows its reference card.
+        // (a keyword, a built-in, a diagnostic code, or a Nitpick sigil) shows its reference card.
         "textDocument/hover" => Ok(definitions(state, &req.params)
             .into_iter()
             .next()
@@ -433,7 +717,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             })
             .or_else(|| {
                 doc_at(state, &req.params).map(
-                    |card| json!({"contents":{"kind":"plaintext","value":card.markdown_excerpt}}),
+                    |card| json!({"contents":{"kind":"markdown","value":card.markdown_excerpt}}),
                 )
             })
             .unwrap_or(Value::Null)),
@@ -443,6 +727,19 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .map(|d| json!({ "uri": d.uri.as_ref(), "range": d.range }))
                 .collect();
             Ok(Value::Array(locations))
+        }
+        "textDocument/references" => Ok(Value::Array(find_references(state, &req.params))),
+        "textDocument/foldingRange" => {
+            let uri = uri_of(&req.params);
+            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            Ok(Value::Array(folding_ranges(text)))
+        }
+        "textDocument/semanticTokens/full" => {
+            let uri = uri_of(&req.params);
+            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let cst = syntax.parse_cst(text);
+            let rows = syntax.semantic_tokens(&cst);
+            Ok(json!({ "data": encode_semantic_tokens(&rows) }))
         }
         "workspace/symbol" => Ok(Value::Array(workspace_symbols(
             state,
@@ -469,7 +766,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                         ItemKind::Enum => 10,
                         ItemKind::Trait => 11,
                         ItemKind::Impl => 5,
-                        ItemKind::Error | ItemKind::Rules => 14,
+                        ItemKind::Error | ItemKind::Rules | ItemKind::Unit | ItemKind::Macro => 14,
                     };
                     json!({ "name": i.name, "kind": kind, "detail": format!("{:?}", i.kind), "range": range, "selectionRange": range })
                 })
@@ -506,6 +803,34 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 Err(e) => Err((-32000, e.to_string())),
             }
         }
+        "textDocument/rangeFormatting" => {
+            let uri = uri_of(&req.params);
+            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let cst = syntax.parse_cst(text);
+            let cfg = match format_config(state) {
+                Ok(cfg) => cfg,
+                Err(e) => return Response::new_err(req.id.clone(), -32000, e),
+            };
+            let range = req
+                .params
+                .get("range")
+                .and_then(|v| serde_json::from_value::<Range>(v.clone()).ok())
+                .unwrap_or_else(|| Range::new(Position::new(0, 0), position_at(text, text.len())));
+            let lc = LineColRange {
+                start_line: range.start.line.saturating_add(1),
+                start_col: range.start.character.saturating_add(1),
+                end_line: range.end.line.saturating_add(1),
+                end_col: range.end.character.saturating_add(1),
+            };
+            match fmt.format_range(&cst, lc, &cfg) {
+                Ok(edits) => {
+                    let lsp_edits: Vec<TextEdit> =
+                        edits.into_iter().map(to_lsp_text_edit).collect();
+                    Ok(serde_json::to_value(lsp_edits).unwrap_or_default())
+                }
+                Err(e) => Err((-32000, e.to_string())),
+            }
+        }
         "textDocument/codeAction" => {
             let uri = req
                 .params
@@ -518,23 +843,10 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .params
                 .get("range")
                 .and_then(|v| serde_json::from_value::<Range>(v.clone()).ok());
-            let actions: Vec<CodeActionOrCommand> = fixes
+            let mut actions: Vec<CodeActionOrCommand> = fixes
                 .into_iter()
                 .filter_map(|f| {
-                    let edits: Vec<_> = f
-                        .edits
-                        .into_iter()
-                        .map(|edit| {
-                            let r = edit.range;
-                            TextEdit {
-                                range: Range::new(
-                                    Position::new(r.start_line - 1, r.start_col - 1),
-                                    Position::new(r.end_line - 1, r.end_col - 1),
-                                ),
-                                new_text: edit.new_text,
-                            }
-                        })
-                        .collect();
+                    let edits: Vec<_> = f.edits.into_iter().map(to_lsp_text_edit).collect();
                     if selection.is_some_and(|sel| {
                         !edits
                             .iter()
@@ -550,6 +862,32 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                     }))
                 })
                 .collect();
+            if let Some(bundle) = state.workspace.bundle_for(uri) {
+                let analyzer = FailsafeGraphAnalyzer::with_source(uri, text);
+                if let Ok(dag) = analyzer.compute_failsafe_dag(&bundle, None) {
+                    if !dag.missing_arms.is_empty() {
+                        if let Ok(hunks) = analyzer.synthesize_failsafe_arms(&dag, 65) {
+                            let edits: Vec<TextEdit> =
+                                hunks.into_iter().map(to_lsp_text_edit).collect();
+                            if !edits.is_empty() {
+                                if let Ok(edit) =
+                                    serde_json::from_value(json!({"changes":{(uri): edits}}))
+                                {
+                                    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                        title: format!(
+                                            "Add {} missing failsafe arm(s)",
+                                            dag.missing_arms.len()
+                                        ),
+                                        kind: Some(CodeActionKind::QUICKFIX),
+                                        edit: Some(edit),
+                                        ..CodeAction::default()
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(serde_json::to_value(actions).unwrap_or_default())
         }
         LSP_FAILSAFE_PATHS => {
@@ -559,15 +897,49 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            // Reachability comes from the compiler's last run for this file.
-            // Answering from an empty bundle reported every file as fully
-            // covered, so say plainly when no run has finished yet.
+            let error_filter = req.params.get("errorFilter").and_then(Value::as_str);
             match state.workspace.bundle_for(uri) {
                 Some(bundle) => {
                     match FailsafeGraphAnalyzer::with_source(uri, text)
-                        .compute_failsafe_dag(&bundle, None)
+                        .compute_failsafe_dag(&bundle, error_filter)
                     {
                         Ok(dag) => Ok(serde_json::to_value(dag).unwrap_or_default()),
+                        Err(e) => Err((-32000, e.to_string())),
+                    }
+                }
+                None => Err((
+                    -32000,
+                    "no compiler results for this file yet: open its folder as the workspace and save it, with `npkc` available".to_owned(),
+                )),
+            }
+        }
+        LSP_SYNC_FAILSAFE_ARMS => {
+            let uri = uri_of(&req.params);
+            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let default_code = req
+                .params
+                .get("defaultExitCode")
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(65);
+            match state.workspace.bundle_for(uri) {
+                Some(bundle) => {
+                    let analyzer = FailsafeGraphAnalyzer::with_source(uri, text);
+                    match analyzer.compute_failsafe_dag(&bundle, None).and_then(|dag| {
+                        let missing = dag.missing_arms.clone();
+                        let hunks = analyzer.synthesize_failsafe_arms(&dag, default_code)?;
+                        Ok((missing, hunks))
+                    }) {
+                        Ok((missing_arms, hunks)) => {
+                            let edits: Vec<TextEdit> =
+                                hunks.iter().cloned().map(to_lsp_text_edit).collect();
+                            Ok(json!({
+                                "uri": uri,
+                                "missingArms": missing_arms,
+                                "edits": edits,
+                                "hunks": hunks,
+                            }))
+                        }
                         Err(e) => Err((-32000, e.to_string())),
                     }
                 }
@@ -584,20 +956,23 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            // An explicit `fnName` wins; then the function around the cursor;
-            // only then the historical default.
+            let range_pos = req
+                .params
+                .pointer("/fnRange/start")
+                .map(|start| json!({ "position": start }));
+            let analyzer = BorrowAnalyzer::with_source(text);
+            let functions = analyzer.function_names();
             let fn_name = req
                 .params
                 .get("fnName")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| enclosing_fn_name(text, &req.params))
+                .or_else(|| range_pos.as_ref().and_then(|p| enclosing_fn_name(text, p)))
+                .or_else(|| functions.iter().find(|n| n.as_str() == "main").cloned())
+                .or_else(|| functions.first().cloned())
                 .unwrap_or_else(|| "main".to_owned());
-            match BorrowAnalyzer::with_source(text).compute_borrow_swimlanes(
-                &empty_bundle(),
-                uri,
-                &fn_name,
-            ) {
+            match analyzer.compute_borrow_swimlanes(&empty_bundle(), uri, &fn_name) {
                 Ok(model) => Ok(serde_json::to_value(model).unwrap_or_default()),
                 Err(e) => Err((-32000, e.to_string())),
             }
@@ -609,25 +984,101 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let rule_filter = req.params.get("ruleName").and_then(Value::as_str);
             let cst = syntax.parse_cst(text);
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
-                return Response::new_err(req.id.clone(), -32000, "runtime error".to_owned());
+            match LimitRuleAnalyzer::from_source(text).analyze_rules_sync(&cst, &empty_bundle()) {
+                Ok(mut rep) => {
+                    if let Some(name) = rule_filter {
+                        rep.rules.retain(|r| r.rule_name == name);
+                    }
+                    Ok(serde_json::to_value(rep).unwrap_or_default())
+                }
+                Err(e) => Err((-32000, e.to_string())),
+            }
+        }
+        LSP_EVALUATE_RULE => {
+            let uri = uri_of(&req.params);
+            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let analyzer = LimitRuleAnalyzer::from_source(text);
+            let rule_name = req.params.get("ruleName").and_then(Value::as_str);
+            let samples: Vec<String> = req
+                .params
+                .get("samples")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let evaluated = rule_name.map(|r| {
+                analyzer
+                    .evaluate_samples(r, &samples)
+                    .into_iter()
+                    .map(|(literal, ok)| json!({ "literal": literal, "ok": ok }))
+                    .collect::<Vec<_>>()
+            });
+            let subsumption = match (
+                req.params.get("subRule").and_then(Value::as_str),
+                req.params.get("superRule").and_then(Value::as_str),
+            ) {
+                (Some(sub), Some(sup)) => {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .map_err(|e| (-32000, e.to_string()));
+                    match rt.and_then(|r| {
+                        r.block_on(analyzer.check_rule_subsumption(sub, sup))
+                            .map_err(|e| (-32000, e.to_string()))
+                    }) {
+                        Ok(cex) => Some(json!({
+                            "subRule": sub,
+                            "superRule": sup,
+                            "subsumed": cex.is_none(),
+                            "counterexample": cex,
+                        })),
+                        Err(e) => return Response::new_err(req.id.clone(), e.0, e.1),
+                    }
+                }
+                _ => None,
             };
-            match runtime.block_on(LimitRuleAnalyzer::new().analyze_rules(&cst, &empty_bundle())) {
-                Ok(rep) => Ok(serde_json::to_value(rep).unwrap_or_default()),
+            Ok(json!({ "samples": evaluated, "subsumption": subsumption }))
+        }
+        LSP_PACKAGE_GRAPH => {
+            let Some(root) = state.root.as_deref() else {
+                return Response::new_err(
+                    req.id.clone(),
+                    -32000,
+                    "no workspace folder open for nitpick/packageGraph".to_owned(),
+                );
+            };
+            let manifest_path = root.join("nitpick.toml");
+            if !manifest_path.is_file() {
+                return Response::new_err(
+                    req.id.clone(),
+                    -32000,
+                    "no nitpick.toml found in workspace root".to_owned(),
+                );
+            }
+            let rt = match tokio::runtime::Builder::new_current_thread().build() {
+                Ok(rt) => rt,
+                Err(e) => return Response::new_err(req.id.clone(), -32000, e.to_string()),
+            };
+            let manifest_svc = WorkspaceManifestService::new();
+            let pkg_svc = PackageResolverService::new(root);
+            match rt.block_on(async {
+                let manifest = manifest_svc
+                    .load_manifest(&manifest_path.display().to_string())
+                    .await?;
+                pkg_svc.resolve_workspace(&manifest, None, true).await
+            }) {
+                Ok(graph) => Ok(serde_json::to_value(graph).unwrap_or_default()),
                 Err(e) => Err((-32000, e.to_string())),
             }
         }
         LSP_DOC_AT_NODE => {
             Ok(serde_json::to_value(doc_at(state, &req.params)).unwrap_or(Value::Null))
         }
-        LSP_SYNC_FAILSAFE_ARMS
-        | LSP_EVALUATE_RULE
-        | LSP_PROOF_STATUS
-        | LSP_VERIFY_ACTION
-        | LSP_NIKOS_REPORT
-        | LSP_DUAL_OPT_DIFF
-        | LSP_PACKAGE_GRAPH => Err((
+        LSP_PROOF_STATUS | LSP_VERIFY_ACTION | LSP_NIKOS_REPORT | LSP_DUAL_OPT_DIFF => Err((
             -32601,
             format!(
                 "{} is not implemented by the stdio language server",
@@ -899,8 +1350,9 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
-        assert_eq!(labels.len(), 170 + 4);
-        for name in ["a", "scale", "value", "total"] {
+        // 170 keywords + 22 system failsafe errors + 4 local decls + 2 items from `b.npk`.
+        assert_eq!(labels.len(), 170 + 22 + 4 + 2);
+        for name in ["a", "scale", "value", "total", "twice", "DivByZero"] {
             assert!(labels.iter().any(|l| l == name), "{name} missing");
         }
     }
@@ -972,7 +1424,8 @@ mod tests {
             .result
             .and_then(|v| v.as_array().map(Vec::len))
             .unwrap_or(0);
-        assert_eq!(items, 170);
+        // 170 keywords + 22 system failsafe errors + 2 items from the open buffer (`a`, `main`).
+        assert_eq!(items, 170 + 22 + 2);
 
         let fs_resp = handle_request_sync(
             &state,

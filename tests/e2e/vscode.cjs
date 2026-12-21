@@ -23,9 +23,30 @@ exports.run = async function run() {
   const hasDiagnostic = () => vscode.languages.getDiagnostics(uri)
     .some((d) => d.code === "NITPICK-LEX-003");
   await waitFor(hasDiagnostic, "lexical diagnostics");
+
+  const registered = new Set(await vscode.commands.getCommands(true));
+  for (const cmd of [
+    "nitpick.format",
+    "nitpick.showFailsafe",
+    "nitpick.syncFailsafe",
+    "nitpick.showBorrows",
+    "nitpick.showLimits",
+    "nitpick.lookupDocs",
+    "nitpick.restartServer",
+  ]) {
+    assert(registered.has(cmd), `Expected command ${cmd} to be registered`);
+  }
+
   const hits = await execute("vscode.executeDefinitionProvider", uri, new vscode.Position(4, 15));
   assert.equal(hits[0].uri.fsPath, path.join(project.fsPath, "helper.npk"));
   assert.equal(hits[0].range.start.line, 1);
+
+  const refs = await execute("vscode.executeReferenceProvider", uri, new vscode.Position(4, 15));
+  assert(refs.length >= 2, `Expected >=2 references to twice, got ${refs.length}`);
+
+  const folds = await execute("vscode.executeFoldingRangeProvider", uri);
+  assert(Array.isArray(folds) && folds.length >= 1, "Expected folding ranges");
+
   const symbols = await execute("vscode.executeWorkspaceSymbolProvider", "twice");
   assert(symbols.some((s) => s.name === "twice" && s.location.uri.fsPath === hits[0].uri.fsPath));
   await execute("nitpick.restartServer");
