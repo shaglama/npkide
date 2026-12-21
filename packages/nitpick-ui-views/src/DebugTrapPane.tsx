@@ -1,7 +1,13 @@
+import type { TrapReport } from "@nitpick/protocol";
 import { useState } from "react";
 
 export interface DebugTrapPaneProps {
   readonly lldbDapAvailable?: boolean;
+  readonly source?: string;
+  readonly tracing?: boolean;
+  readonly report?: TrapReport | { error: string } | null;
+  readonly onRun?: () => void;
+  readonly onJumpToLine?: (line: number) => void;
 }
 
 function toBalancedTernary(num: number): string {
@@ -20,7 +26,9 @@ function toBalancedTernary(num: number): string {
   return `${digits.reverse().join("")}tri`;
 }
 
-export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
+export function DebugTrapPane({
+  lldbDapAvailable = false, source, tracing, report, onRun, onJumpToLine,
+}: DebugTrapPaneProps) {
   const [decInput, setDecInput] = useState("5");
   const parsed = Number.parseInt(decInput, 10);
   const valid = /^[+-]?\d+$/.test(decInput.trim()) && parsed >= -2147483648 && parsed <= 2147483647;
@@ -28,33 +36,50 @@ export function DebugTrapPane({ lldbDapAvailable = true }: DebugTrapPaneProps) {
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
-        <span className="npk-pane-title">Base &amp; Ternary Lens (reference)</span>
-        <span className={`npk-badge ${lldbDapAvailable ? "npk-badge-ok" : "npk-badge-warn"}`}>
-          lldb-dap-20: {lldbDapAvailable ? "found" : "not found"}
-        </span>
+        <span className="npk-pane-title">First trap · {source || "Open a Nitpick file"}</span>
+        {onRun && (
+          <button className="npk-btn npk-btn-primary" type="button" disabled={!source || tracing} onClick={onRun}>
+            {tracing ? "Tracing…" : "Trace first trap"}
+          </button>
+        )}
       </div>
-
       <div className="npk-sub">
-        This pane is a reference card, not a live debugger: the compiler emits no debug
-        information yet, so there is no interactive session behind it. For a trap
-        backtrace today, run <code>npkdb --trap &lt;file.npk&gt;</code> in a terminal.
+        LLDB runs the saved program without arguments and stops at the first trap.
+        Links point to function declarations in the entry file.
       </div>
-
-      <div className="npk-section">
-        <div className="npk-section-label">Failsafe breakpoint</div>
-        <div className="npk-card">
-          <div>
-            Suggested LLDB breakpoint: <code>@npk_failsafe</code>
-          </div>
-          <div className="npk-sub">
-            DWARF v5 proposal in <code>docs/compiler-handoffs/DWARF-V5-SPEC.md</code>{" "}
-            with LLDB formatters in <code>tools/lldb/npk_lldb_formatters.py</code>.
-          </div>
+      {report && ("error" in report ? (
+        <div className="npk-alert npk-alert-err" role="alert">{report.error}</div>
+      ) : report.trapped ? (
+        <div className="npk-section">
+          <div className="npk-section-label">Call chain · innermost first</div>
+          {report.frames.length === 0 && <p>LLDB stopped without named Nitpick frames.</p>}
+          {report.frames.map((frame, index) => {
+            const line = frame.declaredAtLine;
+            const name = frame.module ? `${frame.module}.${frame.function}` : frame.function;
+            return (
+              <div className="npk-inline-row npk-mono" key={index}>
+                <span className="npk-sub">#{index}</span>
+                {line && onJumpToLine ? (
+                  <button type="button" className="npk-link-btn" onClick={() => onJumpToLine(line)}>
+                    {name}:{line}
+                  </button>
+                ) : <span>{name}</span>}
+              </div>
+            );
+          })}
         </div>
-      </div>
+      ) : (
+        <div className="npk-card">No trap · exit {report.exitStatus}</div>
+      ))}
+      <details className="npk-sub">
+        <summary>Debugger reference</summary>
+        Trap symbol <code>npk_trap</code> · handler <code>npk_failsafe</code> ·
+        {" "}lldb-dap {lldbDapAvailable ? "found" : "unavailable"}.
+        Source stepping needs compiler debug information.
+      </details>
 
       <div className="npk-section">
-        <div className="npk-section-label">Live Nitpick Literal & Balanced Ternary Converter</div>
+        <div className="npk-section-label">Nitpick literals and balanced ternary</div>
         <input
           type="text"
           className="npk-input npk-mono"

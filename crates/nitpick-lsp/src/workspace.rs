@@ -119,10 +119,9 @@ pub struct Published {
     /// Latest text of every open document, by URI.
     texts: BTreeMap<String, String>,
     versions: BTreeMap<String, Value>,
-    /// What the last compiler run said, by the URI it said it about.
-    compiler: BTreeMap<String, Vec<Value>>,
-    /// The URIs each entry file's last run reported on, so the next run can clear them.
-    reported_by: BTreeMap<String, BTreeSet<String>>,
+    /// Diagnostics by entry file, then target URI. Two open programs can
+    /// report on the same imported module without clearing each other.
+    reports: BTreeMap<String, BTreeMap<String, Vec<Value>>>,
     /// The newest run started for each entry file; older runs are discarded.
     newest_run: BTreeMap<String, u64>,
     next_run: u64,
@@ -159,20 +158,26 @@ fn compiler_diagnostic(diag: &CompilerDiagnostic, text: Option<&str>) -> Value {
     let word_len = text
         .and_then(|t| t.lines().nth(usize::try_from(line).unwrap_or(usize::MAX)))
         .map(|l| {
+            let mut col = 0usize;
             l.chars()
-                .skip(usize::try_from(start).unwrap_or(usize::MAX))
+                .skip_while(|ch| {
+                    let before = col < start as usize;
+                    col += ch.len_utf16();
+                    before
+                })
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .map(char::len_utf16)
                 .sum::<usize>()
         })
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0)
+        .max(diag.range.end_col.saturating_sub(diag.range.start_col))
         .max(1);
     json!({
         "source": "npkc", "code": diag.code, "severity": 1, "message": diag.message,
         "range": {
             "start": {"line": line, "character": start},
-            "end": {"line": line, "character": start + word_len},
+            "end": {"line": line, "character": start.saturating_add(word_len)},
         },
     })
 }
@@ -198,24 +203,19 @@ impl SharedWorkspace {
         version: Option<Value>,
     ) -> Result<(), String> {
         let mut state = self.lock();
-        match text {
-            Some(text) => {
-                state.texts.insert(uri.to_owned(), text.to_owned());
-            }
-            None => {
-                state.texts.remove(uri);
-                state.versions.remove(uri);
-                state.bundles.remove(uri);
-                // A closed entry file takes what its run reported with it.
-                state.newest_run.remove(uri);
-                let stale = state.reported_by.remove(uri).unwrap_or_default();
-                for other in &stale {
-                    state.compiler.remove(other);
-                }
-                for other in stale.iter().filter(|o| o.as_str() != uri) {
-                    publish(&state, out, other)?;
-                }
-            }
+        // Never label the last run's reachability as belonging to edited
+        // text. A run still processing the previous version is stale too.
+        state.bundles.remove(uri);
+        state.newest_run.remove(uri);
+        let stale = state.reports.remove(uri).unwrap_or_default();
+        if let Some(text) = text {
+            state.texts.insert(uri.to_owned(), text.to_owned());
+        } else {
+            state.texts.remove(uri);
+            state.versions.remove(uri);
+        }
+        for other in stale.keys().filter(|o| o.as_str() != uri) {
+            publish(&state, out, other)?;
         }
         if let Some(v) = version {
             state.versions.insert(uri.to_owned(), v);
@@ -238,6 +238,7 @@ impl SharedWorkspace {
             state.next_run += 1;
             let run = state.next_run;
             state.newest_run.insert(uri.to_owned(), run);
+            state.bundles.remove(uri);
             let unsaved: BTreeMap<String, String> = state
                 .texts
                 .iter()
@@ -254,12 +255,16 @@ impl SharedWorkspace {
             uri.to_owned(),
         );
         std::thread::spawn(move || {
-            let snapshot = ShadowWorkspaceSnapshot {
-                workspace_root: root.display().to_string(),
-                unsaved_buffers: unsaved,
-                extra_picky_no_wildx: false,
-            };
-            let outcome = NpkcOracle::new(&entry_rel).run_sync(&snapshot, false);
+            let outcome = super::workspace_config(&root).and_then(|cfg| {
+                let snapshot = ShadowWorkspaceSnapshot {
+                    workspace_root: root.display().to_string(),
+                    unsaved_buffers: unsaved,
+                    extra_picky_no_wildx: cfg.toolchain.extra_picky_no_wildx,
+                };
+                NpkcOracle::new(&entry_rel)
+                    .run_sync(&snapshot, false)
+                    .map_err(|e| e.to_string())
+            });
             let mut state = shared.lock();
             if state.newest_run.get(&uri) != Some(&run) {
                 return;
@@ -267,22 +272,24 @@ impl SharedWorkspace {
             let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             match outcome {
                 Ok(bundle) => {
-                    state.bundles.insert(uri.clone(), bundle.clone());
                     for diag in &bundle.diagnostics {
                         let file = diagnostic_file(&root, &entry_rel, &diag.rel_path);
                         let target = file
                             .as_deref()
                             .map_or_else(|| uri.clone(), path_to_file_uri);
-                        let text = state
-                            .texts
-                            .get(&target)
-                            .cloned()
-                            .or_else(|| std::fs::read_to_string(file.as_deref()?).ok());
+                        let on_disk;
+                        let text = if let Some(source) = state.texts.get(&target) {
+                            Some(source.as_str())
+                        } else {
+                            on_disk = file.and_then(|path| std::fs::read_to_string(path).ok());
+                            on_disk.as_deref()
+                        };
                         fresh
                             .entry(target)
                             .or_default()
-                            .push(compiler_diagnostic(diag, text.as_deref()));
+                            .push(compiler_diagnostic(diag, text));
                     }
+                    state.bundles.insert(uri.clone(), bundle);
                 }
                 // The compiler stopped without a diagnostic it could place
                 // (a crash, a timeout): say so at the top of the file.
@@ -295,15 +302,11 @@ impl SharedWorkspace {
                     }));
                 }
             }
-            let mut touched = state.reported_by.remove(&uri).unwrap_or_default();
-            for old in &touched {
-                state.compiler.remove(old);
+            let mut touched: BTreeSet<String> = fresh.keys().cloned().collect();
+            if let Some(old) = state.reports.insert(uri.clone(), fresh) {
+                touched.extend(old.into_keys());
             }
-            let reported: BTreeSet<String> = fresh.keys().cloned().collect();
-            touched.extend(reported.iter().cloned());
-            touched.insert(uri.clone());
-            state.compiler.extend(fresh);
-            state.reported_by.insert(uri.clone(), reported);
+            touched.insert(uri);
             for target in &touched {
                 let _ = publish(&state, &out, target);
             }
@@ -317,7 +320,15 @@ fn publish(state: &Published, out: &ClientSink, uri: &str) -> Result<(), String>
         .get(uri)
         .map(|t| lexical_diagnostics(t))
         .unwrap_or_default();
-    diagnostics.extend(state.compiler.get(uri).cloned().unwrap_or_default());
+    for report in state.reports.values() {
+        if let Some(compiler) = report.get(uri) {
+            for diagnostic in compiler {
+                if !diagnostics.contains(diagnostic) {
+                    diagnostics.push(diagnostic.clone());
+                }
+            }
+        }
+    }
     let mut params = json!({"uri": uri, "diagnostics": diagnostics});
     if let Some(v) = state.versions.get(uri) {
         params["version"] = v.clone();
@@ -331,6 +342,42 @@ fn publish(state: &Published, out: &ClientSink, uri: &str) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_discard_stale_results_without_erasing_another_entrys_diagnostics() -> Result<(), String>
+    {
+        let workspace = SharedWorkspace::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let client = ClientSink::new(move |msg| sender.send(msg).map_err(|e| e.to_string()));
+        let uri = "file:///main.npk";
+        let other = "file:///other.npk";
+        let dependency = "file:///lib.npk";
+        {
+            let mut state = workspace.lock();
+            state
+                .bundles
+                .insert(uri.into(), super::super::empty_bundle());
+            state.newest_run.insert(uri.into(), 1);
+            for entry in [uri, other] {
+                state.reports.insert(
+                    entry.into(),
+                    BTreeMap::from([(dependency.into(), vec![json!({"message": "shared error"})])]),
+                );
+            }
+        }
+        workspace.document_changed(&client, uri, Some("mod:main;"), Some(json!(2)))?;
+        assert!(workspace.bundle_for(uri).is_none());
+        assert!(!workspace.lock().newest_run.contains_key(uri));
+        let Message::Notification(notif) = receiver.recv().map_err(|e| e.to_string())? else {
+            return Err("no diagnostic publish".into());
+        };
+        assert_eq!(notif.params["uri"], dependency);
+        assert_eq!(
+            notif.params["diagnostics"],
+            json!([{"message": "shared error"}])
+        );
+        Ok(())
+    }
 
     #[test]
     fn file_uris_round_trip_with_spaces_and_unicode() {

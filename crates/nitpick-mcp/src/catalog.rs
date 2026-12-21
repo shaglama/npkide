@@ -36,7 +36,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             object(json!({}), &[]),
         ),
         "ide.chat.read_thread" => (
-            "Read messages from a chat thread, oldest first. Pass the `latestSeq` of the last reply as `afterSeq` to read only what is new.",
+            "Read messages from a chat thread, oldest first. Pass the last `latestSeq` as `afterSeq` to read updates. Replace a streaming message by `msgId` when its sequence advances.",
             object(
                 json!({
                     "threadId": text(THREAD),
@@ -54,29 +54,34 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
                     "agentBadge": text(BADGE),
                     "threadId": text(THREAD),
                     "role": { "type": "string", "enum": ["assistant", "auditor", "system"], "description": "Who is speaking. Defaults to `assistant`." },
-                    "correlationId": text("Your own id for this message, echoed back in the stored message."),
+                    "correlationId": text("Idempotency key unique within this thread. Required for streams. Reuse it for all chunks and retries."),
                     "stream": object(
                         json!({
-                            "chunkIndex": integer("Position of this chunk, from 0.", 0),
+                            "chunkIndex": integer("Consecutive position from 0. Send only new text, keeping role and badge unchanged.", 0),
                             "final": { "type": "boolean", "description": "True on the last chunk." },
                         }),
-                        &[],
+                        &["chunkIndex", "final"],
                     ),
                 }),
                 &["markdown"],
             ),
         ),
         "ide.chat.await_user_reply" => (
-            "Ask the person a question in the chat dock and wait for their reply. Returns when they answer or when the wait times out; call again to keep waiting.",
-            object(
-                json!({
-                    "promptMarkdown": text("The question, in Markdown."),
-                    "quickChoices": { "type": "array", "items": { "type": "string" }, "description": "Short answers offered as buttons." },
-                    "timeoutSec": integer("Seconds to wait before returning without a reply. Defaults to 50.", 1),
-                    "threadId": text(THREAD),
-                }),
-                &["promptMarkdown"],
-            ),
+            "Ask a question in the chat dock or resume waiting for its first user reply. Pass the returned requestState to resume without posting a duplicate.",
+            {
+                let mut schema = object(
+                    json!({
+                        "promptMarkdown": text("The question, in Markdown."),
+                        "quickChoices": { "type": "array", "items": { "type": "string" }, "description": "Short answers offered as buttons." },
+                        "timeoutSec": integer("Wait up to the configured limit (default 50 seconds). Set 0 to poll immediately.", 0),
+                        "threadId": text(THREAD),
+                        "requestState": text("Resume a previous question using its returned state. The original question and choices are reused."),
+                    }),
+                    &[],
+                );
+                schema["anyOf"] = json!([{ "required": ["promptMarkdown"] }, { "required": ["requestState"] }]);
+                schema
+            },
         ),
         "ide.chat.propose_diff" => (
             "Propose an edit for the person to accept or reject in Anvil. Nothing is written until they accept. Read the file with `ide.workbench.read_buffer` first: each hunk must carry the `sha256` it returned, and a proposal against stale text is refused.",
@@ -228,7 +233,7 @@ pub fn resource_spec(uri: &str) -> Option<(&'static str, &'static str, &'static 
         ),
         "nitpick://chat/active-thread" => (
             "Active chat thread",
-            "The latest messages of the chat dock's default thread.",
+            "The latest messages in the thread selected in the chat dock.",
             "application/json",
         ),
         "nitpick://docs/spec/{doc_slug}" => (

@@ -129,6 +129,7 @@ def main() -> None:
         ("01_hello", "Hello World (Result & failsafe)", docs_dir / "examples" / "01_hello" / "hello.npk"),
         ("02_literals", "Base suffixes and balanced ternary", REPO_ROOT / "packaging" / "onboarding" / "lesson_02.npk"),
         ("03_pump_ctrl", "Pump Controller (Rules, Borrows, Z3)", FIXTURES_DIR / "03_pump_ctrl.npk"),
+        ("04_trapdemo", "Trace a division trap (LLDB)", REPO_ROOT / "packaging" / "onboarding" / "trapdemo.npk"),
     ]
     for ex_id, title, path in example_sources:
         if path.is_file():

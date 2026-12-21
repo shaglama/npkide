@@ -173,6 +173,9 @@ pub mod error {
         #[error("E_ORACLE_EXEC: compiler or verifier invocation failed: {detail}")]
         OracleExecFailed { detail: String },
 
+        #[error("E_CHAT_REQUEST: {detail}")]
+        InvalidChatRequest { detail: String },
+
         #[error("E_IO_OR_STORE: {detail}")]
         StorageOrIo { detail: String },
     }
@@ -464,7 +467,7 @@ pub mod domain {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
     pub struct McpServerConfig {
         pub enabled: bool,
         pub transport: McpTransportMode,
@@ -568,7 +571,11 @@ pub mod domain {
         pub row_k: u32,
         pub kind: SmtObligationKind,
         pub hash64: String,
+        /// Has a Z3 check. For other rows, distinguish compiler-only checks
+        /// from obligations the compiler could not encode.
         pub encoded: bool,
+        #[serde(default)]
+        pub unencoded: bool,
         pub symbol: String,
         pub site_line: u32,
         pub tier: u8,
@@ -831,6 +838,7 @@ pub mod domain {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct WorkbenchContext {
+        pub active_thread_id: Option<String>,
         pub active_file_rel_path: Option<String>,
         pub cursor_line: u32,
         pub cursor_col: u32,
@@ -909,6 +917,12 @@ pub mod domain {
         pub markdown: String,
         pub diff_proposal_id: Option<String>,
         pub timestamp_utc: String,
+        /// Last accepted chunk. The message keeps its id but advances seq as it grows.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub stream: Option<StreamChunkMeta>,
+        /// Present on questions only. An empty list allows free text only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub quick_choices: Option<Vec<String>>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1067,7 +1081,8 @@ pub mod ports {
             rows: Vec<SmtRowRecord>,
             tier: u8,
         ) -> ProtoResult<String>;
-        async fn query_status(&self, uri: &str) -> ProtoResult<ProofStatusResponse>;
+        /// Poll the job ID returned by enqueue_obligations.
+        async fn query_status(&self, job_id: &str) -> ProtoResult<ProofStatusResponse>;
         async fn synthesize_repro_test(&self, obligation_id: &str) -> ProtoResult<String>;
     }
 

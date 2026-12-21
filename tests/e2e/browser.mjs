@@ -13,6 +13,7 @@ const root = await mkdtemp(join(target, "anvil-browser-"));
 const hello = join(root, "hello.npk");
 await copyFile("fixtures/npk/01_hello.npk", hello);
 await copyFile("fixtures/npk/12_divz_literal.npk", join(root, "divz_literal.npk"));
+await copyFile("packaging/onboarding/trapdemo.npk", join(root, "trapdemo.npk"));
 await writeFile(join(root, "note.md"), "# Notes\n");
 const daemon = spawn(
   process.env.NITPICKD_BIN ?? "target/debug/nitpickd",
@@ -25,7 +26,7 @@ const daemon = spawn(
     "--ui-dist",
     process.env.ANVIL_DIST ?? "apps/nitpick-ide/dist",
   ],
-  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: root } },
+  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: root } },
 );
 let browser, page;
 try {
@@ -73,6 +74,52 @@ try {
   await button("Verify Z3").click();
   await page.getByText("Discharged: 19", { exact: true }).waitFor({ timeout: 30000 });
   await page.getByText("Open: 1", { exact: true }).waitFor();
+  await page.getByText("Checker: 1", { exact: true }).waitFor();
+  await page.getByLabel("State", { exact: true }).selectOption("open");
+  assert.equal(await page.locator(".npk-pane:has(#z3-state-filter) tbody tr").count(), 1);
+  await button("Run tier 2").click();
+  await status.filter({ hasText: "Z3 tier 2 · 19/21 discharged" }).waitFor({ timeout: 30000 });
+  // A scratch module in another tab blocks native runs until it is saved
+  // or explicitly discarded. Cancelling must keep the draft intact.
+  await button("New").click();
+  await page.getByLabel("Path relative to this workspace").fill("scratch.npk");
+  await button("Create draft").click();
+  await waitForText("mod:scratch");
+  await file.selectOption("trapdemo.npk");
+  await waitForText("mod:trapdemo");
+  await tab("Traps & Bases").click();
+  await button("Trace first trap").click();
+  await status.filter({ hasText: "Save or discard all Nitpick drafts before tracing" }).waitFor();
+  await file.selectOption("scratch.npk");
+  await waitForText("mod:scratch");
+  page.once("dialog", (d) => d.dismiss());
+  await button("Discard draft").click();
+  assert.equal(await file.inputValue(), "scratch.npk");
+  assert.match(await text(), /mod:scratch/);
+  page.once("dialog", (d) => d.accept());
+  await button("Discard draft").click();
+  await waitForText("mod:trapdemo");
+  assert.equal(await file.inputValue(), "trapdemo.npk");
+  assert.equal(await file.locator('option[value="scratch.npk"]').count(), 0);
+  assert.equal(await page.getByText("1 unsaved", { exact: true }).count(), 0);
+  await assert.rejects(readFile(join(root, "scratch.npk")), { code: "ENOENT" });
+
+  // A declined trace does not start a native run. With LLDB installed,
+  // confirm the first trap and jump to the caller's declaration.
+  page.once("dialog", (d) => d.dismiss());
+  await button("Trace first trap").click();
+  assert.ok(await button("Trace first trap").isEnabled());
+  const doctor = await page.evaluate(async () => {
+    const token = document.querySelector('meta[name="nitpick-ui-token"]').content;
+    return (await fetch("/api/workbench/doctor", { headers: { "x-nitpick-ui-token": token } })).json();
+  });
+  if (["lldb", "npkrt.o", "llc", "ld_lld"].every((tool) => doctor[tool].ok)) {
+    page.once("dialog", (d) => d.accept());
+    await button("Trace first trap").click();
+    await button("trapdemo.third:3").waitFor({ timeout: 30000 });
+    await button("trapdemo.second:7").click();
+    await page.getByText("Ln 7, Col 1", { exact: true }).waitFor();
+  } else console.log("SKIP: trace requires LLDB, LLVM and npkrt.o");
   await file.selectOption("hello.npk");
   await waitForText("mod:hello");
   assert.equal(await page.getByText("Discharged: 19").count(), 0);
@@ -83,6 +130,20 @@ try {
   await page.keyboard.press("Control+Home");
   await page.keyboard.insertText("// retained draft\n");
   await page.getByText("1 unsaved", { exact: true }).waitFor();
+  // Discarding a second draft restores the first one's live model.
+  await button("New").click();
+  await page.getByLabel("Path relative to this workspace").fill("another.npk");
+  await button("Create draft").click();
+  await page.getByText("2 unsaved", { exact: true }).waitFor();
+  page.once("dialog", (d) => d.accept());
+  await button("Discard draft").click();
+  await waitForText("retained");
+  await page.getByText("1 unsaved", { exact: true }).waitFor();
+  await file.selectOption("divz_literal.npk");
+  await waitForText("mod:divz_literal");
+  const analyzing = page.waitForRequest((r) => r.url().endsWith("/api/workbench/analyze"));
+  await button("Analyze").click();
+  assert.match((await analyzing).postDataJSON().moduleDrafts["hello.npk"], /^\/\/ retained draft/);
   await file.selectOption("note.md");
   await waitForText("Notes");
   assert.ok(await button("Analyze").isDisabled());
@@ -97,6 +158,11 @@ try {
   await page.getByText("D-179", { exact: true }).first().waitFor();
   await button("Read whole section").first().click();
   await button("Back to results").waitFor();
+  await page.locator(".npk-doc-section").filter({ hasText: "D-179 —" }).waitFor();
+  await button("Next section").click();
+  await page.locator(".npk-doc-section").filter({ hasText: "D-180 —" }).waitFor();
+  await button("Previous section").click();
+  await page.locator(".npk-doc-section").filter({ hasText: "D-179 —" }).waitFor();
   await button("Back to results").click();
   await page.getByText(/^Results \(\d+\)$/).waitFor();
   await page.keyboard.press("Control+s");
@@ -123,6 +189,69 @@ try {
   await page.getByPlaceholder("Message connected agents", { exact: false }).fill("browser test");
   await button("Send").click();
   await page.getByText("browser test", { exact: true }).waitFor();
+
+  // Exercise a real MCP client's stream and persistent question in a separate
+  // thread. Keep the MCP bearer in this Node process, out of the page.
+  const session = JSON.parse(await readFile(join(root, ".nitpick", "mcp-endpoint.json"), "utf8"));
+  const bearer = (await readFile(session.bearerTokenFile, "utf8")).trim();
+  let requestId = 0;
+  async function chatTool(name, args) {
+    const response = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: ++requestId, method: "tools/call",
+        params: { name: `ide.chat.${name}`, arguments: args },
+      }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.ok(body.result, JSON.stringify(body.error));
+    return body.result.structuredContent;
+  }
+  const draft = page.getByLabel("Message connected agents");
+  const thread = page.getByLabel("Chat thread");
+  await draft.fill("default draft");
+  const turn = { threadId: "review", correlationId: "browser-stream" };
+  const first = await chatTool("post_message", {
+    ...turn, markdown: "Review", stream: { chunkIndex: 0, final: false },
+  });
+  const switched = page.waitForResponse((response) =>
+    response.url().endsWith("/api/workbench/context") &&
+    response.request().method() === "POST" &&
+    response.request().postDataJSON().activeThreadId === "review",
+  );
+  await thread.selectOption("review");
+  assert.ok((await switched).ok());
+  await page.getByText("Streaming ·", { exact: false }).waitFor();
+  assert.equal(await draft.inputValue(), "");
+  assert.equal((await chatTool("list_threads", {})).activeThreadId, "review");
+  const last = await chatTool("post_message", {
+    ...turn, markdown: " complete", stream: { chunkIndex: 1, final: true },
+  });
+  assert.equal(last.msgId, first.msgId);
+  assert.ok(last.seq > first.seq);
+  const question = await chatTool("await_user_reply", {
+    threadId: "review", promptMarkdown: "Continue?", quickChoices: ["Proceed", "Wait"], timeoutSec: 0,
+  });
+  assert.equal(question.status, "input_required");
+  await page.getByText("Review complete", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Review", { exact: true }).count(), 0);
+  await draft.fill("pending draft");
+  await button("Proceed").click();
+  await page.locator(".npk-chat-user").getByText("Proceed", { exact: true }).waitFor();
+  assert.equal(await button("Proceed").count(), 0);
+  assert.equal(await draft.inputValue(), "pending draft");
+  const answer = await chatTool("await_user_reply", {
+    requestState: question.requestState, timeoutSec: 0,
+  });
+  assert.equal(answer.status, "replied");
+  assert.equal(answer.selectedChoice, "Proceed");
+  await thread.selectOption("default");
+  await page.getByText("browser test", { exact: true }).waitFor();
+  assert.equal(await draft.inputValue(), "default draft");
+  assert.equal(await page.getByText("Continue?", { exact: true }).count(), 0);
+
   await tab("Settings").click();
   await button("formal-strict").click();
   await page.getByText("profile: formal-strict", { exact: true }).waitFor();
@@ -137,6 +266,9 @@ try {
   await page.keyboard.press("Control+End");
   await page.keyboard.insertText("int32:bad = 0xFF;");
   await button("Analyze").click();
+  await button("Search docs for NITPICK-LEX-003").first().click();
+  await page.getByLabel("Search offline documentation").waitFor();
+  assert.equal(await page.getByLabel("Search offline documentation").inputValue(), "NITPICK-LEX-003");
   await page.locator(".quickfix").first().click();
   await waitForText("0FFhexu8");
   await page.keyboard.press("Control+z");

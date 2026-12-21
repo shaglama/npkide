@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nitpick_proto::domain::{
     CompilerDiagnostic, LineColRange, NpkcAnalysisBundle, ShadowWorkspaceSnapshot,
-    SmtObligationKind, SmtRowRecord,
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::CompilerOraclePort;
+
+mod sidecars;
+pub use sidecars::{parse_obligations_dir, parse_reach_file};
 
 /// How long one compiler run may take: `NITPICK_NPKC_TIMEOUT_SECS`, else two minutes.
 fn compiler_deadline() -> Duration {
@@ -27,25 +29,14 @@ fn compiler_deadline() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Collects a drain thread's bytes, giving up after `grace` so a pipe held
-/// open by a surviving grandchild cannot stall the caller forever. The
-/// thread itself is leaked in that case; it ends when the pipe finally does.
-fn join_bounded(handle: std::thread::JoinHandle<Vec<u8>>, grace: Duration) -> Vec<u8> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(handle.join().unwrap_or_default());
-    });
-    rx.recv_timeout(grace).unwrap_or_default()
-}
-
 /// Kills the child's whole process group. The child leads its own group
 /// (see below), so its pid is the group id. Goes through `/bin/kill` because
 /// the workspace forbids `unsafe`, which a direct `killpg` would need.
 #[cfg(unix)]
 fn kill_process_group(child: &mut std::process::Child) {
     let pgid = child.id();
-    let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pgid}")])
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -53,8 +44,13 @@ fn kill_process_group(child: &mut std::process::Child) {
 }
 
 /// Runs a command to completion or kills it at the deadline. `None` means it
-/// was killed. Output is drained on threads so a full pipe cannot stall the child.
-fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Result<Option<Output>> {
+/// was killed. This replaces stdin with null and drains both output streams
+/// on threads. On Unix the child gets its own process group so the deadline
+/// also stops subprocesses that the command starts.
+pub fn run_with_deadline(
+    command: &mut Command,
+    deadline: Duration,
+) -> std::io::Result<Option<Output>> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -72,9 +68,9 @@ fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Resu
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
+                pipe.read_to_end(&mut bytes)?;
             }
-            bytes
+            std::io::Result::Ok(bytes)
         })
     };
     let stdout = drain(
@@ -91,24 +87,29 @@ fn run_with_deadline(command: &mut Command, deadline: Duration) -> std::io::Resu
     );
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+        // A wrapper can exit while a subprocess still holds its pipes. Keep
+        // the leader's pid reserved and apply the same deadline to the whole
+        // group until the streams have closed as well.
+        if stdout.is_finished() && stderr.is_finished() {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
         }
-        if started.elapsed() >= deadline {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             #[cfg(unix)]
             kill_process_group(&mut child);
             let _ = child.kill();
             let _ = child.wait();
-            break None;
+            return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
     };
-    let stdout = join_bounded(stdout, Duration::from_secs(2));
-    let stderr = join_bounded(stderr, Duration::from_secs(2));
-    Ok(status.map(|status| Output {
+    let failed = |_| std::io::Error::other("tool output reader panicked");
+    Ok(Some(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.join().map_err(failed)??,
+        stderr: stderr.join().map_err(failed)??,
     }))
 }
 
@@ -140,6 +141,47 @@ fn workspace_rel_path(shadow_root: &Path, entry_rel_path: &str, reported: &str) 
         }
     }
     parts.join("/")
+}
+
+/// npkc reports one-based byte columns. Monaco, the language server and the
+/// syntax pass all use UTF-16. Use the exact compiled text, including drafts,
+/// and read each affected file at most once.
+fn map_diagnostics(
+    shadow_root: &Path,
+    entry_rel_path: &str,
+    diagnostics: &mut [CompilerDiagnostic],
+) {
+    let mut by_file: BTreeMap<&str, Vec<&mut LineColRange>> = BTreeMap::new();
+    for diag in diagnostics {
+        diag.rel_path = workspace_rel_path(shadow_root, entry_rel_path, &diag.rel_path);
+        if validate_safe_rel_path(&diag.rel_path).is_ok() {
+            by_file
+                .entry(&diag.rel_path)
+                .or_default()
+                .push(&mut diag.range);
+        }
+    }
+    for (path, ranges) in by_file {
+        let Ok(source) = fs::read_to_string(shadow_root.join(path)) else {
+            continue;
+        };
+        if source.is_ascii() {
+            continue;
+        }
+        let lines: Vec<_> = source.lines().collect();
+        for range in ranges {
+            let Some(line) = lines.get(range.start_line.saturating_sub(1) as usize) else {
+                continue;
+            };
+            let byte = range.start_col.saturating_sub(1) as usize;
+            let Some(prefix) = line.get(..byte) else {
+                continue;
+            };
+            let width = line[byte..].chars().next().map_or(1, char::len_utf16);
+            range.start_col = prefix.encode_utf16().count() as u32 + 1;
+            range.end_col = range.start_col.saturating_add(width as u32);
+        }
+    }
 }
 
 pub fn validate_safe_rel_path(rel_path: &str) -> ProtoResult<()> {
@@ -221,115 +263,6 @@ pub fn parse_stderr_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
         });
     }
     diags
-}
-
-/// Parses real `npkc --reach <file>` format captured in Q2-npkc-shadow.md:
-/// skips the header line and parses `<scope>: <Err1> <Err2> ...`
-pub fn parse_reach_file(content: &str) -> Vec<String> {
-    let mut arms = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("the identities ") {
-            continue;
-        }
-        let Some((scope, list)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let scope = scope.trim();
-        for err in list.split_whitespace() {
-            if scope == "bare" {
-                arms.push(err.to_owned());
-            } else {
-                arms.push(format!("{scope}.{err}"));
-            }
-        }
-    }
-    arms
-}
-
-fn parse_smt_kind(raw: &str) -> Option<SmtObligationKind> {
-    let quoted = format!("\"{raw}\"");
-    serde_json::from_str(&quoted).ok()
-}
-
-fn parse_smt2_line_numbers(smt_dir: &Path) -> BTreeMap<(String, u32), u32> {
-    let mut map = BTreeMap::new();
-    let Ok(entries) = fs::read_dir(smt_dir) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("smt2") {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in text.lines() {
-            // `; o2 failsafe-post <sha256> 13:28`
-            if let Some(rest) = line.strip_prefix("; o") {
-                let cols: Vec<&str> = rest.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    if let Ok(row_k) = cols[0].parse::<u32>() {
-                        if let Some((ln_str, _)) = cols[3].split_once(':') {
-                            if let Ok(ln) = ln_str.parse::<u32>() {
-                                map.insert((stem.clone(), row_k), ln);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    map
-}
-
-/// Parses real `npkc --obligations DIR` (`rows.txt` 12 TSV columns + `.smt2` comment lines).
-pub fn parse_obligations_dir(smt_dir: &Path) -> Vec<SmtRowRecord> {
-    let rows_path = smt_dir.join("rows.txt");
-    let Ok(content) = fs::read_to_string(rows_path) else {
-        return Vec::new();
-    };
-    let line_map = parse_smt2_line_numbers(smt_dir);
-    let mut out = Vec::new();
-
-    for line in content.lines() {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 12 {
-            continue;
-        }
-        let file_index = cols[0].to_owned();
-        let row_k = cols[1].parse::<u32>().unwrap_or(0);
-        let Some(kind) = parse_smt_kind(cols[2]) else {
-            continue;
-        };
-        let hash64 = cols[3].to_owned();
-        let encoded = cols[4] != "c";
-        let tier = cols[4].parse::<u8>().unwrap_or(0);
-        let symbol = cols[5].to_owned();
-        let site_line = line_map
-            .get(&(file_index.clone(), row_k))
-            .copied()
-            .unwrap_or(1);
-        let smt2_path = format!("{file_index}.smt2");
-        out.push(SmtRowRecord {
-            file_index,
-            row_k,
-            kind,
-            hash64,
-            encoded,
-            symbol,
-            site_line,
-            tier,
-            smt2_path,
-        });
-    }
-    out
 }
 
 fn copy_npk_tree(
@@ -493,41 +426,23 @@ impl NpkcOracle {
             })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let mut diagnostics = parse_stderr_diagnostics(&stderr);
-        for diag in &mut diagnostics {
-            diag.rel_path = workspace_rel_path(tmp.path(), &self.entry_rel_path, &diag.rel_path);
-        }
+        map_diagnostics(tmp.path(), &self.entry_rel_path, &mut diagnostics);
         if !output.status.success() && diagnostics.is_empty() {
             return Err(NitpickProtoError::OracleExecFailed {
                 detail: format!("npkc exited with {}: {}", output.status, stderr.trim()),
             });
         }
-        let reach_arms = fs::read_to_string(&reach_path)
-            .map(|c| parse_reach_file(&c))
-            .unwrap_or_default();
-        let raw_escape_refs = fs::read_to_string(&refs_path).unwrap_or_default();
-        let smt_rows = if with_obligations {
-            parse_obligations_dir(&smt_dir)
+        let clean_exit = output.status.success();
+        let (reach_arms, raw_escape_refs) = sidecars::read_analysis(tmp.path(), clean_exit)?;
+        // A failed compile may have produced only part of a proof batch.
+        let (smt_rows, scripts) = if with_obligations && clean_exit {
+            sidecars::read_obligations(&smt_dir)?
         } else {
-            Vec::new()
+            Default::default()
         };
-
-        let mut scripts = BTreeMap::new();
-        for row in &smt_rows {
-            if row.encoded
-                && row.file_index.bytes().all(|b| b.is_ascii_digit())
-                && !scripts.contains_key(&row.file_index)
-            {
-                let script = fs::read_to_string(smt_dir.join(&row.smt2_path)).map_err(|e| {
-                    NitpickProtoError::StorageOrIo {
-                        detail: format!("cannot load {}: {e}", row.smt2_path),
-                    }
-                })?;
-                scripts.insert(row.file_index.clone(), script);
-            }
-        }
         Ok((
             NpkcAnalysisBundle {
-                clean_exit: output.status.success(),
+                clean_exit,
                 diagnostics,
                 reach_arms,
                 raw_escape_refs,
@@ -586,6 +501,20 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn deadline_also_stops_a_subprocess_that_outlives_its_wrapper() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut wrapper = Command::new("sh");
+        wrapper
+            .current_dir(root.path())
+            .args(["-c", "(sleep 0.5; echo still-running > survivor) & exit 0"]);
+        assert!(run_with_deadline(&mut wrapper, Duration::from_millis(150))?.is_none());
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!root.path().join("survivor").exists());
+        Ok(())
+    }
+
     #[test]
     fn puts_compiler_file_names_back_under_the_entry_folder() {
         let shadow = Path::new("/tmp/shadow");
@@ -605,6 +534,49 @@ mod tests {
         // Outside the workspace: left as the compiler wrote it.
         assert_eq!(at("main.npk", "../shared/x.npk"), "../shared/x.npk");
         assert_eq!(at("main.npk", "/opt/npk/std.npk"), "/opt/npk/std.npk");
+    }
+
+    #[test]
+    fn compiler_diagnostics_use_utf16_columns_in_imported_files() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("src"))?;
+        fs::write(
+            root.path().join("src/helper.npk"),
+            "mod:helper;\r\nÉ🌎ñ x\r\n",
+        )?;
+        let mut diags = parse_stderr_diagnostics(
+            "NITPICK-LEX-001 helper.npk:2:3: invalid token\nNITPICK-LEX-001 helper.npk:2:10: another token\n",
+        );
+        map_diagnostics(root.path(), "src/main.npk", &mut diags);
+        assert_eq!(diags[0].rel_path, "src/helper.npk");
+        let columns = |d: &CompilerDiagnostic| (d.range.start_col, d.range.end_col);
+        assert_eq!(columns(&diags[0]), (2, 4));
+        assert_eq!(columns(&diags[1]), (6, 7));
+        Ok(())
+    }
+
+    #[test]
+    fn real_npkc_diagnostic_after_a_unicode_comment_in_a_draft(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if discover_npkc(None).is_none() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let draft = "mod:main;\n\nfunc:main = int32(cstring[]:_~argv) {\n    /* É🌎ñ */ exit missing_name;\n};\n";
+        let bundle = NpkcOracle::new("main.npk").run_sync(
+            &ShadowWorkspaceSnapshot {
+                workspace_root: root.path().display().to_string(),
+                unsaved_buffers: BTreeMap::from([("main.npk".to_owned(), draft.to_owned())]),
+                extra_picky_no_wildx: false,
+            },
+            false,
+        )?;
+        let range = &bundle.diagnostics[0].range;
+        assert_eq!(
+            (range.start_line, range.start_col, range.end_col),
+            (4, 21, 22)
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -650,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_stderr_and_reach_samples() {
+    fn parses_real_stderr_and_reach_samples() -> ProtoResult<()> {
         let stderr =
             "NITPICK-REACH-002 reach_err2.npk:10:5: `failsafe` does not name `reach_err2.EBoom`\n";
         let diags = parse_stderr_diagnostics(stderr);
@@ -661,8 +633,9 @@ mod tests {
 
         let reach =
             "the identities `failsafe` must name (D-179):\nhello: E9\nbare: Unreachable HeapOom\n";
-        let arms = parse_reach_file(reach);
+        let arms = parse_reach_file(reach)?;
         assert_eq!(arms, vec!["hello.E9", "Unreachable", "HeapOom"]);
+        Ok(())
     }
 
     #[test]
@@ -720,6 +693,7 @@ mod tests {
         let mut unsaved = BTreeMap::new();
         unsaved.insert("hello.npk".to_owned(), bad_src);
         let bad_bundle = oracle
+            .with_obligations(true)
             .run_npkc_analysis(&ShadowWorkspaceSnapshot {
                 workspace_root: dir.path().display().to_string(),
                 unsaved_buffers: unsaved,
@@ -727,6 +701,7 @@ mod tests {
             })
             .await?;
         assert!(!bad_bundle.clean_exit);
+        assert!(bad_bundle.smt_rows.is_empty());
         assert!(bad_bundle
             .diagnostics
             .iter()
@@ -753,6 +728,9 @@ mod tests {
                 extra_picky_no_wildx: false,
             })
             .await?;
+        assert!(reach_bundle
+            .reach_arms
+            .contains(&"err_reach_002.EBoom".to_owned()));
         assert!(
             reach_bundle
                 .diagnostics

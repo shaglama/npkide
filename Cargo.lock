@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-borrow"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
@@ -588,29 +588,33 @@ dependencies = [
 
 [[package]]
 name = "nitpick-chat-store"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "nitpick-dap"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
+ "nitpick-diffopt",
  "nitpick-proto",
+ "nitpick-syntax",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "nitpick-diffopt"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-failsafe",
@@ -623,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-docs-index"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -635,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-failsafe"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "nitpick-oracle",
  "nitpick-proto",
@@ -647,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-fmt"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
@@ -658,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-harness-out"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -669,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-hir"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "blake3",
@@ -685,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-limits"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -696,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-lsp"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "lsp-server",
  "lsp-types",
@@ -711,12 +715,13 @@ dependencies = [
  "nitpick-syntax",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "nitpick-mcp"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "axum",
  "bytes",
@@ -749,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-mcp-stdio"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "nitpick-mcp",
  "nitpick-proto",
@@ -760,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-nikos"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -770,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-oracle"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -782,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-pkg"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "hex",
@@ -796,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-proto"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -806,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-syntax"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "hex",
  "nitpick-proto",
@@ -817,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-testkit"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -828,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-wb-ipc"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "diffy",
@@ -843,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-z3"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "hex",
@@ -856,35 +861,33 @@ dependencies = [
 
 [[package]]
 name = "nitpickd"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "axum",
- "nitpick-diffopt",
+ "hyper",
+ "hyper-util",
  "nitpick-lsp",
  "nitpick-mcp",
  "nitpick-proto",
  "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "npkdb"
-version = "0.0.6"
-dependencies = [
- "nitpick-dap",
- "nitpick-diffopt",
- "nitpick-hir",
- "nitpick-proto",
- "nitpick-syntax",
  "serde_json",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
+name = "npkdb"
+version = "0.0.7"
+dependencies = [
+ "nitpick-dap",
+ "nitpick-hir",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "npkfmt"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "nitpick-fmt",
  "nitpick-proto",

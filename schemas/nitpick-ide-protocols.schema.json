@@ -216,7 +216,7 @@
                   "stale"
                 ]
               },
-              "tier": { "type": "integer", "enum": [1, 2] },
+              "tier": { "type": "integer", "enum": [0, 1, 2] },
               "smtSha256": { "$ref": "#/$defs/Sha256Hex" },
               "line": { "type": "integer", "minimum": 1 },
               "rlimitUsed": { "type": ["integer", "null"], "minimum": 0 },
@@ -400,7 +400,7 @@
           "properties": {
             "format_on_save": { "type": "boolean" },
             "max_width": { "type": "integer", "minimum": 60, "maximum": 200 },
-            "indent_spaces": { "type": "integer", "const": 4 }
+            "indent_spaces": { "type": "integer", "minimum": 1, "maximum": 16 }
           }
         },
         "mcp_server": {

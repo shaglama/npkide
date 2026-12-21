@@ -176,3 +176,32 @@ describe("Limit scratchpad", () => {
     expect(evalClause("limit<r_pos>", 5n)).toBeNull();
   });
 });
+
+describe("Proof and trap reports", () => {
+  it("does not round an incomplete proof up to 100%", () => {
+    const html = renderToStaticMarkup(
+      <Z3CockpitPane data={{
+        obligations: [],
+        elisionSummary: { total: 1000, discharged: 999, open: 1, budget: 0 },
+      }} />,
+    );
+    expect(html).toContain("99% discharged");
+    expect(html).toContain('aria-valuenow="99"');
+    expect(html).not.toContain("npk-badge-ok");
+  });
+
+  it("only links frames with a known declaration in the entry file", () => {
+    const html = renderToStaticMarkup(
+      <DebugTrapPane onJumpToLine={() => undefined} report={{
+        trapped: true, exitStatus: null,
+        frames: [
+          { symbol: "helper", module: "lib", function: "helper", declaredAtLine: null },
+          { symbol: "main", module: "demo", function: "main", declaredAtLine: 7 },
+        ],
+      }} />,
+    );
+    expect(html).toContain("<span>lib.helper</span>");
+    expect(html).toContain("demo.main:7</button>");
+    expect(html).toContain("Links point to function declarations");
+  });
+});

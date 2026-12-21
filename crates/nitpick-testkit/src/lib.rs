@@ -460,6 +460,7 @@ impl CompilerOraclePort for MockCompilerOracle {
                 kind: SmtObligationKind::DivZero,
                 hash64: PUMP_SHA256.to_owned(),
                 encoded: true,
+                unencoded: false,
                 symbol: "@compute_step_flow".to_owned(),
                 site_line: 29,
                 tier: 1,
@@ -669,7 +670,7 @@ impl Z3VerifierPort for MockZ3Verifier {
         Ok(format!("mock-z3-job-tier{tier}"))
     }
 
-    async fn query_status(&self, _uri: &str) -> ProtoResult<ProofStatusResponse> {
+    async fn query_status(&self, _job_id: &str) -> ProtoResult<ProofStatusResponse> {
         let mut model = BTreeMap::new();
         model.insert("divisor".to_owned(), "0i32".to_owned());
         Ok(ProofStatusResponse {
@@ -879,6 +880,7 @@ impl Default for MockWorkbenchBridge {
 impl WorkbenchBridgePort for MockWorkbenchBridge {
     async fn get_context(&self) -> ProtoResult<WorkbenchContext> {
         Ok(WorkbenchContext {
+            active_thread_id: Some("default".to_owned()),
             active_file_rel_path: Some("src/pump_ctrl.npk".to_owned()),
             cursor_line: 29,
             cursor_col: 12,
@@ -979,6 +981,8 @@ impl ChatStorePort for MockChatStore {
             markdown: req.markdown.clone(),
             diff_proposal_id: None,
             timestamp_utc: "2026-12-20T22:00:00Z".to_owned(),
+            stream: req.stream.clone(),
+            quick_choices: None,
         };
         let mut guard = self
             .messages
@@ -1179,10 +1183,7 @@ mod tests {
             .enqueue_obligations(oracle.smt_rows.clone(), 1)
             .await?;
         assert!(job.contains("tier1"));
-        let status = bundle
-            .z3_verifier
-            .query_status("file:///ws/src/pump_ctrl.npk")
-            .await?;
+        let status = bundle.z3_verifier.query_status(&job).await?;
         assert_eq!(status.elision_summary.total, 3);
         assert!(!bundle
             .z3_verifier

@@ -27,6 +27,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   // can be read afresh when revisited, so large projects don't fill memory.
   const documents = useRef(new Map<string, Document>());
   const current = useRef<Document | null>(null);
+  const previousPath = useRef<string | null>(null);
   const [active, setActive] = useState<Document | null>(null);
   const [files, setFiles] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<string[]>([]);
@@ -97,6 +98,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       if (previous && !previous.model.isDisposed()) {
         monaco.editor.setModelMarkers(previous.model, "nitpickd", []);
       }
+      if (previous && previous.path !== path) previousPath.current = previous.path;
       if (previous && previous !== doc && (previous.path === path || !changed(previous))) {
         if (previous.path !== path) documents.current.delete(previous.path);
         deferDispose(previous.model);
@@ -154,6 +156,13 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     [invalidate, status, updateDrafts],
   );
 
+  // A compiler request snapshots all unsaved Nitpick modules in this window.
+  // Keep the text out of polling, persisted state, and other clients' buffers.
+  const moduleDrafts = useCallback(() =>
+    Object.fromEntries([...documents.current.values()]
+      .filter((doc) => doc !== current.current && changed(doc) && doc.path.endsWith(".npk"))
+      .map((doc) => [doc.path, doc.model.getValue()])), []);
+
   /** Re-reads the workspace file list; agents and other tools create files too. */
   const refreshFiles = useCallback(async () => {
     const result = await fetchFiles();
@@ -166,6 +175,28 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         : merged;
     });
   }, []);
+
+  function discardDraft() {
+    const doc = current.current;
+    if (!doc || doc.sha256 || savePending.current) return;
+    if (!window.confirm(`Discard the unsaved draft of ${doc.path}? This cannot be undone.`)) return;
+    ++loading.current;
+    documents.current.delete(doc.path);
+    current.current = null;
+    setActive(null);
+    invalidate();
+    deferDispose(doc.model);
+    updateDrafts();
+    setFiles((list) => list.filter((path) => path !== doc.path));
+    status(`Discarded ${doc.path}`);
+    const previous = previousPath.current;
+    const next = previous && previous !== doc.path && files.includes(previous)
+      ? previous
+      : files.find((path) => path !== doc.path);
+    if (next) void open(next);
+    // Another program might have created a real file at the same path.
+    void refreshFiles();
+  }
 
   useEffect(() => {
     let mounted = true;
@@ -210,5 +241,5 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     };
   }, [open, save, status, refreshFiles]);
 
-  return { active, files, drafts, online, saving, open, save, dialog, setDialog, refreshFiles };
+  return { active, files, drafts, moduleDrafts, online, saving, open, save, discardDraft, dialog, setDialog, refreshFiles };
 }

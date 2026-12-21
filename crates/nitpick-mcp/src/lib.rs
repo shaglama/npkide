@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod catalog;
+pub mod doctor;
 pub mod tools;
 pub mod transport;
 

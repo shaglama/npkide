@@ -75,9 +75,12 @@ fn has_trap_operator(statement: &str) -> bool {
         .any(|t| matches!(t.kind, SyntaxKind::TrapUnwrap | SyntaxKind::TrapPanic))
 }
 
-/// The arm identified by this file alone. Build comparisons also check library exits.
+/// The named arm identified by this file alone. Build comparisons also
+/// check library exits and display catch-all patterns.
 pub fn failsafe_arm_for_exit(source: &str, exit_code: i32) -> Option<String> {
-    ExitMap::read(source).arm_for_status(exit_code)
+    ExitMap::read(source)
+        .arm_for_status(exit_code)
+        .filter(|arm| arm != "*")
 }
 
 #[derive(Debug, Default)]
@@ -252,6 +255,14 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
         let mut required_set: BTreeSet<String> = bundle.reach_arms.iter().cloned().collect();
         for missing_diag in extract_missing_from_diagnostics(bundle) {
             required_set.insert(missing_diag);
+        }
+
+        // An early compiler error leaves no reachability information. Treating
+        // this as an empty graph would make the editor report full coverage.
+        if !bundle.clean_exit && required_set.is_empty() {
+            return Err(NitpickProtoError::OracleExecFailed {
+                detail: "The compiler stopped before reporting reachability. Fix the diagnostics and try again.".to_owned(),
+            });
         }
 
         let mut required_arms = Vec::new();

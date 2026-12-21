@@ -5,9 +5,15 @@
 //! name the functions on the stack, which answers the first question after a
 //! failsafe exit: which call got us here.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use std::process::Stdio;
+use std::time::Duration;
+
+use nitpick_diffopt::DiffOptRunnerService;
+use nitpick_syntax::{declared_func_name, parse_syntax_tree, LineIndex, SyntaxKind};
 use serde::Serialize;
 
 /// The runtime raises every trap through this function, before `failsafe` runs.
@@ -18,10 +24,13 @@ pub const TRAP_SYMBOL: &str = "npk_trap";
 pub struct TrapFrame {
     /// The symbol as the linker has it, such as `npk.app.read_header`.
     pub symbol: String,
-    /// The Nitpick function, such as `read_header`.
-    pub function: String,
     /// The module the function belongs to; `None` for `main`.
     pub module: Option<String>,
+    /// The Nitpick function, such as `read_header`.
+    pub function: String,
+    /// One-based declaration line, only for functions of the entry file.
+    /// This is not the location of the trapping instruction.
+    pub declared_at_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -57,6 +66,9 @@ pub fn lldb_batch_args(program: &Path, program_args: &[String]) -> Vec<String> {
             "breakpoint set --name {}",
             crate::ir_map::failsafe_trap_breakpoint_symbol()
         ),
+        // Keep the program's own output out of the LLDB transcript. This
+        // prevents both bogus stop messages and unbounded program output.
+        "settings set target.disable-stdio true".to_owned(),
         "run".to_owned(),
         "bt".to_owned(),
         "kill".to_owned(),
@@ -77,7 +89,15 @@ fn is_runtime_symbol(symbol: &str) -> bool {
 
 /// Reads what `lldb` printed for the commands of [`lldb_batch_args`].
 pub fn parse_lldb_backtrace(output: &str) -> TrapReport {
-    let trapped = output.contains("stop reason = breakpoint");
+    // Before `run`, LLDB echoes every program argument. A string such as
+    // "stop reason = breakpoint" in argv is not a stop from the debugger.
+    let output = output
+        .split_once("(lldb) run\n")
+        .map_or(output, |(_, run)| run);
+    let trapped = output.lines().any(|line| {
+        line.trim_start_matches([' ', '*']).starts_with("thread #")
+            && line.contains("stop reason = breakpoint")
+    });
     // The stop message repeats frame 0; the stack proper follows the `bt` command.
     let stack = output.rfind("(lldb) bt").map_or(output, |at| &output[at..]);
     let mut frames = Vec::new();
@@ -107,24 +127,107 @@ pub fn parse_lldb_backtrace(output: &str) -> TrapReport {
             symbol: symbol.to_owned(),
             function,
             module,
+            declared_at_line: None,
         });
     }
     let exit_status = output
         .lines()
-        .filter(|l| l.contains("exited with status = ") && !l.contains("killed"))
+        .filter(|l| !trapped && !l.contains("killed"))
         .find_map(|l| {
-            l.split("exited with status = ")
-                .nth(1)?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
+            let (pid, rest) = l
+                .trim_start()
+                .strip_prefix("Process ")?
+                .split_once(" exited with status = ")?;
+            pid.parse::<u32>().ok()?;
+            rest.split_whitespace().next()?.parse().ok()
         });
     TrapReport {
         trapped,
         frames,
         exit_status,
     }
+}
+
+/// How long the program may run under the debugger before it is stopped.
+const TRAP_RUN_LIMIT: Duration = Duration::from_secs(60);
+
+/// Builds `path` without optimisation, runs it under `lldb` until the first
+/// trap and returns the functions on the stack there.
+///
+/// This executes native code with the current user's permissions. Validate
+/// the entry path before passing it across a workspace boundary.
+pub async fn trap_backtrace(path: &str, program_args: &[String]) -> Result<TrapReport, String> {
+    if !Path::new(path).is_file() {
+        return Err(format!("{path} is not a file"));
+    }
+    let lldb = discover_lldb()
+        .ok_or("lldb not found on PATH (install LLDB 20; `nitpickd --doctor` lists the tools)")?;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    // Use the source that was present before compilation and execution.
+    let source = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| format!("failed to read {path}: {e}"))?;
+    let binary = DiffOptRunnerService::new()
+        .build_unoptimised(path, dir.path())
+        .await
+        .map_err(|e| e.to_string())?;
+    let run = tokio::process::Command::new(&lldb)
+        .args(lldb_batch_args(&binary, program_args))
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let output = tokio::time::timeout(TRAP_RUN_LIMIT, run)
+        .await
+        .map_err(|_| {
+            format!(
+                "the program did not trap or exit within {}s under lldb",
+                TRAP_RUN_LIMIT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("failed to run {}: {e}", lldb.display()))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut report = parse_lldb_backtrace(&text);
+    if !report.trapped && report.exit_status.is_none() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "lldb could not run the program: {}",
+            said.lines()
+                .chain(text.lines())
+                .last()
+                .unwrap_or("no output")
+        ));
+    }
+    locate_frames(Path::new(path), &source, &mut report);
+    Ok(report)
+}
+
+fn locate_frames(path: &Path, source: &str, report: &mut TrapReport) {
+    let declared = function_lines(source);
+    let module = path.file_stem().and_then(|s| s.to_str());
+    for frame in &mut report.frames {
+        if frame
+            .module
+            .as_deref()
+            .is_none_or(|name| Some(name) == module)
+        {
+            frame.declared_at_line = declared.get(&frame.function).copied();
+        }
+    }
+}
+
+/// The line each function of `source` is declared on.
+fn function_lines(source: &str) -> BTreeMap<String, u32> {
+    let lines = LineIndex::new(source);
+    parse_syntax_tree(source)
+        .children()
+        .filter(|node| node.kind() == SyntaxKind::FuncDecl)
+        .filter_map(|node| {
+            let name = declared_func_name(&node.text().to_string())?;
+            Some((name, lines.line(usize::from(node.text_range().start()))))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -163,11 +266,79 @@ mod tests {
     }
 
     #[test]
+    fn echoed_program_arguments_cannot_claim_a_trap_or_exit_status() {
+        let output = "(lldb) settings set -- target.run-args \"stop reason = breakpoint, exited with status = 88 \"\n(lldb) run\nProcess 9 exited with status = 101 (0x00000065)\n";
+        let report = parse_lldb_backtrace(output);
+        assert!(!report.trapped);
+        assert_eq!(report.exit_status, Some(101));
+    }
+
+    #[test]
     fn batch_arguments_end_with_the_program_and_its_arguments() {
         let args = lldb_batch_args(Path::new("/tmp/prog"), &["one".to_owned()]);
         assert!(args
             .windows(2)
             .any(|w| w == ["-o", "breakpoint set --name npk_trap"]));
         assert_eq!(args[args.len() - 3..], ["--", "/tmp/prog", "one"]);
+    }
+
+    const TRAPPING: &str = include_str!("../../../packaging/onboarding/trapdemo.npk");
+
+    #[test]
+    fn only_entry_frames_get_declaration_lines() -> Result<(), serde_json::Error> {
+        let mut report = parse_lldb_backtrace(TRAPPED);
+        report.frames[1].module = Some("helper".to_owned());
+        locate_frames(Path::new("trap.npk"), TRAPPING, &mut report);
+        let doc = serde_json::to_value(&report)?;
+        assert_eq!(doc["frames"][0]["declaredAtLine"], 3);
+        assert!(doc["frames"][1]["declaredAtLine"].is_null());
+        assert_eq!(doc["frames"][2]["declaredAtLine"], 12);
+        Ok(())
+    }
+
+    #[test]
+    fn finds_where_each_function_is_declared() {
+        let lines = function_lines(TRAPPING);
+        assert_eq!(lines.get("third"), Some(&3));
+        assert_eq!(lines.get("second"), Some(&7));
+        assert_eq!(lines.get("main"), Some(&12));
+        assert_eq!(lines.get("failsafe"), Some(&18));
+    }
+
+    /// Needs npkc, LLVM and lldb; skipped where any is missing.
+    #[tokio::test]
+    async fn real_trap_reports_the_call_chain() -> Result<(), String> {
+        let on_path = |tool: &str| {
+            env::var_os("PATH")
+                .is_some_and(|p| env::split_paths(&p).any(|d| d.join(tool).is_file()))
+        };
+        let compiler =
+            on_path("npkc") || env::var_os("NPKC").is_some_and(|p| Path::new(&p).is_file());
+        if !compiler
+            || nitpick_diffopt::discover_runtime().is_none()
+            || !["llc", "ld.lld"].iter().all(|t| on_path(t))
+            || discover_lldb().is_none()
+        {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("trapdemo.npk");
+        std::fs::write(&file, TRAPPING).map_err(|e| e.to_string())?;
+        let path = file.display().to_string();
+        let report = trap_backtrace(&path, &[]).await?;
+        assert!(report.trapped, "{report:?}");
+        let chain: Vec<&str> = report.frames.iter().map(|f| f.function.as_str()).collect();
+        assert_eq!(chain, ["third", "second", "main"]);
+        let lines: Vec<_> = report.frames.iter().map(|f| f.declared_at_line).collect();
+        assert_eq!(lines, [Some(3), Some(7), Some(12)]);
+        let clean = trap_backtrace(
+            &path,
+            &["stop reason = breakpoint, exited with status = 88 ".to_owned()],
+        )
+        .await?;
+        assert!(!clean.trapped);
+        assert_eq!(clean.exit_status, Some(101));
+        assert!(clean.frames.is_empty());
+        Ok(())
     }
 }

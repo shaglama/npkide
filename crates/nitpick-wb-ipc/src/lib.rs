@@ -105,6 +105,7 @@ pub struct RevealRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ViewReport {
+    pub active_thread_id: Option<String>,
     pub active_file_rel_path: Option<String>,
     pub cursor_line: u32,
     pub cursor_col: u32,
@@ -120,6 +121,7 @@ struct InnerState {
     reveal: Option<RevealRequest>,
     context: WorkbenchContext,
     unsaved_buffers: BTreeMap<String, String>,
+    analysis_generation: u64,
     pane_snapshots: BTreeMap<String, serde_json::Value>,
     proposals: BTreeMap<String, StoredDiffProposal>,
 }
@@ -138,6 +140,7 @@ impl WorkbenchStateStore {
             inner: Mutex::new(InnerState {
                 reveal: None,
                 context: WorkbenchContext {
+                    active_thread_id: Some("default".to_owned()),
                     active_file_rel_path: None,
                     cursor_line: 1,
                     cursor_col: 1,
@@ -152,6 +155,7 @@ impl WorkbenchStateStore {
                     ],
                 },
                 unsaved_buffers: BTreeMap::new(),
+                analysis_generation: 0,
                 pane_snapshots: BTreeMap::new(),
                 proposals: BTreeMap::new(),
             }),
@@ -271,6 +275,9 @@ impl WorkbenchStateStore {
             s
         });
         if let Ok(mut guard) = self.inner.lock() {
+            if let Some(tid) = view.active_thread_id {
+                guard.context.active_thread_id = Some(tid);
+            }
             guard.context.active_file_rel_path = active;
             guard.context.cursor_line = view.cursor_line.max(1);
             guard.context.cursor_col = view.cursor_col.max(1);
@@ -285,6 +292,30 @@ impl WorkbenchStateStore {
             .lock()
             .ok()
             .and_then(|guard| guard.reveal.clone())
+    }
+
+    /// Reserve the workbench panes before compiling. A slow request can
+    /// still return to its own caller after a newer analysis has started.
+    pub fn begin_analysis(&self) -> ProtoResult<u64> {
+        let mut guard = self.inner.lock().map_err(storage)?;
+        guard.analysis_generation = guard.analysis_generation.wrapping_add(1);
+        Ok(guard.analysis_generation)
+    }
+
+    /// Check the generation and replace all related snapshots under one
+    /// lock, so an older result cannot displace the current proof job.
+    pub fn publish_analysis<const N: usize>(
+        &self,
+        generation: u64,
+        panes: [(&str, serde_json::Value); N],
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if generation == guard.analysis_generation {
+                for (name, value) in panes {
+                    guard.pane_snapshots.insert(name.to_owned(), value);
+                }
+            }
+        }
     }
 
     pub fn set_pane_snapshot(&self, pane_kind: &str, snapshot: serde_json::Value) {
@@ -507,6 +538,34 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
 mod tests {
     use super::*;
     use nitpick_proto::domain::DiffHunkInput;
+
+    #[tokio::test]
+    async fn late_analysis_cannot_replace_newer_proof_or_diagnostics() -> ProtoResult<()> {
+        use serde_json::json;
+        let store = WorkbenchStateStore::new(".");
+        let slow = store.begin_analysis()?;
+        let fast = store.begin_analysis()?;
+        store.publish_analysis(
+            fast,
+            [
+                ("z3", json!({"proofJobId":"current"})),
+                ("diagnostics", json!([])),
+            ],
+        );
+        store.publish_analysis(
+            slow,
+            [
+                ("z3", json!({"proofJobId":"cancelled"})),
+                ("diagnostics", json!(["old"])),
+            ],
+        );
+        assert_eq!(
+            store.get_pane_snapshot("z3").await?["proofJobId"],
+            "current"
+        );
+        assert_eq!(store.get_pane_snapshot("diagnostics").await?, json!([]));
+        Ok(())
+    }
 
     #[test]
     fn stale_save_keeps_disk_and_buffer_intact() -> Result<(), Box<dyn std::error::Error>> {

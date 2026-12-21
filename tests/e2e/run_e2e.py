@@ -48,8 +48,62 @@ def http_req(
         return e.code, e.read().decode("utf-8", errors="replace")
 
 
+def check_transports() -> None:
+    """MCP settings apply at startup, independently of serving the editor."""
+    for setting, serve_ui in (("enabled=false", True), ("transport='uds_only'", True),
+                              ("transport='uds_only'", False)):
+        with tempfile.TemporaryDirectory(prefix="anvil-transports-") as td:
+            root = Path(td)
+            env = {**os.environ, "XDG_RUNTIME_DIR": td, "XDG_CONFIG_HOME": td}
+            cfg = root / ".nitpick" / "ide.toml"
+            cfg.parent.mkdir()
+            cfg.write_text(f"[mcp_server]\n{setting}\n")
+            pointer = cfg.parent / "mcp-endpoint.json"
+            args = ["--serve-ui", "--ui-dist", str(UI_DIST)] if serve_ui else ["--mcp"]
+            with subprocess.Popen(
+                [NITPICKD, *args, "--workspace", root], env=env, text=True, stdout=subprocess.PIPE,
+            ) as server:
+                try:
+                    assert server.stdout
+                    line = server.stdout.readline()
+                    assert "listening" in line, line
+                    if serve_ui:
+                        base = line.strip().split()[-1]
+                        assert http_req(base)[0] == 200
+                        assert http_req(f"{base}/mcp", "POST", {"method": "ping"})[0] == 404
+                    else:
+                        assert "http://" not in line
+                    if setting == "enabled=false":
+                        assert not pointer.exists() and not (root / "nitpick").exists()
+                        disabled = subprocess.run([NITPICKD, "--mcp", "--workspace", root],
+                                                  env=env, timeout=10, capture_output=True)
+                        assert disabled.returncode and b"disabled" in disabled.stderr
+                    else:
+                        session = json.loads(pointer.read_text())
+                        assert "httpEndpoint" not in session
+                        socket = Path(session["unixSocket"])
+                        assert socket.is_socket()
+                        assert socket.parent.stat().st_mode & 0o777 == 0o700
+                        result = subprocess.run(
+                            [NITPICKD.with_name("nitpick-mcp-stdio"), "--workspace", root],
+                            env=env, text=True, capture_output=True, timeout=10, check=True,
+                            input='{"jsonrpc":"2.0","method":"ping","id":87}\n',
+                        )
+                        reply = json.loads(result.stdout)
+                        assert reply["id"] == 87 and reply["result"] == {}, reply
+                finally:
+                    server.terminate()
+                    assert server.wait(timeout=10) == 0
+            assert not pointer.exists()
+            if setting != "enabled=false":
+                assert not socket.exists()
+                assert not Path(session["bearerTokenFile"]).exists()
+    print("Disabled MCP and socket-only bridge checks passed")
+
+
 def main() -> None:
     global UI_TOKEN
+    check_transports()
     assert NITPICKD.is_file(), f"missing {NITPICKD}"
     assert (UI_DIST / "index.html").is_file(), f"missing {UI_DIST / 'index.html'}"
 
@@ -70,7 +124,7 @@ def main() -> None:
                 "--ui-dist",
                 str(UI_DIST),
             ],
-            env={**os.environ, "XDG_RUNTIME_DIR": str(ws)},
+            env={**os.environ, "XDG_RUNTIME_DIR": str(ws), "XDG_CONFIG_HOME": str(ws)},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -219,8 +273,32 @@ def main() -> None:
                 assert hello_file.read_text(encoding="utf-8") == hello_text  # Disk untouched!
 
                 assert len([d for d in bad_json["diagnostics"] if d["code"] == "NITPICK-LEX-003"]) == 1
+                assert bad_json["failsafe"] is None and not bad_json["armEdits"]
+                assert "before reporting reachability" in bad_json["sectionErrors"]["failsafe"]
                 assert bad_json["diagnostics"][0]["relPath"] == "hello.npk"
                 assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhexu8"
+
+                # Open sibling drafts, including brand-new modules, participate
+                # only in this analysis. Neither the disk nor MCP sees a write.
+                with_import = hello_text.replace("mod:hello;", 'mod:hello;\nuse "./helper.npk".*;').replace(
+                    "exit 0i32;", "exit raw answer();"
+                )
+                req = {"relPath": "hello.npk", "content": with_import,
+                       "moduleDrafts": {"helper.npk": "mod:helper;\npub func:answer = int32() never fails { pass 0i32; };\n"}}
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", req)
+                assert st == 200 and json.loads(response)["cleanExit"], response
+                assert not (ws / "helper.npk").exists()
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": "hello.npk", "content": with_import,
+                })
+                assert st == 200 and not json.loads(response)["cleanExit"], response
+                # Multiple individually small drafts can exceed the ordinary 2 MiB body limit.
+                req["moduleDrafts"].update({f"extra{i}.npk": "//" + "a" * (1024 * 1024) for i in range(2)})
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", req)
+                assert st == 200 and json.loads(response)["cleanExit"], response
+                req["moduleDrafts"] = {"../bad.npk": ""}
+                st, _ = http_req(f"{base_url}/api/workbench/analyze", "POST", req)
+                assert st == 400
 
             if have_z3:
                 # Check per-file proof results, checker rows, and stale-result invalidation.
@@ -241,6 +319,49 @@ def main() -> None:
                     "relPath": "hello.npk", "content": hello_text,
                 })
                 assert st == 200 and json.loads(response)["proofStatus"] is None
+
+                # The UI opts into the asynchronous queue. Check a mixed batch
+                # where checker and unencoded rows must never consume a verdict.
+                surface = (HELLO_SRC.parent / "11_verification_surface.npk").read_text(encoding="utf-8")
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
+                    "relPath": "verification_surface.npk", "content": surface,
+                    "runObligations": True, "proofTier": 2,
+                })
+                queued = json.loads(response)
+                assert st == 200 and queued["proofJobId"], queued.get("analysisError", response)
+                job = f"{base_url}/api/workbench/proof/{queued['proofJobId']}"
+                for _ in range(120):
+                    st, response = http_req(job)
+                    assert st == 200, response
+                    rows = json.loads(response)["obligations"]
+                    if not any(r["state"] in ("verifying", "queued") for r in rows):
+                        break
+                    time.sleep(0.1)
+                assert len(rows) == 68, len(rows)
+                assert sum(row["state"] == "unencoded" for row in rows) == 3
+                assert sum(row["state"] == "checker" for row in rows) == 3
+                assert sum(row["state"] in ("open", "discharged", "budget") and row["tier"] == 2 for row in rows) == 62
+                assert http_req(job, "DELETE")[0] == 204
+                assert http_req(job)[0] == 400
+
+            for action in ("trap", "diffopt"):
+                st, response = http_req(f"{base_url}/api/workbench/{action}", "POST", {
+                    "relPath": "hello.npk", "expectedBaseSha256": "stale",
+                })
+                assert st == 409 and "changed on disk" in json.loads(response)["error"]
+            if have_llvm and doctor["lldb"]["ok"]:
+                src = REPO_ROOT / "packaging" / "onboarding" / "trapdemo.npk"
+                (ws / "trapdemo.npk").write_bytes(src.read_bytes())
+                st, response = http_req(f"{base_url}/api/workbench/trap", "POST", {
+                    "relPath": "trapdemo.npk", "expectedBaseSha256": hashlib.sha256(src.read_bytes()).hexdigest(),
+                })
+                report = json.loads(response)
+                assert st == 200 and report["trapped"], report
+                assert [(f["function"], f["declaredAtLine"]) for f in report["frames"]] == [
+                    ("third", 3), ("second", 7), ("main", 12)
+                ], report
+            else:
+                skipped.append("trap backtrace (no compiler, runtime, LLVM or LLDB)")
 
             if have_llvm:
                 # 5. Real -O0 vs -O2 dual-opt runner. A program that fails into its

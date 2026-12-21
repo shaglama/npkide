@@ -1,5 +1,7 @@
 # Compiler Team Handoff Spec — `npkc -g` DWARF v5 Emission (`WP-35`)
 
+> Anvil 0.0.7 can stop a native run at `npk_trap` through LLDB. Both [npkdb](../../README.md#npkdb) and **Traps & Bases** report named frames and link known entry-file declarations. The requested compiler metadata below is still needed for statement locations, source breakpoints and stepping.
+
 - **Status**: Ready for `alternative-intelligence-cp/nitpick` Compiler Team review (do NOT edit `nitpick/` from `nitpick-ide` workers).
 - **Goal**: Emit standard LLVM 20 DWARF v5 metadata under `-g` / `[build] debug = true` so `npkdb` (`lldb-dap-20` + `tools/lldb/npk_lldb_formatters.py`) and `nikos` v2.4.0 resolve exact `.npk` source lines and structured Nitpick types.
 

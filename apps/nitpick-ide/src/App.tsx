@@ -4,6 +4,7 @@ import type {
   DualOptDiffResponse,
   NitpickIdeConfigV1,
   TextEditHunk,
+  TrapReport,
 } from "@nitpick/protocol";
 import {
   BorrowSwimlanePane,
@@ -30,6 +31,8 @@ import {
 } from "react";
 import {
   analyzeCode,
+  proofProgress,
+  cancelProof,
   decideProposal,
   fetchChat,
   fetchConfig,
@@ -42,6 +45,7 @@ import {
   postChat,
   reportView,
   runDualOpt,
+  runTrap,
   searchDocs,
   type AnalyzePayload,
 } from "./apiClient.js";
@@ -73,7 +77,7 @@ const titles = {
   docs: "Docs",
   chat: "Chat & Diffs",
   diffopt: "-O0 / -O2",
-  debug: "Base Lens",
+  debug: "Traps & Bases",
   settings: "Settings",
 };
 
@@ -165,26 +169,42 @@ export function App() {
   );
   const [status, setStatus] = useState("Connecting…");
   const [analysis, setAnalysis] = useState<AnalyzePayload | null>(null);
+  const [trap, setTrap] = useState<TrapReport | { error: string } | null>(null);
+  const [tracing, setTracing] = useState(false);
+  const traceRevision = useRef(0);
   const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse | null>(null);
   // Busy is tracked per action: a long proof run must not lock Format.
   const [busyAction, setBusyAction] = useState<"analyze" | "format" | "compare" | null>(null);
   const revision = useRef(0);
+  const proofJob = useRef<string | null>(null);
+  const stopProof = useCallback(() => {
+    const job = proofJob.current;
+    proofJob.current = null;
+    if (job) void cancelProof(job);
+  }, []);
+  useEffect(() => stopProof, [stopProof]);
   const invalidate = useCallback(() => {
     ++revision.current;
+    ++traceRevision.current;
+    setTrap(null);
+    setTracing(false);
+    stopProof();
     setAnalysis(null);
     setDiffOpt(null);
     setBusyAction(null);
     publishQuickfixes(null);
     setStatus("Ready");
-  }, []);
+  }, [stopProof]);
   const {
     active,
     files,
     drafts,
+    moduleDrafts,
     online,
     saving,
     open,
     save,
+    discardDraft,
     dialog,
     setDialog,
     refreshFiles,
@@ -194,10 +214,16 @@ export function App() {
     examples: [],
   });
   const searchId = useRef(0);
+  const [docsQuery, setDocsQuery] = useState("failsafe");
   const [docSection, setDocSection] = useState<DocSection | null>(null);
   const [config, setConfig] = useState<NitpickIdeConfigV1 | null>(null);
   const [doctor, setDoctor] = useState<Record<string, DoctorEntry>>();
   const [chat, setChat] = useState<Awaited<ReturnType<typeof fetchChat>>>(null);
+  const [threadId, setThreadId] = useState("default");
+  const chatRequest = useRef(0);
+  const currentThread = useRef(threadId);
+  currentThread.current = threadId;
+  const activeChat = chat?.threadId === threadId ? chat : null;
   const [models, setModels] = useState<string[] | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const deciding = useRef(false);
@@ -240,6 +266,7 @@ export function App() {
   const search = useCallback(async (q: string) => {
     const id = ++searchId.current;
     setDocSection(null);
+    setDocsQuery(q);
     const data = await searchDocs(q);
     if (id !== searchId.current) return;
     if (data) setDocs(data);
@@ -253,8 +280,12 @@ export function App() {
     else setStatus("Could not load that section of the reference");
   }, []);
   const refreshChat = useCallback(async () => {
-    const data = await fetchChat();
-    if (data) setChat((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
+    const request = ++chatRequest.current;
+    const data = await fetchChat(currentThread.current);
+    if (request !== chatRequest.current) return;
+    if (!data) return setStatus("Could not refresh chat");
+    if (data.threadId === currentThread.current)
+      setChat((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
   }, []);
   // Keep the agent tools honest: tell nitpickd what is open and where the
   // cursor is, and follow a place an agent asked to be shown.
@@ -271,6 +302,7 @@ export function App() {
         ? (editor.current?.getModel()?.getValueInRange(selection) ?? null)
         : null;
     const view = {
+      activeThreadId: currentThread.current,
       activeFileRelPath: now.path || null,
       cursorLine: position?.lineNumber ?? 1,
       cursorCol: position?.column ?? 1,
@@ -291,11 +323,14 @@ export function App() {
   }, []);
   useEffect(() => {
     if (!online) return;
+    void refreshChat();
+    void syncContext();
+  }, [threadId, online, refreshChat, syncContext]);
+  useEffect(() => {
+    if (!online) return;
     void fetchDoctor().then((data) => setDoctor(data ?? undefined));
     void fetchConfig().then(setConfig);
     void search("failsafe");
-    void refreshChat();
-    void syncContext();
     void fetchOllamaModels().then(setModels);
     const timer = window.setInterval(() => {
       if (document.hidden) return;
@@ -363,9 +398,21 @@ export function App() {
     setStatus("Edit applied · review and save when ready");
   }
 
-  async function analyze(verify: boolean) {
+  async function cancelVerification() {
+    const job = proofJob.current;
+    if (!job) return;
+    proofJob.current = null;
+    setAnalysis((prev) => prev && prev.proofJobId === job
+      ? { ...prev, proofJobId: null, proofStatus: null } : prev);
+    const version = revision.current;
+    const stopped = await cancelProof(job);
+    if (version === revision.current) setStatus(stopped ? "Verification cancelled" : "Could not confirm cancellation");
+  }
+
+  async function analyze(verify: boolean, tier: 1 | 2 = 1) {
     if (!active || !isNpk || busyAction === "analyze") return;
     const id = ++revision.current;
+    stopProof();
     setBusyAction("analyze");
     setAnalysis(null);
     setStatus(verify ? "Checking proof obligations…" : "Analyzing…");
@@ -384,11 +431,14 @@ export function App() {
         break;
       }
     }
-    const result = await analyzeCode(path, model.getValue(), verify, fnName);
-    if (revision.current !== id) return;
+    const result = await analyzeCode(path, model.getValue(), verify, fnName, tier, moduleDrafts());
+    if (revision.current !== id) {
+      if ("proofJobId" in result && result.proofJobId) void cancelProof(result.proofJobId);
+      return;
+    }
     setBusyAction((cur) => (cur === "analyze" ? null : cur));
-    if (!result) {
-      setStatus("Analysis failed · check nitpickd and workspace configuration");
+    if ("error" in result) {
+      setStatus(result.error);
       return;
     }
     setAnalysis(result);
@@ -420,6 +470,31 @@ export function App() {
     );
     show("problems");
     show(verify ? "z3" : "failsafe");
+
+    // Poll only the job for this document revision. Edits, navigation and
+    // new runs retire the previous id, including any response in flight.
+    const job = result.proofJobId;
+    let proof = result.proofStatus;
+    if (!job || !proof) return;
+    proofJob.current = job;
+    while (proof.obligations.some((row) => row.state === "queued" || row.state === "verifying")) {
+      setStatus(`Verifying with Z3 · tier ${tier}…`);
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      if (proofJob.current !== job) return;
+      const update = await proofProgress(job);
+      if (proofJob.current !== job) return;
+      if ("error" in update) {
+        stopProof();
+        setAnalysis({ ...result, proofStatus: null, proofJobId: null, analysisError: update.error });
+        setStatus(update.error);
+        return;
+      }
+      proof = update;
+      setAnalysis({ ...result, proofStatus: proof });
+    }
+    proofJob.current = null;
+    const { discharged, total, open } = proof.elisionSummary;
+    setStatus(`Z3 tier ${tier} · ${discharged}/${total} discharged · ${open} open`);
   }
 
   async function format() {
@@ -442,9 +517,27 @@ export function App() {
     setStatus(result.changed ? "Formatted · undo with Ctrl/Cmd+Z" : "Already formatted");
   }
 
+  async function traceTrap() {
+    if (!active || !isNpk || tracing) return;
+    if (drafts.some((file) => file.endsWith(".npk")))
+      return setStatus("Save or discard all Nitpick drafts before tracing a saved build.");
+    if (!window.confirm(`Compile and execute ${path} under LLDB on this computer? Run only trusted code.`)) return;
+    const request = ++traceRevision.current;
+    setTracing(true);
+    setTrap(null);
+    setStatus("Waiting for the first trap…");
+    const report = await runTrap(path, active.sha256);
+    if (request !== traceRevision.current) return;
+    setTracing(false);
+    setTrap(report);
+    setStatus("error" in report ? report.error : report.trapped
+      ? `Trap · ${report.frames.length} frames` : `No trap · exit ${report.exitStatus}`);
+  }
+
   async function compare() {
     if (!active || !isNpk || busyAction === "compare") return;
-    if (dirty) return setStatus("Save your draft before comparing builds.");
+    if (drafts.some((file) => file.endsWith(".npk")))
+      return setStatus("Save or discard all Nitpick drafts before comparing builds on disk.");
     if (
       !window.confirm(`Compile and execute ${path} twice on this computer? Run only trusted code.`)
     )
@@ -453,7 +546,7 @@ export function App() {
     setBusyAction("compare");
     setDiffOpt(null);
     setStatus("Comparing saved builds…");
-    const result = await runDualOpt(path);
+    const result = await runDualOpt(path, active.sha256);
     if (revision.current !== id) return;
     setBusyAction((cur) => (cur === "compare" ? null : cur));
     if ("error" in result) return setStatus(result.error);
@@ -468,7 +561,7 @@ export function App() {
 
   async function decide(id: string, approve: boolean) {
     if (deciding.current) return;
-    const proposal = chat?.proposals.find((p) => p.proposalId === id);
+    const proposal = activeChat?.proposals.find((p) => p.proposalId === id);
     const touches = (file: string) => proposal?.request.hunks.some((h) => h.relPath === file);
     if (approve && drafts.some(touches))
       return setStatus("Save or reload the affected drafts before approving.");
@@ -478,6 +571,11 @@ export function App() {
       const start = revision.current;
       const ok = await decideProposal(id, approve);
       const skippedReload = ok && approve && touches(path) && revision.current !== start;
+      if (ok && approve && proposal?.request.hunks.some((h) => h.relPath.endsWith(".npk"))) {
+        invalidate();
+        const model = editor.current?.getModel();
+        if (model) monaco.editor.setModelMarkers(model, "nitpickd", []);
+      }
       setStatus(
         ok
           ? approve
@@ -487,7 +585,7 @@ export function App() {
             : "Proposal rejected"
           : "Proposal failed · check the file and base revision",
       );
-      if (ok && approve && touches(path) && revision.current === start)
+      if (ok && approve && touches(path) && !skippedReload)
         await open(path, undefined, true);
       if (ok) await refreshFiles();
       await refreshChat();
@@ -565,15 +663,23 @@ export function App() {
           <span className="npk-text-ok">No compiler diagnostics</span>
         )}
         {analysis.diagnostics.map((d, i) => (
-          <button
-            key={i}
-            className="npk-link-btn diagnostic"
-            title={d.relPath && d.relPath !== path ? `Open ${d.relPath}` : undefined}
-            onClick={() => goTo(d.relPath, d.range.startLine, d.range.startCol)}
-          >
-            <strong>{d.code}</strong> · {d.relPath}:{d.range.startLine}:{d.range.startCol} ·{" "}
-            {d.message}
-          </button>
+          <div key={i} className="npk-inline-row diagnostic-row">
+            <button
+              className="npk-link-btn diagnostic"
+              title={d.relPath && d.relPath !== path ? `Open ${d.relPath}` : undefined}
+              onClick={() => goTo(d.relPath, d.range.startLine, d.range.startCol)}
+            >
+              <strong>{d.code}</strong> · {d.relPath}:{d.range.startLine}:{d.range.startCol} ·{" "}
+              {d.message}
+            </button>
+            <button
+              className="npk-btn"
+              aria-label={`Search docs for ${d.code}`}
+              onClick={() => { show("docs"); void search(d.code); }}
+            >
+              Docs
+            </button>
+          </div>
         ))}
         {fixes?.map((f, i) => (
           <button key={i} className="npk-btn quickfix" onClick={() => apply(f.edits)}>
@@ -592,6 +698,8 @@ export function App() {
           ? { onSyncMissingArms: () => apply(analysis.armEdits) }
           : {})}
       />
+    ) : analysis?.sectionErrors?.failsafe ? (
+      <Empty>{analysis.sectionErrors.failsafe}</Empty>
     ) : (
       prompt
     ),
@@ -606,7 +714,13 @@ export function App() {
       prompt
     ),
     z3: proof ? (
-      <Z3CockpitPane data={proof} onRunObligations={() => void analyze(true)} onJumpToLine={jump} />
+      <Z3CockpitPane
+        data={proof}
+        onRunObligations={() => void analyze(true)}
+        onRunTier2={() => void analyze(true, 2)}
+        onCancel={() => void cancelVerification()}
+        onJumpToLine={jump}
+      />
     ) : (
       <Empty>
         {analysis?.analysisError ?? "Verify the current file to see proof obligations."}
@@ -629,9 +743,20 @@ export function App() {
         </button>
       </Empty>
     ),
-    debug: <DebugTrapPane lldbDapAvailable={doctor?.lldb_dap?.ok ?? false} />,
+    debug: (
+      <DebugTrapPane
+        lldbDapAvailable={doctor?.lldb_dap?.ok ?? false}
+        source={isNpk ? path : ""}
+        report={trap}
+        tracing={tracing}
+        onRun={() => void traceTrap()}
+        onJumpToLine={jump}
+      />
+    ),
     docs: (
       <OfflineDocsPane
+        key={docsQuery}
+        initialQuery={docsQuery}
         {...docs}
         section={docSection}
         onSearch={(q) => void search(q)}
@@ -655,7 +780,11 @@ export function App() {
         {...(doctor ? { doctor } : {})}
         onPatchConfig={async (patch) => {
           const updated = await patchConfig(patch);
-          if (updated) setConfig(updated);
+          if (updated) {
+            invalidate();
+            if (active) monaco.editor.setModelMarkers(active.model, "nitpickd", []);
+            setConfig(updated);
+          }
           setStatus(updated ? "Updated .nitpick/ide.toml" : "Settings update failed");
         }}
       />
@@ -664,12 +793,15 @@ export function App() {
     ),
     chat: (
       <InvertedChatDock
-        messages={chat?.messages ?? []}
-        proposals={chat?.proposals ?? []}
+        threadId={threadId}
+        threads={chat?.threads ?? ["default"]}
+        onThreadChange={setThreadId}
+        messages={activeChat?.messages ?? []}
+        proposals={activeChat?.proposals ?? []}
         ollamaModels={models}
         busyProposalId={busyProposalId}
         onSendMessage={async (msg) => {
-          const sent = await postChat(msg);
+          const sent = await postChat(msg, threadId);
           if (sent) await refreshChat();
           else setStatus("Could not send message · draft kept");
           return sent;
@@ -760,13 +892,19 @@ export function App() {
           >
             Save as
           </button>
-          <button
-            className="npk-btn"
-            disabled={!active?.sha256 || saving}
-            onClick={() => void open(path, undefined, true)}
-          >
-            Reload
-          </button>
+          {active && !active.sha256 ? (
+            <button className="npk-btn" disabled={saving} onClick={discardDraft}>
+              Discard draft
+            </button>
+          ) : (
+            <button
+              className="npk-btn"
+              disabled={!active || saving}
+              onClick={() => void open(path, undefined, true)}
+            >
+              Reload
+            </button>
+          )}
         </div>
         <div className="anvil-toolbar-group">
           <button

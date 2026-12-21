@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+mod index;
 pub mod quickfixes;
 pub mod symbols;
 pub mod workspace;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -26,7 +28,7 @@ use nitpick_proto::constants::{
     LSP_LIMIT_INFERENCE, LSP_NIKOS_REPORT, LSP_PACKAGE_GRAPH, LSP_PROOF_STATUS,
     LSP_SYNC_FAILSAFE_ARMS, LSP_VERIFY_ACTION,
 };
-use nitpick_proto::domain::{FormatConfig, NpkcAnalysisBundle};
+use nitpick_proto::domain::{FormatConfig, LayeredIdeConfig, NpkcAnalysisBundle};
 use nitpick_proto::ports::{
     BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, SyntaxEnginePort,
     WorkspaceManifestPort,
@@ -36,6 +38,7 @@ use nitpick_syntax::{
 };
 use serde_json::{json, Value};
 
+use crate::index::{Symbol, WorkspaceIndex};
 use crate::symbols::{declarations, resolve, Declaration};
 use crate::workspace::{file_uri_to_path, path_to_file_uri, ClientSink, SharedWorkspace};
 
@@ -46,6 +49,7 @@ pub struct LspState {
     /// The folder the client opened, when it named one that exists.
     root: Option<PathBuf>,
     workspace: SharedWorkspace,
+    index: RefCell<WorkspaceIndex>,
 }
 
 fn server_capabilities() -> ServerCapabilities {
@@ -59,6 +63,7 @@ fn server_capabilities() -> ServerCapabilities {
             },
         )),
         definition_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
         hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions {
             resolve_provider: Some(false),
@@ -152,9 +157,18 @@ fn uri_of(params: &Value) -> &str {
         .unwrap_or("")
 }
 
+fn open_uris(state: &LspState) -> BTreeSet<String> {
+    state
+        .buffers
+        .keys()
+        .filter_map(|u| file_uri_to_path(u))
+        .map(|p| path_to_file_uri(&p))
+        .collect()
+}
+
 /// Where the name under the cursor is declared: in this document first, then
 /// as an item in another open document, then as an item in a workspace file.
-fn definitions(state: &LspState, params: &Value) -> Vec<(String, String, Declaration)> {
+fn definitions(state: &LspState, params: &Value) -> Vec<Symbol> {
     let uri = uri_of(params);
     let Some(text) = state.buffers.get(uri) else {
         return Vec::new();
@@ -163,52 +177,89 @@ fn definitions(state: &LspState, params: &Value) -> Vec<(String, String, Declara
     if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         return Vec::new();
     }
+    let symbol = |uri: &str, source: &str, d: &Declaration| Symbol {
+        uri: uri.into(),
+        kind: d.kind,
+        range: d.range,
+        signature: declaration_line(source, d).into(),
+    };
     let decls = declarations(text);
     let local: Vec<_> = resolve(&decls, word, offset_at(text, params))
         .into_iter()
-        .map(|d| (uri.to_owned(), text.clone(), d.clone()))
+        .map(|d| symbol(uri, text, d))
         .collect();
     if !local.is_empty() {
         return local;
     }
-    let items_in = |source_uri: &str, source: &str| -> Vec<(String, String, Declaration)> {
-        declarations(source)
-            .into_iter()
-            .filter(|d| d.kind.is_item() && d.name == word)
-            .map(|d| (source_uri.to_owned(), source.to_owned(), d))
-            .collect()
-    };
-    let open: Vec<_> = state
-        .buffers
-        .iter()
-        .filter(|(u, _)| u.as_str() != uri)
-        .flat_map(|(u, t)| items_in(u, t))
-        .collect();
+    let mut open = Vec::new();
+    for (u, source) in &state.buffers {
+        if u != uri && source.contains(word) {
+            for d in declarations(source)
+                .into_iter()
+                .filter(|d| d.kind.is_item() && d.name == word)
+            {
+                open.push(symbol(u, source, &d));
+            }
+        }
+    }
     if !open.is_empty() {
         return open;
     }
-    let open_paths: BTreeSet<PathBuf> = state
-        .buffers
-        .keys()
-        .filter_map(|u| file_uri_to_path(u))
-        .collect();
-    let mut found = Vec::new();
-    if let Some(root) = &state.root {
-        let mut budget = 4000usize;
-        scan_workspace(root, &mut budget, &mut |path| {
-            if open_paths.contains(path) {
-                return;
+    let Some(root) = &state.root else {
+        return Vec::new();
+    };
+    let mut index = state.index.borrow_mut();
+    index.refresh(root);
+    let open_uris = open_uris(state);
+    index
+        .by_name
+        .get(word)
+        .into_iter()
+        .flatten()
+        .filter(|item| !open_uris.contains(item.uri.as_ref()))
+        .cloned()
+        .collect()
+}
+
+/// Search top-level names across the workspace, preferring current drafts.
+/// LSP clients can refine a broad query as they type.
+fn workspace_symbols(state: &LspState, query: &str) -> Vec<Value> {
+    const MAX_RESULTS: usize = 250;
+    let query = query.to_ascii_lowercase();
+    let matches = |name: &str| name.to_ascii_lowercase().contains(&query);
+    let symbol = |name: &str, kind: symbols::DeclKind, uri: &str, range: Range| json!({"name": name, "kind": kind.symbol_kind(), "location": {"uri": uri, "range": range}});
+    let mut results = Vec::new();
+    for (uri, source) in &state.buffers {
+        for d in declarations(source)
+            .into_iter()
+            .filter(|d| d.kind.is_item() && matches(&d.name))
+        {
+            results.push(symbol(&d.name, d.kind, uri, d.range));
+            if results.len() == MAX_RESULTS {
+                return results;
             }
-            let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= 1_048_576);
-            if let Some(source) = small.then(|| std::fs::read_to_string(path).ok()).flatten() {
-                // A cheap text test first; most files do not mention the name.
-                if source.contains(word) {
-                    found.extend(items_in(&path_to_file_uri(path), &source));
+        }
+    }
+    if let Some(root) = &state.root {
+        let mut index = state.index.borrow_mut();
+        index.refresh(root);
+        let open_uris = open_uris(state);
+        for (name, hits) in &index.by_name {
+            if !matches(name) {
+                continue;
+            }
+            for hit in hits
+                .iter()
+                .filter(|hit| !open_uris.contains(hit.uri.as_ref()))
+            {
+                results.push(symbol(name, hit.kind, &hit.uri, hit.range));
+                if results.len() == MAX_RESULTS {
+                    return results;
                 }
             }
-        });
+        }
     }
-    found
+    results
 }
 
 /// Visits the workspace's `.npk` files, skipping build and tool folders, until
@@ -223,6 +274,7 @@ fn scan_workspace(dir: &Path, budget: &mut usize, visit: &mut dyn FnMut(&Path)) 
             continue;
         };
         let mut entries: Vec<(PathBuf, std::fs::FileType)> = entries
+            .take(*budget)
             .filter_map(|e| {
                 let e = e.ok()?;
                 Some((e.path(), e.file_type().ok()?))
@@ -249,7 +301,7 @@ fn scan_workspace(dir: &Path, budget: &mut usize, visit: &mut dyn FnMut(&Path)) 
                 {
                     subdirs.push((path, depth + 1));
                 }
-            } else if path.extension().and_then(|e| e.to_str()) == Some("npk") {
+            } else if kind.is_file() && path.extension().and_then(|e| e.to_str()) == Some("npk") {
                 visit(&path);
             }
         }
@@ -263,7 +315,11 @@ fn declaration_line(text: &str, decl: &Declaration) -> String {
     let end = text[decl.start..]
         .find('\n')
         .map_or(text.len(), |p| decl.start + p);
-    let line = text[start..end].trim();
+    short_signature(&text[start..end])
+}
+
+fn short_signature(text: &str) -> String {
+    let line = text.trim();
     let mut short: String = line.chars().take(200).collect();
     if short.len() < line.len() {
         short.push('…');
@@ -271,23 +327,25 @@ fn declaration_line(text: &str, decl: &Declaration) -> String {
     short
 }
 
-/// The workspace's formatter settings (`.nitpick/ide.toml` over the user's
-/// own), or the defaults when the client named no folder.
-fn format_config(state: &LspState) -> FormatConfig {
-    let fallback = FormatConfig {
-        format_on_save: true,
-        max_width: 100,
-        indent_spaces: 4,
-    };
-    let Some(root) = &state.root else {
-        return fallback;
-    };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
-        return fallback;
-    };
-    runtime
+/// Reload both layers on each open, save or format request so that profile
+/// changes take effect without a server restart.
+fn workspace_config(root: &Path) -> Result<LayeredIdeConfig, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| e.to_string())?
         .block_on(WorkspaceManifestService::new().load_ide_config(&root.display().to_string()))
-        .map_or(fallback, |cfg| cfg.formatter)
+        .map_err(|e| e.to_string())
+}
+
+fn format_config(state: &LspState) -> Result<FormatConfig, String> {
+    match &state.root {
+        Some(root) => workspace_config(root).map(|cfg| cfg.formatter),
+        None => Ok(FormatConfig {
+            format_on_save: true,
+            max_width: 100,
+            indent_spaces: 4,
+        }),
+    }
 }
 
 fn word_at<'a>(text: &'a str, params: &Value) -> &'a str {
@@ -367,10 +425,10 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
         "textDocument/hover" => Ok(definitions(state, &req.params)
             .into_iter()
             .next()
-            .map(|(_, text, decl)| {
+            .map(|decl| {
                 json!({"contents":{
                     "kind": "markdown",
-                    "value": format!("```nitpick\n{}\n```", declaration_line(&text, &decl)),
+                    "value": format!("```nitpick\n{}\n```", decl.signature),
                 }})
             })
             .or_else(|| {
@@ -382,19 +440,14 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
         "textDocument/definition" => {
             let locations: Vec<Value> = definitions(state, &req.params)
                 .into_iter()
-                .map(|(uri, text, decl)| {
-                    let lines = LineIndex::new(&text);
-                    json!({
-                        "uri": uri,
-                        "range": Range::new(
-                            position_in(&lines, decl.start),
-                            position_in(&lines, decl.end),
-                        ),
-                    })
-                })
+                .map(|d| json!({ "uri": d.uri.as_ref(), "range": d.range }))
                 .collect();
             Ok(Value::Array(locations))
         }
+        "workspace/symbol" => Ok(Value::Array(workspace_symbols(
+            state,
+            req.params["query"].as_str().unwrap_or_default(),
+        ))),
         "textDocument/documentSymbol" => {
             let uri = req
                 .params
@@ -431,7 +484,11 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
             let cst = syntax.parse_cst(text);
-            match fmt.format_file(&cst, &format_config(state)) {
+            let cfg = match format_config(state) {
+                Ok(cfg) => cfg,
+                Err(e) => return Response::new_err(req.id.clone(), -32000, e),
+            };
+            match fmt.format_file(&cst, &cfg) {
                 Ok(out) if out.changed => {
                     let edit = TextEdit {
                         range: Range {
@@ -690,6 +747,14 @@ fn workspace_root(init_params: &Value) -> Option<PathBuf> {
 
 fn handle_notification(state: &mut LspState, notif: Notification) {
     match notif.method.as_str() {
+        "workspace/didChangeWatchedFiles" => {
+            for change in notif.params["changes"].as_array().into_iter().flatten() {
+                if let Some(uri) = change["uri"].as_str() {
+                    state.index.get_mut().invalidate(uri);
+                }
+            }
+        }
+        "textDocument/didSave" => state.index.get_mut().invalidate(uri_of(&notif.params)),
         "textDocument/didOpen" => {
             if let (Some(uri), Some(text)) = (
                 notif
@@ -725,6 +790,7 @@ fn handle_notification(state: &mut LspState, notif: Notification) {
                 .and_then(Value::as_str)
             {
                 state.buffers.remove(uri);
+                state.index.get_mut().invalidate(uri);
             }
         }
         _ => {}
@@ -837,6 +903,57 @@ mod tests {
         for name in ["a", "scale", "value", "total"] {
             assert!(labels.iter().any(|l| l == name), "{name} missing");
         }
+    }
+
+    #[test]
+    fn workspace_search_and_navigation_agree_with_unsaved_buffers() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("other file.npk");
+        let other = path_to_file_uri(&path);
+        let mut state = LspState {
+            root: Some(temp.path().to_owned()),
+            ..LspState::default()
+        };
+        let uri = "untitled:program";
+        state.buffers.insert(uri.into(), "raw twice(1i32)".into());
+        let params = json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 6}});
+        let write = |name| {
+            std::fs::write(
+                &path,
+                format!("pub func:{name} = int32(int32:n) {{ pass n + n; }};"),
+            )
+        };
+        write("twice")?;
+        assert_eq!(definitions(&state, &params)[0].uri.as_ref(), other);
+        assert_eq!(workspace_symbols(&state, "WIC")[0]["name"], "twice");
+        assert!(workspace_symbols(&state, "n").is_empty());
+
+        // The on-disk declaration must disappear when the editor renames it.
+        state
+            .buffers
+            .insert(other.clone(), "func:newName = int32() {};".into());
+        assert!(definitions(&state, &params).is_empty());
+        assert!(workspace_symbols(&state, "twice").is_empty());
+        assert_eq!(workspace_symbols(&state, "new")[0]["name"], "newName");
+        handle_notification(
+            &mut state,
+            Notification::new(
+                "textDocument/didClose".into(),
+                json!({"textDocument": {"uri": other}}),
+            ),
+        );
+        assert_eq!(definitions(&state, &params).len(), 1);
+        write("three")?;
+        handle_notification(
+            &mut state,
+            Notification::new(
+                "workspace/didChangeWatchedFiles".into(),
+                json!({"changes": [{"uri": other, "type": 2}]}),
+            ),
+        );
+        assert!(definitions(&state, &params).is_empty());
+        assert_eq!(workspace_symbols(&state, "three").len(), 1);
+        Ok(())
     }
 
     #[test]

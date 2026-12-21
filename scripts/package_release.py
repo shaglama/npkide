@@ -194,8 +194,9 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             f"{bundle_name}/share/nitpick-ide/grammars",
             skip_dirs={"node_modules", "build", ".git"},
         )
+        add_dir_to_tar(tf, REPO_ROOT / "docs", f"{bundle_name}/docs")
         for rel in (
-            "README.md", "docs/anvil.png",
+            "README.md",
             "packages/nitpick-vscode/README.md", "packaging/onboarding/06_inverted_mcp_harness.md",
         ):
             add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/{rel}", mode=0o644)

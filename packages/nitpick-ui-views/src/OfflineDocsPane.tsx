@@ -9,6 +9,7 @@ export interface OfflineDocsExample {
 }
 
 export interface OfflineDocsPaneProps {
+  readonly initialQuery?: string;
   readonly hits: readonly DocCard[];
   readonly examples: readonly OfflineDocsExample[];
   /** The section being read whole; results show again when it is `null`. */
@@ -79,6 +80,7 @@ function SectionReader({
 }
 
 export function OfflineDocsPane({
+  initialQuery = "failsafe",
   hits,
   examples,
   section = null,
@@ -87,7 +89,7 @@ export function OfflineDocsPane({
   onOpenSection,
   onCloseSection,
 }: OfflineDocsPaneProps) {
-  const [query, setQuery] = useState("failsafe");
+  const [query, setQuery] = useState(initialQuery);
 
   return (
     <div className="npk-pane">
@@ -108,6 +110,7 @@ export function OfflineDocsPane({
           className="npk-input"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          aria-label="Search offline documentation"
           placeholder="Search NITPICK-REACH-002, D-179, wildx, borrows..."
         />
         <button type="submit" className="npk-btn npk-btn-primary">
@@ -143,6 +146,7 @@ export function OfflineDocsPane({
 
           <div className="npk-section">
             <div className="npk-section-label">Results ({hits.length})</div>
+            {hits.length === 0 && <p className="npk-empty">No results. Try a keyword or a decision ID such as D-179.</p>}
             {hits.map((doc, idx) => {
               const sectionId = doc.sectionId ?? null;
               return (

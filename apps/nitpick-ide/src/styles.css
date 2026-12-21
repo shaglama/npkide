@@ -510,6 +510,16 @@ body,
   overflow-wrap: anywhere;
 }
 
+.diagnostic-row {
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.diagnostic-row .diagnostic {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
 .diagnostic, .quickfix {
   text-align: left;
   align-self: flex-start;

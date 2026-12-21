@@ -146,7 +146,7 @@ export interface NitpickIdeConfigV1 {
   readonly formatter: {
     readonly format_on_save: boolean;
     readonly max_width: number;
-    readonly indent_spaces: 4;
+    readonly indent_spaces: number;
   };
   readonly mcp_server: {
     readonly enabled: boolean;
@@ -349,7 +349,7 @@ export interface ProofObligationRow {
   readonly symbol: string;
   readonly kind: SmtObligationKind;
   readonly state: ProofState;
-  readonly tier: 1 | 2;
+  readonly tier: 0 | 1 | 2;
   readonly smtSha256: string;
   readonly line: number;
   readonly rlimitUsed: number | null;
@@ -421,6 +421,18 @@ export interface OptLegOutcome {
    * another `exit` in the program could have written the same status.
    */
   readonly trappedFailsafeError: string | null;
+}
+
+/** First trap in a saved build. Lines are entry-file declarations (one based). */
+export interface TrapReport {
+  readonly trapped: boolean;
+  readonly exitStatus: number | null;
+  readonly frames: readonly {
+    readonly symbol: string;
+    readonly function: string;
+    readonly module: string | null;
+    readonly declaredAtLine: number | null;
+  }[];
 }
 
 export interface DualOptDiffResponse {
@@ -523,6 +535,21 @@ export interface McpChatPostMessageRequest {
     readonly chunkIndex: number;
     readonly final: boolean;
   };
+}
+
+export interface ChatMessageRecord {
+  /** Advances on each accepted chunk. Replace earlier messages with the same msgId. */
+  readonly seq: number;
+  readonly msgId: string;
+  readonly threadId: string;
+  readonly role: ChatRole;
+  readonly agentBadge: string;
+  readonly markdown: string;
+  readonly diffProposalId: string | null;
+  readonly timestampUtc: string;
+  readonly stream?: McpChatPostMessageRequest["stream"];
+  /** Present on questions, including questions with free-text replies only. */
+  readonly quickChoices?: readonly string[];
 }
 
 export interface DiffHunkInput {

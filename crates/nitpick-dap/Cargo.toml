@@ -12,10 +12,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nitpick-diffopt = { path = "../nitpick-diffopt" }
+nitpick-syntax = { path = "../nitpick-syntax" }
 nitpick-proto = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true }

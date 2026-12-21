@@ -83,7 +83,8 @@ fn write_private(path: &Path, data: &str) -> ProtoResult<()> {
 
 pub fn write_session_and_token_files(
     workspace_root: &Path,
-    http_endpoint: &str,
+    http_endpoint: Option<&str>,
+    socket: &Path,
     bearer_token: &str,
 ) -> ProtoResult<(PathBuf, PathBuf)> {
     let rt = runtime_dir();
@@ -100,16 +101,18 @@ pub fn write_session_and_token_files(
             path: "linked session directory".to_owned(),
         });
     }
-    write_private(&token_path, bearer_token)?;
 
-    let session_json = serde_json::json!({
+    let mut session_json = serde_json::json!({
         "schemaVersion": 1,
         "workspaceRoot": workspace_root.display().to_string(),
         "pid": std::process::id(),
-        "httpEndpoint": http_endpoint,
+        "unixSocket": socket,
         "bearerTokenFile": token_path.display().to_string(),
         "supportedMcpVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25]
     });
+    if let Some(endpoint) = http_endpoint {
+        session_json["httpEndpoint"] = serde_json::json!(endpoint);
+    }
     // Per-workspace name first (so two daemons do not overwrite each other),
     // plus the historical shared name for clients that look there.
     let session_path = rt.join(format!("ide-session-{short_hash}.json"));
@@ -118,9 +121,15 @@ pub fn write_session_and_token_files(
     fs::create_dir_all(&ws_npk).map_err(|e| NitpickProtoError::StorageOrIo {
         detail: e.to_string(),
     })?;
-    write_private(&ws_npk.join("mcp-endpoint.json"), &body)?;
-    write_private(&session_path, &body)?;
-    write_private(&rt.join("ide-session.json"), &body)?;
+    write_private(&token_path, bearer_token)?;
+    let publish = write_private(&ws_npk.join("mcp-endpoint.json"), &body)
+        .and_then(|()| write_private(&session_path, &body))
+        .and_then(|()| write_private(&rt.join("ide-session.json"), &body));
+    if let Err(e) = publish {
+        remove_session_and_token_files(workspace_root, socket, &session_path, &token_path);
+        let _ = fs::remove_file(&token_path);
+        return Err(e);
+    }
     Ok((session_path, token_path))
 }
 
@@ -130,7 +139,7 @@ pub fn write_session_and_token_files(
 /// so a newer server that replaced it keeps its files.
 pub fn remove_session_and_token_files(
     workspace_root: &Path,
-    http_endpoint: &str,
+    socket: &Path,
     session_path: &Path,
     token_path: &Path,
 ) {
@@ -139,7 +148,11 @@ pub fn remove_session_and_token_files(
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .is_some_and(|session| {
-                session.get("httpEndpoint").and_then(|v| v.as_str()) == Some(http_endpoint)
+                session
+                    .get("unixSocket")
+                    .and_then(|v| v.as_str())
+                    .map(Path::new)
+                    == Some(socket)
             })
     };
     let endpoint_path = workspace_root.join(".nitpick").join("mcp-endpoint.json");

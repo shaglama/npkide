@@ -15,6 +15,7 @@ workspace = true
 nitpick-proto = { workspace = true }
 async-trait = { workspace = true }
 rusqlite = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

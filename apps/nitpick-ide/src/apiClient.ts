@@ -10,6 +10,7 @@ import type {
   PackageGraphResponse,
   ProofStatusResponse,
   TextEditHunk,
+  TrapReport,
 } from "@nitpick/protocol";
 import type {
   DoctorEntry,
@@ -58,6 +59,7 @@ export interface AnalyzePayload {
   readonly borrows?: BorrowRangesResponse | null;
   readonly limits?: LimitInferenceResponse | null;
   readonly proofStatus?: ProofStatusResponse | null;
+  readonly proofJobId?: string | null;
   readonly packageGraph?: PackageGraphResponse | null;
 }
 
@@ -133,12 +135,31 @@ export async function formatCode(
   }
 }
 
+export async function proofProgress(job: string): Promise<ProofStatusResponse | { error: string }> {
+  try {
+    const response = await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`);
+    return await response.json();
+  } catch {
+    return { error: "Lost contact with the verifier" };
+  }
+}
+
+export async function cancelProof(job: string): Promise<boolean> {
+  try {
+    return (await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`, { method: "DELETE" })).ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function analyzeCode(
   relPath: string,
   content: string,
   runObligations = false,
   fnName?: string,
-): Promise<AnalyzePayload | null> {
+  proofTier: 1 | 2 = 1,
+  moduleDrafts: Readonly<Record<string, string>> = {},
+): Promise<AnalyzePayload | { error: string }> {
   try {
     const res = await apiFetch(
       "/api/workbench/analyze",
@@ -149,6 +170,8 @@ export async function analyzeCode(
           relPath,
           content,
           runObligations,
+          moduleDrafts,
+          ...(runObligations ? { proofTier } : {}),
           includeSemanticTokens: false,
           ...(fnName ? { fnName } : {}),
         }),
@@ -156,10 +179,15 @@ export async function analyzeCode(
       // Compiler runs cap at 120s server-side; Z3 batches add their own.
       runObligations ? 900_000 : 300_000,
     );
-    if (!res.ok) return null;
+    if (res.status === 413)
+      return { error: "Analysis request exceeds 16 MiB. Save some module drafts and try again." };
+    if (!res.ok) {
+      const detail = await res.json().catch(() => null);
+      return { error: detail?.error ?? `Analysis failed (HTTP ${res.status})` };
+    }
     return (await res.json()) as AnalyzePayload;
   } catch {
-    return null;
+    return { error: "Analysis failed · check the connection to nitpickd" };
   }
 }
 
@@ -187,38 +215,46 @@ export async function fetchDocSection(id: number): Promise<DocSection | null> {
   }
 }
 
-export async function runDualOpt(
+async function runSaved<T>(
+  action: "diffopt" | "trap",
   relPath: string,
-): Promise<DualOptDiffResponse | { error: string }> {
+  expectedBaseSha256: string,
+): Promise<T | { error: string }> {
   try {
     const res = await apiFetch(
-      "/api/workbench/diffopt",
+      `/api/workbench/${action}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ relPath }),
+        body: JSON.stringify({ relPath, expectedBaseSha256 }),
       },
-      // Two full builds plus two program runs.
       900_000,
     );
-    if (!res.ok) return { error: (await res.json()).error ?? "Could not run comparison" };
-    return (await res.json()) as DualOptDiffResponse;
+    if (!res.ok) return { error: (await res.json()).error ?? "Could not run the program" };
+    return (await res.json()) as T;
   } catch {
-    return { error: "Could not run comparison. Check nitpickd and the saved file." };
+    return { error: "Could not run the program. Check nitpickd and the saved file." };
   }
 }
 
-export async function fetchChat(threadId = "default"): Promise<{
+export const runDualOpt = (path: string, hash: string) =>
+  runSaved<DualOptDiffResponse>("diffopt", path, hash);
+
+export const runTrap = (path: string, hash: string) =>
+  runSaved<TrapReport>("trap", path, hash);
+
+interface ChatSnapshot {
+  threadId: string;
+  threads: string[];
   messages: UiChatMessage[];
   proposals: UiDiffProposal[];
-} | null> {
+}
+
+export async function fetchChat(threadId = "default"): Promise<ChatSnapshot | null> {
   try {
     const res = await apiFetch(`/api/workbench/chat?threadId=${encodeURIComponent(threadId)}`);
     if (!res.ok) return null;
-    return (await res.json()) as {
-      messages: UiChatMessage[];
-      proposals: UiDiffProposal[];
-    };
+    return (await res.json()) as ChatSnapshot;
   } catch {
     return null;
   }
@@ -292,6 +328,7 @@ export async function fetchOllamaModels(): Promise<string[] | null> {
 
 /** What the editor is showing, reported so connected agents see the real state. */
 export interface ViewReport {
+  readonly activeThreadId: string;
   readonly activeFileRelPath: string | null;
   readonly cursorLine: number;
   readonly cursorCol: number;

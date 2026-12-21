@@ -95,7 +95,7 @@ def lsp_workspace(root: Path) -> None:
         "mod:main;\nuse \"./helper.npk\".*;\n\n"
         "func:main = int32(cstring[]:_~argv) {\n"
         "    int32:total = raw twice(21i32);\n"
-        "    exit missing_name;\n};\n\n"
+        "    /* 🌎 */ exit missing_name;\n};\n\n"
         "func:failsafe = int32(Error:e) {\n    pick (e) {\n"
         + "".join(
             f"        ({name}) {{ exit {code}i32; }},\n"
@@ -116,6 +116,7 @@ def lsp_workspace(root: Path) -> None:
         assert server.stdin and server.stdout
         # A reply that never comes must fail the run, not hang it.
         watchdog = threading.Timer(90, server.kill)
+        watchdog.daemon = True
         watchdog.start()
         published: list[dict[str, Any]] = []
 
@@ -133,38 +134,32 @@ def lsp_workspace(root: Path) -> None:
                     assert "result" in msg, msg
                     return msg["result"]
 
-        def compiler_says(code: str | None) -> None:
-            """Reads until the compiler's report for main.npk has, or lacks, `code`.
-
-            For `code is None` two fresh publishes are required: a save first
-            republishes lexical diagnostics (no `npkc` entries yet), so the
-            first empty batch does not prove the compiler has reported.
-            """
-            start = sum(1 for p in published if p["uri"] == uri)
+        def compiler_says(version: int, code: str | None) -> list[dict]:
+            """Each edit has a lexical publish, followed by the compiler's report."""
             while True:
-                mine = [p for p in published if p["uri"] == uri]
-                if code is not None:
-                    if any(
-                        d["code"] == code
-                        for p in mine
-                        for d in p["diagnostics"]
-                        if d["source"] == "npkc"
-                    ):
-                        return
-                else:
-                    fresh = mine[start:]
-                    if len(fresh) >= 2 and not any(
-                        d["source"] == "npkc" for d in fresh[-1]["diagnostics"]
-                    ):
-                        return
+                mine = [p for p in published if p["uri"] == uri and p.get("version") == version]
+                if len(mine) >= 2:
+                    compiler = [d for d in mine[-1]["diagnostics"] if d["source"] == "npkc"]
+                    if code is None:
+                        assert compiler == [], compiler
+                    else:
+                        assert code in [d["code"] for d in compiler], compiler
+                    return compiler
                 msg = read_frame(server.stdout)
                 assert msg is not None, "language server closed its output"
                 if msg.get("method") == "textDocument/publishDiagnostics":
                     published.append(msg["params"])
 
+        def save(version: int, text: str) -> None:
+            send("textDocument/didChange", {
+                "textDocument": {**doc, "version": version}, "contentChanges": [{"text": text}],
+            })
+            send("textDocument/didSave", {"textDocument": doc})
+
         send("initialize", {"processId": None, "rootUri": root.as_uri(), "capabilities": {}}, 1)
         caps = reply(1)["capabilities"]
         assert caps["definitionProvider"] and caps["textDocumentSync"]["save"]
+        assert caps["workspaceSymbolProvider"]
         send("initialized", {})
         send("textDocument/didOpen", {"textDocument": {
             **doc, "text": main, "languageId": "nitpick", "version": 1,
@@ -173,19 +168,38 @@ def lsp_workspace(root: Path) -> None:
         target = reply(2)[0]
         assert target["uri"] == (src / "helper.npk").as_uri(), target
         assert target["range"]["start"] == {"line": 1, "character": 9}
-        send("textDocument/definition", {"textDocument": doc, "position": {"line": 5, "character": 4}}, 3)
+        send("textDocument/definition", {"textDocument": doc, "position": {"line": 5, "character": 14}}, 3)
         assert reply(3) == []
         send("textDocument/hover", {"textDocument": doc, "position": {"line": 4, "character": 24}}, 4)
         assert "pub func:twice" in reply(4)["contents"]["value"]
+        send("workspace/symbol", {"query": "WIC"}, 5)
+        assert reply(5) == [{"name": "twice", "kind": 12, "location": target}]
         if shutil.which("npkc") or os.environ.get("NPKC"):
-            # The unsaved buffer is what gets compiled: fix it and save.
-            compiler_says("NITPICK-RESOLVE-002")
+            # npkc emits a byte column. The editor counts UTF-16 code units.
+            diags = compiler_says(1, "NITPICK-RESOLVE-002")
+            assert diags[0]["range"] == {
+                "start": {"line": 5, "character": 18}, "end": {"line": 5, "character": 30},
+            }, diags
+            # The unsaved buffer is what gets compiled. Fix it and save.
             fixed = main.replace("exit missing_name;", "exit total;")
-            send("textDocument/didChange", {
-                "textDocument": {**doc, "version": 2}, "contentChanges": [{"text": fixed}],
-            })
-            send("textDocument/didSave", {"textDocument": doc})
-            compiler_says(None)
+            save(2, fixed)
+            compiler_says(2, None)
+            send("nitpick/failsafePaths", {"textDocument": doc}, 6)
+            assert reply(6)["requiredArms"]
+            # The compiler must see both the strict profile and its override
+            # when settings change on disk without restarting the server.
+            config = root / ".nitpick" / "ide.toml"
+            config.parent.mkdir(exist_ok=True)
+            config.write_text('profile = "formal-strict"\n')
+            page = fixed.replace("exit total;", (
+                "wildx uint8->:page = wildx_alloc(64i64) =>! wildx uint8->;\n"
+                "    wildx_free(page);\n    exit total;"
+            ))
+            save(3, page)
+            compiler_says(3, "NITPICK-WILDX-003")
+            config.write_text('profile = "formal-strict"\n[toolchain]\nextra_picky_no_wildx = false\n')
+            save(4, page)
+            compiler_says(4, None)
         else:
             print("SKIP: npkc not found — compiler diagnostics on open/save were NOT exercised")
         send("shutdown", {}, 9)
@@ -208,7 +222,7 @@ def invalid_args(root: Path) -> None:
     ):
         result = subprocess.run(
             [BIN / args[0], *args[1:]], cwd=root, capture_output=True, timeout=5,
-            env={**os.environ, "XDG_RUNTIME_DIR": str(root)},
+            env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
         )
         assert result.returncode == 2 and result.stderr, (args, result)
     assert not (root / ".nitpick").exists()
@@ -217,7 +231,7 @@ def invalid_args(root: Path) -> None:
 def mcp(root: Path) -> None:
     with subprocess.Popen(
         [BIN / "nitpickd", "--mcp", "--workspace", root],
-        stdout=subprocess.PIPE, text=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root)},
+        stdout=subprocess.PIPE, text=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
     ) as server:
         try:
             assert server.stdout and "listening" in server.stdout.readline()
@@ -230,7 +244,7 @@ def mcp(root: Path) -> None:
             result = subprocess.run(
                 [BIN / "nitpick-mcp-stdio", "--workspace", root],
                 input="".join(json.dumps(msg) + "\n" for msg in messages),
-                text=True, stdout=subprocess.PIPE, env={**os.environ, "XDG_RUNTIME_DIR": str(root)},
+                text=True, stdout=subprocess.PIPE, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
                 check=True, timeout=15,
             )
             init, tools, ping = map(json.loads, result.stdout.splitlines())
@@ -244,7 +258,7 @@ def mcp(root: Path) -> None:
             (other / pointer).write_bytes((root / pointer).read_bytes())
             wrong = subprocess.run(
                 [BIN / "nitpick-mcp-stdio", "--workspace", other], input="", text=True,
-                capture_output=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root)}, timeout=5,
+                capture_output=True, env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)}, timeout=5,
             )
             assert wrong.returncode == 1 and "different workspace" in wrong.stderr
             # A dead daemon must produce a reply carrying the request's id,
@@ -255,7 +269,7 @@ def mcp(root: Path) -> None:
                 [BIN / "nitpick-mcp-stdio", "--workspace", root],
                 input=json.dumps(request("tools/list", {}, 7)) + "\n",
                 text=True, stdout=subprocess.PIPE,
-                env={**os.environ, "XDG_RUNTIME_DIR": str(root)},
+                env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
                 check=True, timeout=15,
             )
             reply = json.loads(dead.stdout.splitlines()[0])

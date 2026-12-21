@@ -1,11 +1,10 @@
-import { useState } from "react";
+import type { ChatMessageRecord } from "@nitpick/protocol";
+import { useLayoutEffect, useRef, useState } from "react";
 
-export interface UiChatMessage {
-  readonly seq: number;
-  readonly msgId: string;
-  readonly role: string;
-  readonly agentBadge: string;
-  readonly markdown: string;
+export interface UiChatMessage extends Pick<
+  ChatMessageRecord,
+  "seq" | "msgId" | "role" | "agentBadge" | "markdown" | "stream" | "quickChoices"
+> {
   /** ISO-8601 UTC, or `epoch:<seconds>` in chats stored before 0.0.3. */
   readonly timestampUtc?: string;
 }
@@ -42,6 +41,9 @@ export interface UiDiffProposal {
 }
 
 export interface InvertedChatDockProps {
+  readonly threadId?: string;
+  readonly threads?: readonly string[];
+  readonly onThreadChange?: (threadId: string) => void;
   readonly messages: readonly UiChatMessage[];
   readonly proposals: readonly UiDiffProposal[];
   /** Local Ollama models, or `null` when Ollama has not answered. */
@@ -55,6 +57,9 @@ export interface InvertedChatDockProps {
 }
 
 export function InvertedChatDock({
+  threadId = "default",
+  threads = ["default"],
+  onThreadChange,
   messages,
   proposals,
   ollamaModels,
@@ -63,9 +68,44 @@ export function InvertedChatDock({
   onRejectProposal,
   busyProposalId,
 }: InvertedChatDockProps) {
-  const [draft, setDraft] = useState("");
+  const [drafts, setDrafts] = useState(() => new Map<string, string>());
+  const draft = drafts.get(threadId) ?? "";
   const [sending, setSending] = useState(false);
   const pending = proposals.filter((p) => p.status === "pending_user_approval");
+
+  const latestTurn = [...messages].reverse().find((m) => m.role === "user" || m.quickChoices);
+  const scroll = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true);
+
+  useLayoutEffect(() => {
+    atEnd.current = true;
+  }, [threadId]);
+
+  // Keep an incoming answer in view unless the reader scrolled up.
+  useLayoutEffect(() => {
+    const box = scroll.current;
+    if (box && atEnd.current) box.scrollTop = box.scrollHeight;
+  }, [messages]);
+
+  async function send(markdown: string, fromDraft: boolean) {
+    if (!onSendMessage || sending || !markdown.trim()) return;
+    setSending(true);
+    try {
+      const sent = await onSendMessage(markdown);
+      // Preserve a draft when choosing an answer, on failure, or when the
+      // person started typing the next message before the response arrived.
+      if (sent !== false && fromDraft) {
+        setDrafts((prev) => {
+          if (prev.get(threadId) !== draft) return prev;
+          const next = new Map(prev);
+          next.delete(threadId);
+          return next;
+        });
+      }
+    } finally {
+      setSending(false);
+    }
+  }
 
   return (
     <div className="npk-pane npk-chat-dock">
@@ -80,11 +120,23 @@ export function InvertedChatDock({
         )}
       </div>
 
-      <div className="npk-sub">
-        External harnesses (<code>agy</code>, <code>codex</code>, <code>muse</code>,{" "}
-        <code>grok</code>, <code>claude</code>) connect over authenticated loopback MCP without
-        touching provider OAuth tokens.
-      </div>
+      {onThreadChange ? (
+        <label className="npk-inline-row">
+          Chat thread
+          <select
+            className="npk-select"
+            aria-label="Chat thread"
+            style={{ minWidth: 0, flex: 1 }}
+            value={threadId}
+            disabled={sending || !!busyProposalId}
+            onChange={(e) => onThreadChange(e.target.value)}
+          >
+            {threads.map((id) => (
+              <option key={id} value={id}>{id}</option>
+            ))}
+          </select>
+        </label>
+      ) : null}
 
       {pending.length > 0 ? (
         <div className="npk-section">
@@ -125,7 +177,14 @@ export function InvertedChatDock({
         </div>
       ) : null}
 
-      <div className="npk-chat-scroll">
+      <div
+        className="npk-chat-scroll"
+        ref={scroll}
+        onScroll={(e) => {
+          const box = e.currentTarget;
+          atEnd.current = box.scrollHeight - box.clientHeight - box.scrollTop < 24;
+        }}
+      >
         {messages.length === 0 ? (
           <div className="npk-empty">
             No messages yet. Post a message below or connect an external MCP client to{" "}
@@ -137,10 +196,31 @@ export function InvertedChatDock({
               <div className="npk-card-title-row">
                 <span className="npk-badge npk-badge-info">{m.agentBadge}</span>
                 <span className="npk-sub" title={m.timestampUtc}>
+                  {m.stream && !m.stream.final ? "Streaming · " : null}
                   {messageTime(m.timestampUtc)} #{m.seq}
                 </span>
               </div>
               <div className="npk-chat-body">{m.markdown}</div>
+              {m === latestTurn && m.quickChoices?.length ? (
+                <div
+                  role="group"
+                  aria-label="Quick replies"
+                  className="npk-inline-row"
+                  style={{ flexWrap: "wrap", marginTop: 8 }}
+                >
+                  {m.quickChoices.map((choice, idx) => (
+                    <button
+                      type="button"
+                      className="npk-btn"
+                      disabled={sending || !onSendMessage}
+                      key={idx}
+                      onClick={() => void send(choice, false)}
+                    >
+                      {choice}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ))
         )}
@@ -150,16 +230,7 @@ export function InvertedChatDock({
         className="npk-inline-row"
         onSubmit={(e) => {
           e.preventDefault();
-          const trimmed = draft.trim();
-          if (trimmed.length === 0 || sending) return;
-          setSending(true);
-          // The draft is cleared only after the send succeeds; a failed
-          // send used to destroy the typed message.
-          void Promise.resolve(onSendMessage?.(trimmed))
-            .then((sent) => {
-              if (sent !== false) setDraft("");
-            })
-            .finally(() => setSending(false));
+          void send(draft.trim(), true);
         }}
       >
         <input
@@ -167,7 +238,10 @@ export function InvertedChatDock({
           className="npk-input"
           aria-label="Message connected agents"
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            const text = e.target.value;
+            setDrafts((prev) => new Map(prev).set(threadId, text));
+          }}
           placeholder="Message connected agents (@agy, @codex, @muse)..."
         />
         <button type="submit" className="npk-btn npk-btn-primary" disabled={sending}>

@@ -24,10 +24,10 @@ use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
     BorrowModelPort, DiffOptRunnerPort, DocsIndexPort, FailsafeGraphPort, LimitRulePort,
     OutboundHarnessPort, PackageResolverPort, SyntaxEnginePort, WorkbenchBridgePort,
-    WorkspaceManifestPort,
+    WorkspaceManifestPort, Z3VerifierPort,
 };
 use nitpick_syntax::SyntaxEngine;
-use nitpick_wb_ipc::WorkbenchStateStore;
+use nitpick_wb_ipc::{StoredDiffProposal, WorkbenchStateStore};
 use nitpick_z3::Z3VerifierService;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -48,6 +48,7 @@ pub const UI_TOKEN_HEADER: &str = "x-nitpick-ui-token";
 #[derive(Clone)]
 pub struct AppState {
     pub bearer_token: String,
+    pub mcp: nitpick_proto::domain::McpServerConfig,
     /// Token for `/api/workbench/*`, injected into the served `index.html`.
     /// Separate from the MCP bearer so a connected agent cannot approve its
     /// own proposals or write files through the unauthenticated UI routes.
@@ -74,6 +75,18 @@ impl std::fmt::Debug for AppState {
 }
 
 impl AppState {
+    // An agent can start a thread with a proposal before posting any text.
+    pub(crate) fn chat_threads(
+        &self,
+        proposals: &[StoredDiffProposal],
+    ) -> Result<Vec<String>, NitpickProtoError> {
+        let mut threads = self.chat.list_threads()?;
+        threads.extend(proposals.iter().filter_map(|p| p.request.thread_id.clone()));
+        threads.sort();
+        threads.dedup();
+        Ok(threads)
+    }
+
     pub fn build(
         workspace_root: PathBuf,
         bearer_token: String,
@@ -95,6 +108,10 @@ impl AppState {
                 return Err(format!("linked workbench state path: {subpath}"));
             }
         }
+        let mcp = WorkspaceManifestService::new()
+            .config_for_workspace(&workspace_root)
+            .map_err(|e| e.to_string())?
+            .mcp_server;
         let chat = SqliteChatStore::open_file(&chat_db).map_err(|e| e.to_string())?;
         // `NITPICKD_UI_TOKEN` pins the token (local development against the
         // Vite dev server, which serves its own index page); otherwise a
@@ -110,6 +127,7 @@ impl AppState {
             }
         };
         Ok(Self {
+            mcp,
             bearer_token,
             ui_token,
             ui_dist,
@@ -146,8 +164,29 @@ async fn require_ui_token(
     next.run(req).await
 }
 
+fn mcp_routes() -> Router<AppState> {
+    Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405))
+}
+
+/// Only MCP is available over the private Unix socket. The UI and its
+/// credential must stay on the separate workbench listener.
+pub fn socket_router(state: AppState) -> Router {
+    mcp_routes()
+        .layer(axum::middleware::from_fn(loopback_only))
+        .with_state(state)
+}
+
 pub fn build_router(state: AppState) -> Router {
-    let mut app = Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405));
+    let mut app = if state.mcp.enabled
+        && state.mcp.transport == nitpick_proto::domain::McpTransportMode::UdsAndLoopbackHttp
+    {
+        mcp_routes()
+    } else {
+        Router::new().route(
+            "/mcp",
+            axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+        )
+    };
     if state.ui_dist.is_some() {
         let api = Router::new()
             .route("/api/workbench/doctor", get(api_doctor))
@@ -157,11 +196,21 @@ pub fn build_router(state: AppState) -> Router {
                 get(api_read_file).post(api_write_file),
             )
             .route("/api/workbench/format", post(api_format))
-            .route("/api/workbench/analyze", post(api_analyze))
+            // Analysis includes the active file and all unsaved modules.
+            // Keep the ordinary per-request limit on the other routes.
+            .route(
+                "/api/workbench/analyze",
+                post(api_analyze).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/api/workbench/proof/:job",
+                get(api_proof).delete(cancel_proof),
+            )
             .route("/api/workbench/docs", get(api_docs_search))
             .route("/api/workbench/docs/example", get(api_docs_example))
             .route("/api/workbench/docs/section", get(api_docs_section))
             .route("/api/workbench/diffopt", post(api_diffopt))
+            .route("/api/workbench/trap", post(api_trap))
             .route("/api/workbench/chat", get(api_chat_get).post(api_chat_post))
             .route(
                 "/api/workbench/context",
@@ -316,67 +365,25 @@ async fn api_doctor() -> Response {
     }
 }
 
-/// One bounded version probe for the workbench doctor report.
-fn probe_bounded(bin: &str, args: &[&str]) -> Value {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (bin, args): (String, Vec<String>) = (
-        bin.to_owned(),
-        args.iter().map(|a| (*a).to_owned()).collect(),
-    );
-    let tool = bin.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send(std::process::Command::new(bin).args(args).output());
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(o)) => {
-            let text = String::from_utf8_lossy(if !o.stdout.is_empty() {
-                &o.stdout
-            } else {
-                &o.stderr
-            })
-            .into_owned();
-            // `llc --version` opens with a banner; show the line with the version.
-            let detail = text
-                .lines()
-                .find(|l| l.contains("version"))
-                .or_else(|| text.lines().next())
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let too_old = matches!(tool.as_str(), "llc" | "opt")
-                .then(|| nitpick_diffopt::llvm_too_old(&tool, &text))
-                .flatten();
-            json!({
-                "found": true,
-                "ok": o.status.success() && too_old.is_none(),
-                "detail": too_old.unwrap_or(detail),
-            })
-        }
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            json!({ "found": false, "ok": false, "detail": "not found" })
-        }
-        Ok(Err(e)) => json!({ "found": true, "ok": false, "detail": e.to_string() }),
-        Err(_) => json!({ "found": true, "ok": false, "detail": "probe timed out after 5s" }),
-    }
-}
-
 fn tool_report() -> Json<Value> {
-    let check_cmd = probe_bounded;
-    let npkc_found = nitpick_oracle::discover_npkc(None);
-    let dap = nitpick_dap::launcher::discover_lldb_dap();
-    let runtime = nitpick_diffopt::discover_runtime();
-    let z3_found = nitpick_z3::discover_z3(None);
-    Json(json!({
-        "npkc": { "found": npkc_found.is_some(), "ok": npkc_found.is_some(), "path": npkc_found.map(|p| p.display().to_string()) },
-        "z3": { "found": z3_found.is_some(), "ok": z3_found.is_some(), "path": z3_found.map(|p| p.display().to_string()) },
-        "llc": check_cmd("llc", &["--version"]),
-        "opt": check_cmd("opt", &["--version"]),
-        "ld_lld": check_cmd("ld.lld", &["--version"]),
-        "lldb_dap": { "found": dap.is_some(), "ok": dap.is_some(), "path": dap },
-        "npkrt.o": { "found": runtime.is_some(), "ok": runtime.is_some(), "path": runtime },
-        "ikos_analyzer": check_cmd("ikos-analyzer", &["--version"]),
-        "ollama": check_cmd("ollama", &["--version"]),
-    }))
+    let mut report = serde_json::Map::new();
+    for tool in crate::doctor::probe_tools() {
+        // Keep the workbench's existing field names independent of the CLI.
+        let key = match tool.name {
+            "ld.lld" => "ld_lld",
+            "lldb-dap" => "lldb_dap",
+            "ikos-analyzer" => "ikos_analyzer",
+            other => other,
+        };
+        report.insert(
+            key.to_owned(),
+            json!({
+                "found": tool.found, "ok": tool.working,
+                "path": tool.path, "detail": tool.version,
+            }),
+        );
+    }
+    Json(Value::Object(report))
 }
 
 fn collect_ws_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
@@ -524,6 +531,10 @@ struct AnalyzeReq {
     #[serde(default)]
     run_obligations: bool,
     #[serde(default)]
+    module_drafts: std::collections::BTreeMap<String, String>,
+    /// Opt into background verification. Old API consumers still get a final report.
+    proof_tier: Option<u8>,
+    #[serde(default)]
     fn_name: Option<String>,
     #[serde(default = "yes")]
     include_semantic_tokens: bool,
@@ -533,7 +544,39 @@ fn yes() -> bool {
     true
 }
 
+async fn api_proof(State(state): State<AppState>, AxumPath(job): AxumPath<String>) -> Response {
+    match state.z3.query_status(&job).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn cancel_proof(State(state): State<AppState>, AxumPath(job): AxumPath<String>) -> Response {
+    match state.z3.cancel_job(&job) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>) -> Response {
+    if req
+        .proof_tier
+        .is_some_and(|t| !req.run_obligations || !matches!(t, 1 | 2))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"proofTier requires runObligations and tier 1 or 2"})),
+        )
+            .into_response();
+    }
     if state.wb.resolve(&req.rel_path).is_err() || !req.rel_path.ends_with(".npk") {
         return (
             StatusCode::BAD_REQUEST,
@@ -541,6 +584,16 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         )
             .into_response();
     }
+    let generation = match state.wb.begin_analysis() {
+        Ok(generation) => generation,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    };
     let cst = state.syntax.parse_cst(&req.content);
     let semantic_tokens = req
         .include_semantic_tokens
@@ -559,7 +612,19 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         }
     };
     // An analysis is a snapshot, not a write to the shared editor buffer.
+    if req
+        .module_drafts
+        .keys()
+        .any(|path| !path.ends_with(".npk") || state.wb.resolve(path).is_err())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Expected workspace .npk module paths"})),
+        )
+            .into_response();
+    }
     let mut unsaved = state.wb.unsaved_buffers();
+    unsaved.extend(req.module_drafts);
     unsaved.insert(req.rel_path.clone(), req.content.clone());
     let oracle = NpkcOracle::new(&req.rel_path);
     let snapshot = ShadowWorkspaceSnapshot {
@@ -627,7 +692,35 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         }
     };
 
-    let proof_status = if verify && bundle.clean_exit {
+    let mut proof_job_id = None;
+    let proof_status = if !verify || !bundle.clean_exit {
+        None
+    } else if let Some(tier) = req.proof_tier {
+        let (rlimit, timeout) = if tier == 2 {
+            (config.verify.tier2_rlimit, config.verify.tier2_timeout_ms)
+        } else {
+            (config.verify.tier1_rlimit, config.verify.tier1_timeout_ms)
+        };
+        match state
+            .z3
+            .enqueue_batches(bundle.smt_rows, scripts, tier, rlimit, timeout)
+        {
+            Ok(id) => match state.z3.query_status(&id).await {
+                Ok(status) => {
+                    proof_job_id = Some(id);
+                    Some(status)
+                }
+                Err(e) => {
+                    error = Some(e.to_string());
+                    None
+                }
+            },
+            Err(e) => {
+                error = Some(e.to_string());
+                None
+            }
+        }
+    } else {
         match state
             .z3
             .verify_batches(
@@ -644,8 +737,6 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
                 None
             }
         }
-    } else {
-        None
     };
 
     let mut all_diagnostics = cst.parse_errors;
@@ -700,23 +791,25 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         "borrows": borrows,
         "limits": limits,
         "proofStatus": proof_status,
+        "proofJobId": proof_job_id,
         "packageGraph": pkg_graph,
     });
-    if let Some(fs_val) = result.get("failsafe") {
-        state.wb.set_pane_snapshot("failsafe", fs_val.clone());
-    }
-    if let Some(br_val) = result.get("borrows") {
-        state.wb.set_pane_snapshot("borrows", br_val.clone());
-    }
-    if let Some(lm_val) = result.get("limits") {
-        state.wb.set_pane_snapshot("limits", lm_val.clone());
-    }
-    if let Some(z3_val) = result.get("proofStatus") {
-        state.wb.set_pane_snapshot("z3", z3_val.clone());
-    }
-    state
-        .wb
-        .set_pane_snapshot("diagnostics", result["diagnostics"].clone());
+    // Publish a handle once. Read the live report when MCP asks, so an
+    // older job being polled cannot replace a newer pane's results.
+    let proof = match result["proofJobId"].as_str() {
+        Some(job) => json!({ "proofJobId": job }),
+        None => result["proofStatus"].clone(),
+    };
+    state.wb.publish_analysis(
+        generation,
+        [
+            ("failsafe", result["failsafe"].clone()),
+            ("borrows", result["borrows"].clone()),
+            ("limits", result["limits"].clone()),
+            ("z3", proof),
+            ("diagnostics", result["diagnostics"].clone()),
+        ],
+    );
     Json(result).into_response()
 }
 
@@ -788,17 +881,61 @@ async fn api_docs_example(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DiffOptReq {
+struct SavedRunReq {
     rel_path: String,
+    // Legacy comparison requests have no editor revision.
+    expected_base_sha256: Option<String>,
 }
 
-async fn api_diffopt(State(state): State<AppState>, Json(req): Json<DiffOptReq>) -> Response {
-    let Ok(full) = state.wb.resolve(&req.rel_path) else {
-        return (StatusCode::BAD_REQUEST, "invalid workspace path").into_response();
+fn saved_entry(state: &AppState, req: &SavedRunReq) -> Result<PathBuf, (StatusCode, Json<Value>)> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Expected a saved workspace .npk file"})),
+        )
     };
+    let full = state.wb.resolve(&req.rel_path).map_err(|_| invalid())?;
     if !req.rel_path.ends_with(".npk") || !full.is_file() {
-        return (StatusCode::BAD_REQUEST, "expected a saved .npk file").into_response();
+        return Err(invalid());
     }
+    if let Some(expected) = &req.expected_base_sha256 {
+        let (_, _, hash) = state
+            .wb
+            .read_buffer(&req.rel_path, false)
+            .map_err(|_| invalid())?;
+        if *expected != hash {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error":"File changed on disk. Reload and review it before running."})),
+            ));
+        }
+    }
+    Ok(full)
+}
+
+async fn api_trap(State(state): State<AppState>, Json(req): Json<SavedRunReq>) -> Response {
+    if req.expected_base_sha256.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Missing saved file revision"})),
+        )
+            .into_response();
+    }
+    let full = match saved_entry(&state, &req) {
+        Ok(full) => full,
+        Err(err) => return err.into_response(),
+    };
+    match nitpick_dap::trap::trap_backtrace(&full.display().to_string(), &[]).await {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+async fn api_diffopt(State(state): State<AppState>, Json(req): Json<SavedRunReq>) -> Response {
+    let full = match saved_entry(&state, &req) {
+        Ok(full) => full,
+        Err(err) => return err.into_response(),
+    };
     match state
         .diffopt
         .run_dual_leg(&full.display().to_string(), &[], 5_000)
@@ -825,19 +962,22 @@ struct ChatQuery {
     thread_id: Option<String>,
 }
 
-async fn api_chat_get(State(state): State<AppState>, Query(q): Query<ChatQuery>) -> Json<Value> {
+async fn api_chat_get(State(state): State<AppState>, Query(q): Query<ChatQuery>) -> Response {
     let tid = q.thread_id.as_deref().unwrap_or("default");
-    let messages = state.chat.read_latest(tid, 100).await.unwrap_or_default();
-    let proposals: Vec<_> = state
-        .wb
-        .list_proposals()
-        .into_iter()
-        .filter(|p| p.request.thread_id.as_deref().unwrap_or("default") == tid)
-        .collect();
-    let threads = state.chat.list_threads().unwrap_or_default();
-    Json(
-        json!({ "threadId": tid, "threads": threads, "messages": messages, "proposals": proposals }),
-    )
+    let mut proposals = state.wb.list_proposals();
+    let fetch = state.chat.read_latest(tid, 100).await.and_then(|messages| {
+        let threads = state.chat_threads(&proposals)?;
+        proposals.retain(|p| p.request.thread_id.as_deref().unwrap_or("default") == tid);
+        Ok(json!({ "threadId": tid, "threads": threads, "messages": messages, "proposals": proposals }))
+    });
+    match fetch {
+        Ok(data) => Json(data).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]

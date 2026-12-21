@@ -4,6 +4,8 @@ import { useState } from "react";
 export interface Z3CockpitPaneProps {
   readonly data: ProofStatusResponse;
   readonly onRunObligations?: () => void;
+  readonly onCancel?: () => void;
+  readonly onRunTier2?: () => void;
   readonly onJumpToLine?: (line: number) => void;
 }
 
@@ -20,14 +22,19 @@ function badgeClass(state: ProofState): string {
   }
 }
 
-export function Z3CockpitPane({ data, onRunObligations, onJumpToLine }: Z3CockpitPaneProps) {
+export function Z3CockpitPane({ data, onRunObligations, onRunTier2, onCancel, onJumpToLine }: Z3CockpitPaneProps) {
   const [kindFilter, setKindFilter] = useState("all");
   const { total, discharged, open, budget } = data.elisionSummary;
-  const pct = total > 0 ? Math.round((discharged / total) * 100) : 0;
-  const filtered =
-    kindFilter === "all"
-      ? data.obligations
-      : data.obligations.filter((o) => o.kind === kindFilter);
+  const count = (state: ProofState) => data.obligations.filter((o) => o.state === state).length;
+  const remaining = count("verifying") + count("queued");
+  // Never round an incomplete proof to a green 100%.
+  const pct = total > 0 ? Math.floor((discharged / total) * 100) : 0;
+  const [stateFilter, setStateFilter] = useState("all");
+  const filtered = data.obligations.filter((o) =>
+    (kindFilter === "all" || o.kind === kindFilter) &&
+    (stateFilter === "all" || (stateFilter === "unresolved"
+      ? o.state !== "discharged" && o.state !== "checker"
+      : o.state === stateFilter)));
 
   return (
     <div className="npk-pane">
@@ -40,11 +47,17 @@ export function Z3CockpitPane({ data, onRunObligations, onJumpToLine }: Z3Cockpi
             {pct}% discharged
           </span>
         </div>
-        {onRunObligations ? (
-          <button type="button" className="npk-btn npk-btn-primary" onClick={onRunObligations}>
-            Run --obligations + Z3
-          </button>
-        ) : null}
+        {remaining > 0 ? (
+          <div className="npk-inline-row">
+            <span role="status">{remaining} remaining</span>
+            {onCancel && <button type="button" className="npk-btn" onClick={onCancel}>Cancel verification</button>}
+          </div>
+        ) : (
+          <div className="npk-inline-row">
+            {onRunObligations && <button type="button" className="npk-btn" onClick={onRunObligations}>Run tier 1</button>}
+            {onRunTier2 && <button type="button" className="npk-btn npk-btn-primary" onClick={onRunTier2}>Run tier 2</button>}
+          </div>
+        )}
       </div>
 
       <div
@@ -62,6 +75,8 @@ export function Z3CockpitPane({ data, onRunObligations, onJumpToLine }: Z3Cockpi
         <span className="npk-text-ok">Discharged: {discharged}</span>
         <span className="npk-text-err">Open: {open}</span>
         <span className="npk-text-warn">Budget: {budget}</span>
+        <span title="Checked by the compiler without a solver query">Checker: {count("checker")}</span>
+        <span title="The compiler could not produce a solver query">Unencoded: {count("unencoded")}</span>
       </div>
 
       <div className="npk-inline-row">
@@ -78,6 +93,13 @@ export function Z3CockpitPane({ data, onRunObligations, onJumpToLine }: Z3Cockpi
           {Array.from(new Set(data.obligations.map(o => o.kind))).sort().map(kind => (
             <option key={kind} value={kind}>{kind}</option>
           ))}
+        </select>
+        <label className="npk-section-label" htmlFor="z3-state-filter">State</label>
+        <select id="z3-state-filter" className="npk-select" value={stateFilter} onChange={(e) => setStateFilter(e.target.value)}>
+          <option value="all">All states</option>
+          <option value="unresolved">Unresolved</option>
+          {["open", "budget", "checker", "unencoded", "discharged", "queued", "verifying"].map((state) =>
+            <option key={state} value={state}>{state}</option>)}
         </select>
       </div>
 

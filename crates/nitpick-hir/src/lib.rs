@@ -152,151 +152,124 @@ pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     }
 }
 
-fn parse_profile_str(raw: &str) -> IdeProfile {
-    match raw {
-        "learner" => IdeProfile::Learner,
-        "formal-strict" => IdeProfile::FormalStrict,
-        "compiler-hacker" => IdeProfile::CompilerHacker,
-        _ => IdeProfile::Standard,
+fn config_error(detail: impl std::fmt::Display) -> NitpickProtoError {
+    NitpickProtoError::StorageOrIo {
+        detail: format!("invalid IDE settings: {detail}"),
     }
 }
 
-fn parse_trigger_str(raw: &str) -> VerifyTrigger {
-    match raw {
-        "on_type" => VerifyTrigger::OnType,
-        "manual" => VerifyTrigger::Manual,
-        _ => VerifyTrigger::OnSave,
-    }
-}
-
-fn parse_transport_str(raw: &str) -> McpTransportMode {
-    match raw {
-        "uds_only" => McpTransportMode::UdsOnly,
-        _ => McpTransportMode::UdsAndLoopbackHttp,
-    }
-}
-
-/// The profile a layer names, if it names one.
-fn layer_profile(value: &toml::Value) -> Option<IdeProfile> {
-    value
-        .get("profile")
-        .and_then(toml::Value::as_str)
-        .map(parse_profile_str)
-}
-
-/// Builds the effective configuration from the user's file and the
-/// workspace's. The profile is settled first (the workspace's choice wins) and
-/// gives the defaults; then each file's own keys are laid over them, the
-/// workspace last. Choosing a profile in a workspace therefore no longer
-/// discards what the user set for every workspace, such as a tool path.
-fn layered_config(user: Option<&toml::Value>, workspace: Option<&toml::Value>) -> LayeredIdeConfig {
-    let profile = workspace
-        .and_then(layer_profile)
-        .or_else(|| user.and_then(layer_profile))
-        .unwrap_or(IdeProfile::Standard);
-    let mut cfg = profile_defaults(profile);
+/// Pick profile defaults before layering explicit values. Deserialize each
+/// layer with the protocol types so a malformed key cannot silently enable
+/// a service, lower the verification tier or select a different profile.
+fn layered_config(
+    user: Option<&toml::Value>,
+    workspace: Option<&toml::Value>,
+) -> ProtoResult<LayeredIdeConfig> {
+    let mut profile = IdeProfile::Standard;
     for layer in [user, workspace].into_iter().flatten() {
-        apply_toml_layer(&mut cfg, layer);
-    }
-    cfg
-}
-
-fn apply_toml_layer(cfg: &mut LayeredIdeConfig, value: &toml::Value) {
-    if let Some(tc) = value.get("toolchain").and_then(toml::Value::as_table) {
-        if let Some(v) = tc.get("npkc_path").and_then(toml::Value::as_str) {
-            cfg.toolchain.npkc_path = Some(v.to_owned());
-        }
-        if let Some(v) = tc.get("npkg_path").and_then(toml::Value::as_str) {
-            cfg.toolchain.npkg_path = Some(v.to_owned());
-        }
-        if let Some(v) = tc.get("llvm_bin_dir").and_then(toml::Value::as_str) {
-            cfg.toolchain.llvm_bin_dir = Some(v.to_owned());
-        }
-        if let Some(v) = tc.get("z3_path").and_then(toml::Value::as_str) {
-            cfg.toolchain.z3_path = Some(v.to_owned());
-        }
-        if let Some(v) = tc.get("nikos_bin_dir").and_then(toml::Value::as_str) {
-            cfg.toolchain.nikos_bin_dir = Some(v.to_owned());
-        }
-        if let Some(v) = tc
-            .get("extra_picky_no_wildx")
-            .and_then(toml::Value::as_bool)
-        {
-            cfg.toolchain.extra_picky_no_wildx = v;
-        }
-        if let Some(v) = tc
-            .get("shadow_debounce_ms")
-            .and_then(toml::Value::as_integer)
-        {
-            if let Ok(u) = u32::try_from(v) {
-                cfg.toolchain.shadow_debounce_ms = u;
-            }
+        if let Some(value) = layer.get("profile") {
+            profile = value
+                .clone()
+                .try_into()
+                .map_err(|e| config_error(format!("profile: {e}")))?;
         }
     }
-    if let Some(vf) = value.get("verify").and_then(toml::Value::as_table) {
-        if let Some(v) = vf.get("trigger").and_then(toml::Value::as_str) {
-            cfg.verify.trigger = parse_trigger_str(v);
-        }
-        if let Some(v) = vf.get("tier1_rlimit").and_then(toml::Value::as_integer) {
-            if let Ok(u) = u64::try_from(v) {
-                cfg.verify.tier1_rlimit = u;
-            }
-        }
-        if let Some(v) = vf.get("tier1_timeout_ms").and_then(toml::Value::as_integer) {
-            if let Ok(u) = u64::try_from(v) {
-                cfg.verify.tier1_timeout_ms = u;
-            }
-        }
-        if let Some(v) = vf.get("tier2_rlimit").and_then(toml::Value::as_integer) {
-            if let Ok(u) = u64::try_from(v) {
-                cfg.verify.tier2_rlimit = u;
-            }
-        }
-        if let Some(v) = vf.get("tier2_timeout_ms").and_then(toml::Value::as_integer) {
-            if let Ok(u) = u64::try_from(v) {
-                cfg.verify.tier2_timeout_ms = u;
-            }
-        }
-    }
-    if let Some(fm) = value.get("formatter").and_then(toml::Value::as_table) {
-        if let Some(v) = fm.get("format_on_save").and_then(toml::Value::as_bool) {
-            cfg.formatter.format_on_save = v;
-        }
-        if let Some(v) = fm.get("max_width").and_then(toml::Value::as_integer) {
-            if let Ok(u) = u32::try_from(v) {
-                cfg.formatter.max_width = u;
-            }
-        }
-        if let Some(v) = fm.get("indent_spaces").and_then(toml::Value::as_integer) {
-            if let Ok(u) = u32::try_from(v) {
-                if u <= 16 {
-                    cfg.formatter.indent_spaces = u;
+    let mut cfg = profile_defaults(profile);
+    for (layer, is_workspace) in [(user, false), (workspace, true)] {
+        let Some(layer) = layer else { continue };
+        let mut effective = toml::Value::try_from(&cfg).map_err(config_error)?;
+        for section in ["toolchain", "formatter", "verify", "mcp_server"] {
+            let Some(values) = layer.get(section) else {
+                continue;
+            };
+            let values = values
+                .as_table()
+                .ok_or_else(|| config_error(format!("{section} must be a table")))?;
+            let target = effective
+                .get_mut(section)
+                .and_then(toml::Value::as_table_mut)
+                .ok_or_else(|| config_error(section))?;
+            for (key, value) in values {
+                // A checkout may tighten access. It cannot select an executable
+                // or reverse a restriction from the user's own file.
+                if is_workspace
+                    && section == "toolchain"
+                    && (key.ends_with("_path") || key.ends_with("_dir"))
+                {
+                    continue;
                 }
+                target.insert(key.clone(), value.clone());
             }
         }
-    }
-    if let Some(mc) = value.get("mcp_server").and_then(toml::Value::as_table) {
-        if let Some(v) = mc.get("enabled").and_then(toml::Value::as_bool) {
-            cfg.mcp_server.enabled = v;
+        let mut next: LayeredIdeConfig = effective.try_into().map_err(config_error)?;
+        if !next.mcp_server.require_diff_approval {
+            return Err(config_error(
+                "mcp_server.require_diff_approval must be true",
+            ));
         }
-        if let Some(v) = mc.get("transport").and_then(toml::Value::as_str) {
-            cfg.mcp_server.transport = parse_transport_str(v);
-        }
-        if let Some(v) = mc
-            .get("await_reply_max_sec")
-            .and_then(toml::Value::as_integer)
-        {
-            if let Ok(u) = u32::try_from(v) {
-                cfg.mcp_server.await_reply_max_sec = u;
+        if is_workspace {
+            next.mcp_server.enabled &= cfg.mcp_server.enabled;
+            if cfg.mcp_server.transport == McpTransportMode::UdsOnly {
+                next.mcp_server.transport = McpTransportMode::UdsOnly;
             }
         }
-        if let Some(v) = mc
-            .get("require_diff_approval")
-            .and_then(toml::Value::as_bool)
-        {
-            cfg.mcp_server.require_diff_approval = v;
+        for (key, value, min, max) in [
+            (
+                "mcp_server.await_reply_max_sec",
+                u64::from(next.mcp_server.await_reply_max_sec),
+                5,
+                55,
+            ),
+            (
+                "toolchain.shadow_debounce_ms",
+                u64::from(next.toolchain.shadow_debounce_ms),
+                50,
+                5000,
+            ),
+            (
+                "formatter.indent_spaces",
+                u64::from(next.formatter.indent_spaces),
+                1,
+                16,
+            ),
+            (
+                "formatter.max_width",
+                u64::from(next.formatter.max_width),
+                60,
+                200,
+            ),
+            (
+                "verify.tier1_rlimit",
+                next.verify.tier1_rlimit,
+                10_000,
+                100_000_000,
+            ),
+            (
+                "verify.tier2_rlimit",
+                next.verify.tier2_rlimit,
+                100_000,
+                500_000_000,
+            ),
+            (
+                "verify.tier1_timeout_ms",
+                next.verify.tier1_timeout_ms,
+                500,
+                60_000,
+            ),
+            (
+                "verify.tier2_timeout_ms",
+                next.verify.tier2_timeout_ms,
+                1000,
+                300_000,
+            ),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(config_error(format!("{key} must be in {min}..={max}")));
+            }
         }
+        cfg = next;
     }
+    Ok(cfg)
 }
 
 fn merge_toml_edit_table(target: &mut toml_edit::Table, patch: &toml_edit::Table) {
@@ -417,7 +390,9 @@ pub fn user_toolchain_config() -> ProtoResult<Option<ToolchainConfig>> {
     let Some(path) = user_global_config_path() else {
         return Ok(None);
     };
-    Ok(read_config_layer(&path)?.map(|layer| layered_config(Some(&layer), None).toolchain))
+    read_config_layer(&path)?
+        .map(|layer| layered_config(Some(&layer), None).map(|cfg| cfg.toolchain))
+        .transpose()
 }
 
 /// Applies the user's `[toolchain]` paths to this process's environment and
@@ -441,6 +416,15 @@ pub fn apply_user_toolchain() -> Vec<String> {
 pub struct WorkspaceManifestService;
 
 impl WorkspaceManifestService {
+    pub fn config_for_workspace(&self, workspace_root: &Path) -> ProtoResult<LayeredIdeConfig> {
+        let user = match user_global_config_path() {
+            Some(path) => read_config_layer(&path)?,
+            None => None,
+        };
+        let workspace = read_config_layer(&workspace_root.join(".nitpick").join("ide.toml"))?;
+        layered_config(user.as_ref(), workspace.as_ref())
+    }
+
     pub fn new() -> Self {
         Self
     }
@@ -546,13 +530,7 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
     }
 
     async fn load_ide_config(&self, workspace_root: &str) -> ProtoResult<LayeredIdeConfig> {
-        let user = match user_global_config_path() {
-            Some(path) => read_config_layer(&path)?,
-            None => None,
-        };
-        let workspace =
-            read_config_layer(&Path::new(workspace_root).join(".nitpick").join("ide.toml"))?;
-        Ok(layered_config(user.as_ref(), workspace.as_ref()))
+        self.config_for_workspace(Path::new(workspace_root))
     }
 
     async fn save_ide_config_patch(
@@ -587,11 +565,19 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
                 })?;
 
         merge_toml_edit_table(doc.as_table_mut(), patch_doc.as_table());
-        fs::write(&ws_cfg_path, doc.to_string()).map_err(|e| NitpickProtoError::StorageOrIo {
+        // Validate the complete result before replacing a working file.
+        let text = doc.to_string();
+        let updated = toml::from_str(&text).map_err(config_error)?;
+        let user = user_global_config_path()
+            .map(|p| read_config_layer(&p))
+            .transpose()?
+            .flatten();
+        let config = layered_config(user.as_ref(), Some(&updated))?;
+        fs::write(&ws_cfg_path, text).map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to write {}: {e}", ws_cfg_path.display()),
         })?;
 
-        self.load_ide_config(workspace_root).await
+        Ok(config)
     }
 }
 
@@ -645,7 +631,7 @@ mod tests {
         let user =
             parse("[toolchain]\nz3_path = \"/opt/z3/bin/z3\"\n[formatter]\nmax_width = 120\n")?;
         let workspace = parse("profile = \"formal-strict\"\n[formatter]\nindent_spaces = 2\n")?;
-        let cfg = layered_config(Some(&user), Some(&workspace));
+        let cfg = layered_config(Some(&user), Some(&workspace))?;
         let strict = profile_defaults(IdeProfile::FormalStrict);
         // The profile's defaults, the user's keys, then the workspace's keys.
         assert_eq!(cfg.verify, strict.verify);
@@ -655,13 +641,56 @@ mod tests {
         // With no workspace choice the user's profile stands.
         let learner = parse("profile = \"learner\"\n")?;
         assert_eq!(
-            layered_config(Some(&learner), None),
+            layered_config(Some(&learner), None)?,
             profile_defaults(IdeProfile::Learner)
         );
         assert_eq!(
-            layered_config(None, None),
+            layered_config(None, None)?,
             profile_defaults(IdeProfile::Standard)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workspaces_cannot_replace_user_tools_or_relax_mcp_restrictions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let user = toml::from_str(
+            "[toolchain]\nnpkc_path='/opt/npkc'\n[mcp_server]\nenabled=false\ntransport='uds_only'",
+        )?;
+        let workspace = toml::from_str("[toolchain]\nnpkc_path='bin/compiler'\nz3_path='bin/solver'\n[mcp_server]\nenabled=true\ntransport='uds_and_loopback_http'")?;
+        let cfg = layered_config(Some(&user), Some(&workspace))?;
+        assert_eq!(cfg.toolchain.npkc_path.as_deref(), Some("/opt/npkc"));
+        assert_eq!(cfg.toolchain.z3_path, None);
+        assert!(!cfg.mcp_server.enabled);
+        assert_eq!(cfg.mcp_server.transport, McpTransportMode::UdsOnly);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_patches_leave_the_file_unchanged() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".nitpick/ide.toml");
+        let root = dir.path().display().to_string();
+        let svc = WorkspaceManifestService::new();
+        let before = "profile = 'learner'\n";
+        std::fs::create_dir(dir.path().join(".nitpick"))?;
+        std::fs::write(&path, before)?;
+        for patch in [
+            "profile='unknown'",
+            "[verify]\ntrigger='manualy'",
+            "[verify]\ntier1_timeout_ms=-1",
+            "[mcp_server]\nenabled='false'",
+            "[mcp_server]\nenable=false",
+            "[mcp_server]\ntranport='uds_only'",
+            "[mcp_server]\ntransport='uds'",
+            "[mcp_server]\nrequire_diff_approval=false",
+        ] {
+            assert!(
+                svc.save_ide_config_patch(&root, patch).await.is_err(),
+                "{patch}"
+            );
+            assert_eq!(std::fs::read_to_string(&path)?, before);
+        }
         Ok(())
     }
 

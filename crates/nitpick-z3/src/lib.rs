@@ -6,7 +6,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+mod queue;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -166,12 +168,13 @@ fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
     bindings
 }
 
+#[derive(Clone)]
 pub struct Z3VerifierService {
     z3_path: Option<PathBuf>,
-    cache: Mutex<Connection>,
-    rows: Mutex<Vec<ProofObligationRow>>,
+    cache: Arc<Mutex<Connection>>,
+    jobs: Arc<queue::Jobs>,
     /// Set once this Z3 has refused `lp.dio=false`; later runs leave it out.
-    omit_lp_dio: AtomicBool,
+    omit_lp_dio: Arc<AtomicBool>,
 }
 
 /// Older Z3 builds (Ubuntu 24.04 ships 4.8.12) have no `lp` parameter module
@@ -229,9 +232,9 @@ impl Z3VerifierService {
         })?;
         Ok(Self {
             z3_path: discover_z3(None),
-            cache: Mutex::new(conn),
-            rows: Mutex::new(Vec::new()),
-            omit_lp_dio: AtomicBool::new(false),
+            cache: Arc::new(Mutex::new(conn)),
+            jobs: Arc::new(queue::Jobs::default()),
+            omit_lp_dio: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -299,24 +302,57 @@ impl Z3VerifierService {
         timeout_ms: u64,
     ) -> ProtoResult<ProofStatusResponse> {
         let mut obligations: Vec<_> = rows.iter().map(|r| proof_row(r, r.tier)).collect();
+        self.run_batches(rows, scripts, rlimit, timeout_ms, |idx, state| {
+            obligations[idx].state = state;
+        })
+        .await?;
+        Ok(summarize(obligations))
+    }
+
+    async fn run_batches(
+        &self,
+        rows: &[SmtRowRecord],
+        scripts: &BTreeMap<String, String>,
+        rlimit: u64,
+        timeout_ms: u64,
+        mut update: impl FnMut(usize, ProofState),
+    ) -> ProtoResult<()> {
         let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, row) in rows.iter().enumerate().filter(|(_, row)| row.encoded) {
+        for (i, row) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.encoded && !row.unencoded)
+        {
             groups.entry(&row.file_index).or_default().push(i);
         }
-        for (file, indices) in groups {
+        for (file, mut indices) in groups {
+            // Scripts check obligations in ordinal order. A queue caller may
+            // supply rows in display order, which can be different.
+            indices.sort_unstable_by_key(|&index| rows[index].row_k);
+            if indices
+                .windows(2)
+                .any(|pair| rows[pair[0]].row_k == rows[pair[1]].row_k)
+            {
+                return Err(NitpickProtoError::OracleExecFailed {
+                    detail: format!("duplicate SMT obligation number in {file}"),
+                });
+            }
             let script = scripts
                 .get(file)
                 .ok_or_else(|| NitpickProtoError::OracleExecFailed {
                     detail: format!("missing SMT input for {file}"),
                 })?;
+            for &index in &indices {
+                update(index, ProofState::Verifying);
+            }
             let states = self
                 .check_batch(script, indices.len(), rlimit, timeout_ms)
                 .await?;
             for (idx, state) in indices.into_iter().zip(states) {
-                obligations[idx].state = state;
+                update(idx, state);
             }
         }
-        Ok(summarize(obligations))
+        Ok(())
     }
 
     async fn check_batch(
@@ -489,7 +525,9 @@ fn proof_row(r: &SmtRowRecord, tier: u8) -> ProofObligationRow {
         id: format!("{}_{}", r.file_index, r.row_k),
         symbol: r.symbol.clone(),
         kind: r.kind,
-        state: if r.encoded {
+        state: if r.unencoded {
+            ProofState::Unencoded
+        } else if r.encoded {
             ProofState::Queued
         } else {
             ProofState::Checker
@@ -540,25 +578,11 @@ fn summarize(obligations: Vec<ProofObligationRow>) -> ProofStatusResponse {
 #[async_trait]
 impl Z3VerifierPort for Z3VerifierService {
     async fn enqueue_obligations(&self, rows: Vec<SmtRowRecord>, tier: u8) -> ProtoResult<String> {
-        let mut guard = self
-            .rows
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "z3 rows mutex poisoned".to_owned(),
-            })?;
-        *guard = rows.iter().map(|row| proof_row(row, tier)).collect();
-        Ok(format!("z3-job-tier{tier}-{}", guard.len()))
+        self.enqueue_files(rows, tier).await
     }
 
-    async fn query_status(&self, _uri: &str) -> ProtoResult<ProofStatusResponse> {
-        let guard = self
-            .rows
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "z3 rows mutex poisoned".to_owned(),
-            })?;
-        let obligations = guard.clone();
-        Ok(summarize(obligations))
+    async fn query_status(&self, job_id: &str) -> ProtoResult<ProofStatusResponse> {
+        self.jobs.status(job_id)
     }
 
     async fn synthesize_repro_test(&self, obligation_id: &str) -> ProtoResult<String> {

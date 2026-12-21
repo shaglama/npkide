@@ -3,9 +3,10 @@
 
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
+use nitpick_mcp::doctor::{probe_tools, ToolProbe};
 use nitpick_mcp::{
     build_router, generate_ephemeral_token_hex, remove_session_and_token_files,
     validate_loopback_bind, write_session_and_token_files, AppState,
@@ -16,17 +17,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolProbe {
-    name: &'static str,
-    required: bool,
-    found: bool,
-    working: bool,
-    path: Option<String>,
-    version: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct DoctorReport {
     nitpickd_version: &'static str,
     protocol_version: &'static str,
@@ -34,173 +24,8 @@ struct DoctorReport {
     tools: Vec<ToolProbe>,
 }
 
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
-fn find_on_path(binary: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// Runs a version probe with a deadline: one hung tool must not hang the
-/// whole doctor report.
-fn probe_version(path: &Path, args: &[&str]) -> (bool, Option<String>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let owned_path = path.to_owned();
-    let owned_args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    std::thread::spawn(move || {
-        let _ = tx.send(Command::new(owned_path).args(owned_args).output());
-    });
-    let Ok(Ok(output)) = rx.recv_timeout(std::time::Duration::from_secs(5)) else {
-        return (false, Some("probe timed out after 5s".to_owned()));
-    };
-    let ok = output.status.success();
-    let combined = if !output.stdout.is_empty() {
-        output.stdout
-    } else {
-        output.stderr
-    };
-    let text = String::from_utf8_lossy(&combined);
-    // `llc --version` starts with a banner; the version is the line that names it.
-    let line = text
-        .lines()
-        .find(|l| l.contains("version"))
-        .or_else(|| text.lines().find(|l| !l.trim().is_empty()))
-        .map(|s| s.trim().to_owned());
-    let tool = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    if matches!(tool.as_deref(), Some("llc" | "opt")) {
-        if let Some(why) = tool
-            .as_deref()
-            .and_then(|t| nitpick_diffopt::llvm_too_old(t, &text))
-        {
-            return (false, Some(why));
-        }
-    }
-    (ok, line)
-}
-
-fn probe_tool(
-    name: &'static str,
-    required: bool,
-    env_override: Option<&str>,
-    fallback_paths: &[&str],
-    path_names: &[&str],
-    version_args: &[&str],
-) -> ToolProbe {
-    let mut found_path: Option<PathBuf> = None;
-    if let Some(env_key) = env_override {
-        if let Some(val) = env::var_os(env_key) {
-            let p = PathBuf::from(val);
-            if p.is_file() {
-                found_path = Some(p);
-            }
-        }
-    }
-    if found_path.is_none() {
-        for fb in fallback_paths {
-            let p = Path::new(fb);
-            if p.is_file() {
-                found_path = Some(p.to_path_buf());
-                break;
-            }
-        }
-    }
-    if found_path.is_none() {
-        for bin in path_names {
-            if let Some(p) = find_on_path(bin) {
-                found_path = Some(p);
-                break;
-            }
-        }
-    }
-
-    let (found, working, path_str, version) = match found_path {
-        Some(p) => {
-            if version_args.is_empty() {
-                // No safe no-op invocation is known for this tool; the
-                // executable bit is the least a "working" claim can mean.
-                let runnable = is_executable(&p);
-                (
-                    true,
-                    runnable,
-                    Some(p.display().to_string()),
-                    (!runnable).then(|| "found but not executable".to_owned()),
-                )
-            } else {
-                let (ok, ver) = probe_version(&p, version_args);
-                (true, ok, Some(p.display().to_string()), ver)
-            }
-        }
-        None => (false, false, None, None),
-    };
-
-    ToolProbe {
-        name,
-        required,
-        found,
-        working,
-        path: path_str,
-        version,
-    }
-}
-
 fn build_doctor_report() -> DoctorReport {
-    let runtime = nitpick_diffopt::discover_runtime();
-    let tools = vec![
-        ToolProbe {
-            name: "npkrt.o",
-            required: true,
-            found: runtime.is_some(),
-            working: runtime.is_some(),
-            path: runtime.map(|p| p.display().to_string()),
-            version: None,
-        },
-        probe_tool("npkc", true, Some("NPKC"), &[], &["npkc"], &[]),
-        probe_tool(
-            "npkg/builder",
-            false,
-            Some("NPKG"),
-            &[],
-            &["npkg", "builder"],
-            &[],
-        ),
-        probe_tool("llc", true, None, &[], &["llc"], &["--version"]),
-        probe_tool("opt", true, None, &[], &["opt"], &["--version"]),
-        probe_tool("ld.lld", true, None, &[], &["ld.lld"], &["--version"]),
-        probe_tool(
-            "lldb-dap",
-            false,
-            None,
-            &["/usr/bin/lldb-dap-20"],
-            &["lldb-dap-20", "lldb-dap"],
-            &[],
-        ),
-        probe_tool("z3", false, Some("Z3"), &[], &["z3"], &["--version"]),
-        probe_tool(
-            "ikos-analyzer",
-            false,
-            None,
-            &["/usr/local/bin/ikos-analyzer"],
-            &["ikos-analyzer"],
-            &["--version"],
-        ),
-        probe_tool("ollama", false, None, &[], &["ollama"], &["--version"]),
-    ];
+    let tools = probe_tools();
     let all_required_ok = tools.iter().filter(|t| t.required).all(|t| t.working);
     DoctorReport {
         nitpickd_version: VERSION,
@@ -278,31 +103,111 @@ async fn run_http_server(
             return Err(format!("missing UI bundle at {}", dist.display()));
         }
     }
-    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    validate_loopback_bind(bind_ip).map_err(|e| e.to_string())?;
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, port))
-        .await
-        .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
-    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let endpoint = format!("http://{local_addr}/mcp");
+    use nitpick_proto::domain::McpTransportMode;
+    let serve_ui = ui_dist.is_some();
     let token = generate_ephemeral_token_hex().map_err(|e| e.to_string())?;
-    // Build the state before publishing the session: a failed build must not
-    // leave a live token and an endpoint pointing at a dead listener.
     let state = AppState::build(workspace.clone(), token.clone(), ui_dist)?;
-    let (session_path, token_path) =
-        write_session_and_token_files(&workspace, &endpoint, &token).map_err(|e| e.to_string())?;
-    let router = build_router(state);
+    let enabled = state.mcp.enabled;
+    if !serve_ui && !enabled {
+        return Err("MCP is disabled in [mcp_server]. Use --serve-ui for the editor.".to_owned());
+    }
+    let http_mcp = enabled && state.mcp.transport == McpTransportMode::UdsAndLoopbackHttp;
+    let mut endpoint = None;
+    let tcp = if serve_ui || http_mcp {
+        let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        validate_loopback_bind(bind_ip).map_err(|e| e.to_string())?;
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, port))
+            .await
+            .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        endpoint = Some(format!("http://{addr}"));
+        Some(listener)
+    } else {
+        None
+    };
+    let mcp_url = endpoint
+        .as_ref()
+        .filter(|_| http_mcp)
+        .map(|url| format!("{url}/mcp"));
+    // Bind all requested transports before publishing the session. A private
+    // per-start directory also makes cleanup safe across overlapping starts.
+    let socket = if enabled {
+        Some(bind_socket().map_err(|e| format!("cannot bind MCP Unix socket: {e}"))?)
+    } else {
+        None
+    };
+    let session = if let Some((dir, _)) = socket.as_ref() {
+        let path = dir.path().join("mcp.sock");
+        let (session, secret) =
+            write_session_and_token_files(&workspace, mcp_url.as_deref(), &path, &token)
+                .map_err(|e| e.to_string())?;
+        Some((path, session, secret))
+    } else {
+        None
+    };
+    if let Some(url) = endpoint {
+        println!("nitpickd {VERSION} listening on {url}");
+    }
+    if let Some((path, session, _)) = &session {
+        println!("nitpickd {VERSION} listening on {}", path.display());
+        if let Some(url) = mcp_url {
+            println!("  MCP endpoint : {url}");
+        }
+        println!("  Session file : {}", session.display());
+    }
+    let router = build_router(state.clone());
+    let http = async {
+        let Some(listener) = tcp else {
+            return std::future::pending().await;
+        };
+        axum::serve(listener, router).await
+    };
+    let unix = async {
+        let Some((_, listener)) = socket.as_ref() else {
+            return std::future::pending().await;
+        };
+        serve_socket(listener, nitpick_mcp::transport::socket_router(state)).await
+    };
+    let served = tokio::select! {
+        () = stop_requested() => Ok(()),
+        result = http => result,
+        result = unix => result,
+    };
+    if let Some((path, session, secret)) = &session {
+        remove_session_and_token_files(&workspace, path, session, secret);
+    }
+    served.map_err(|e| e.to_string())
+}
 
-    println!("nitpickd {VERSION} listening on http://{local_addr}");
-    println!("  MCP endpoint : {endpoint}");
-    println!("  Session file : {}", session_path.display());
-    let served = axum::serve(listener, router)
-        .with_graceful_shutdown(stop_requested())
-        .await
-        .map_err(|e| e.to_string());
-    // A stopped server leaves no endpoint or token behind for a client to trip over.
-    remove_session_and_token_files(&workspace, &endpoint, &session_path, &token_path);
-    served
+fn bind_socket() -> std::io::Result<(tempfile::TempDir, tokio::net::UnixListener)> {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = nitpick_mcp::auth::runtime_dir();
+    std::fs::create_dir_all(&runtime)?;
+    if runtime.is_symlink() {
+        return Err(std::io::Error::other("linked runtime directory"));
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("s-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(runtime)?;
+    let listener = tokio::net::UnixListener::bind(dir.path().join("mcp.sock"))?;
+    Ok((dir, listener))
+}
+
+async fn serve_socket(
+    listener: &tokio::net::UnixListener,
+    app: axum::Router,
+) -> std::io::Result<()> {
+    use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let service = TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
 }
 
 /// Resolves on Ctrl-C or a terminate signal.

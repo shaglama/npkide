@@ -3,6 +3,7 @@
 //! lexical index, not name resolution: it knows where `total` is declared, not
 //! which of two `total`s a use refers to beyond "the nearest one above".
 
+use lsp_types::{Position, Range, SymbolKind};
 use nitpick_syntax::{lex, LexToken, SyntaxKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,18 @@ impl DeclKind {
     /// Items can be reached from anywhere in the file; bindings have scope.
     pub fn is_item(self) -> bool {
         self != Self::Binding
+    }
+
+    pub(super) fn symbol_kind(self) -> SymbolKind {
+        match self {
+            Self::Func => SymbolKind::FUNCTION,
+            Self::Struct => SymbolKind::STRUCT,
+            Self::Enum => SymbolKind::ENUM,
+            Self::Trait => SymbolKind::INTERFACE,
+            Self::Error | Self::Rules => SymbolKind::CONSTANT,
+            Self::Module => SymbolKind::MODULE,
+            Self::Binding => SymbolKind::VARIABLE,
+        }
     }
 
     /// The LSP `CompletionItemKind` number for this kind of name.
@@ -46,6 +59,8 @@ pub struct Declaration {
     /// Byte range of the name itself.
     pub start: usize,
     pub end: usize,
+    /// The lexer already counts UTF-16 columns as required by LSP.
+    pub range: Range,
 }
 
 fn is_name(tok: &LexToken<'_>) -> bool {
@@ -69,6 +84,13 @@ pub fn declarations(source: &str) -> Vec<Declaration> {
             kind,
             start: offset(tok.start),
             end: offset(tok.end),
+            range: Range::new(
+                Position::new(tok.line - 1, tok.col - 1),
+                Position::new(
+                    tok.line - 1,
+                    tok.col - 1 + tok.text.encode_utf16().count() as u32,
+                ),
+            ),
         });
     };
 
@@ -130,7 +152,7 @@ pub fn declarations(source: &str) -> Vec<Declaration> {
                     | SyntaxKind::LBrace
             ) || (n.kind == SyntaxKind::Keyword && n.text == "in")
         });
-        if !(flush && type_end && ends_declaration && name.kind == SyntaxKind::Ident) {
+        if !(type_end && ends_declaration && name.kind == SyntaxKind::Ident) {
             continue;
         }
         // `Rules<int32>:r_duty = { ... }` names a rule set, not a variable.
@@ -141,14 +163,11 @@ pub fn declarations(source: &str) -> Vec<Declaration> {
                 .map(|&p| &tokens[p])
                 .take_while(|t| !matches!(t.kind, SyntaxKind::Semi | SyntaxKind::RBrace))
                 .any(|t| t.text == "Rules");
-        push(
-            name,
-            if is_rules {
-                DeclKind::Rules
-            } else {
-                DeclKind::Binding
-            },
-        );
+        if is_rules {
+            push(name, DeclKind::Rules);
+        } else if flush {
+            push(name, DeclKind::Binding);
+        }
     }
     found
 }
@@ -208,6 +227,15 @@ mod tests {
             .find(|d| d.name == "total")
             .map(|d| &SOURCE[d.start..d.end]);
         assert_eq!(total, Some("total"));
+    }
+
+    #[test]
+    fn handles_spaced_rules_and_utf16_columns() {
+        let decls = declarations("/* 🌎 */ Rules<int32> : bounded = { $ >= 0i32 };");
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].kind, DeclKind::Rules);
+        assert_eq!(decls[0].range.start, Position::new(0, 24));
+        assert_eq!(decls[0].range.end, Position::new(0, 31));
     }
 
     #[test]

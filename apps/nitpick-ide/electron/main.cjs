@@ -16,10 +16,18 @@ function startDaemonAndOpen() {
   const binary = process.env.NITPICKD_BIN || local.find((p) => fs.existsSync(p)) || "nitpickd";
   const index = process.argv.indexOf("--workspace");
   const cwd = process.env.INIT_CWD || process.cwd();
-  const workspace = index === -1 ? cwd : path.resolve(cwd, process.argv[index + 1] || ".");
+  if (index !== -1 && (!process.argv[index + 1] || process.argv[index + 1].startsWith("--"))) {
+    console.error("Missing path after --workspace");
+    app.exit(2);
+    return;
+  }
+  const workspace = index === -1 ? cwd : path.resolve(cwd, process.argv[index + 1]);
   const dist = path.join(__dirname, "../dist");
 
   daemon = spawn(binary, ["--serve-ui", "--workspace", workspace, "--ui-dist", dist], {
+    // npm runs this file in apps/nitpick-ide. Resolve a relative
+    // NITPICKD_BIN from the caller's directory, just like --workspace.
+    cwd,
     stdio: ["ignore", "pipe", "inherit"],
   });
   daemon.on("error", (error) => {

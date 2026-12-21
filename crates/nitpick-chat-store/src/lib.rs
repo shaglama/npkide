@@ -8,11 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use nitpick_proto::domain::{
     AwaitReplyStatus, ChatMessageRecord, ChatRole, McpChatAwaitReplyResponse,
-    McpChatPostMessageRequest,
+    McpChatPostMessageRequest, StreamChunkMeta,
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::ChatStorePort;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use tokio::sync::Notify;
 
 fn now_utc_iso() -> String {
@@ -79,6 +79,106 @@ impl std::fmt::Debug for SqliteChatStore {
     }
 }
 
+fn storage_error(error: impl ToString) -> NitpickProtoError {
+    NitpickProtoError::StorageOrIo {
+        detail: error.to_string(),
+    }
+}
+
+fn invalid_request(detail: &str) -> NitpickProtoError {
+    NitpickProtoError::InvalidChatRequest {
+        detail: detail.to_owned(),
+    }
+}
+
+fn message(row: &Row<'_>) -> rusqlite::Result<ChatMessageRecord> {
+    let stream = match row.get::<_, Option<bool>>("stream_final")? {
+        Some(is_final) => Some(StreamChunkMeta {
+            chunk_index: row.get("chunk_index")?,
+            is_final,
+        }),
+        None => None,
+    };
+    let quick_choices = row
+        .get::<_, Option<String>>("quick_choices")?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                row.as_ref()
+                    .column_index("quick_choices")
+                    .unwrap_or_default(),
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?;
+    Ok(ChatMessageRecord {
+        seq: row.get("seq")?,
+        msg_id: row.get("msg_id")?,
+        thread_id: row.get("thread_id")?,
+        role: role_from_str(&row.get::<_, String>("role")?),
+        agent_badge: row.get("agent_badge")?,
+        markdown: row.get("markdown")?,
+        diff_proposal_id: row.get("diff_proposal_id")?,
+        timestamp_utc: row.get("timestamp_utc")?,
+        stream,
+        quick_choices,
+    })
+}
+
+fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
+    // SQLite requires a table rebuild to replace the old UNIQUE constraint.
+    // Hold the writer lock from schema detection through migration.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let legacy = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chat_messages' AND type='table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? && !tx
+        .prepare("SELECT * FROM chat_messages")?
+        .column_names()
+        .contains(&"stream_final");
+    if legacy {
+        tx.execute_batch("ALTER TABLE chat_messages RENAME TO chat_messages_legacy;")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chat_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            msg_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            agent_badge TEXT NOT NULL,
+            markdown TEXT NOT NULL,
+            correlation_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            diff_proposal_id TEXT,
+            timestamp_utc TEXT NOT NULL,
+            stream_final INTEGER,
+            quick_choices TEXT,
+            UNIQUE(thread_id, correlation_id)
+        );",
+    )?;
+    if legacy {
+        // The old schema discarded the final flag. Treat historical streams as
+        // complete and retain their last seq so existing read cursors still work.
+        tx.execute_batch(
+            "INSERT INTO chat_messages
+                (seq, msg_id, thread_id, role, agent_badge, markdown, correlation_id,
+                 chunk_index, diff_proposal_id, timestamp_utc, stream_final)
+             SELECT MAX(seq),
+                    CASE WHEN COUNT(*) = 1 THEN msg_id ELSE correlation_id || '_0' END,
+                    thread_id, role, agent_badge,
+                    group_concat(markdown, '' ORDER BY chunk_index),
+                    correlation_id, MAX(chunk_index), diff_proposal_id, MIN(timestamp_utc),
+                    CASE WHEN MAX(chunk_index) > 0 THEN 1 END
+             FROM chat_messages_legacy GROUP BY thread_id, correlation_id;
+             DROP TABLE chat_messages_legacy;",
+        )?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS thread_seq ON chat_messages(thread_id, seq);")?;
+    tx.commit()
+}
+
 impl SqliteChatStore {
     pub fn in_memory() -> ProtoResult<Self> {
         let conn = Connection::open_in_memory().map_err(|e| NitpickProtoError::StorageOrIo {
@@ -98,59 +198,27 @@ impl SqliteChatStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> ProtoResult<Self> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS chat_messages (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                msg_id TEXT NOT NULL,
-                thread_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                agent_badge TEXT NOT NULL,
-                markdown TEXT NOT NULL,
-                correlation_id TEXT NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                diff_proposal_id TEXT,
-                timestamp_utc TEXT NOT NULL,
-                UNIQUE(correlation_id, chunk_index)
-            );
-            CREATE INDEX IF NOT EXISTS thread_seq ON chat_messages(thread_id, seq);",
-        )
-        .map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: format!("failed to init chat schema: {e}"),
-        })?;
+    fn init(mut conn: Connection) -> ProtoResult<Self> {
+        init_schema(&mut conn).map_err(storage_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
             reply_notify: Notify::new(),
         })
     }
 
+    fn connection(&self) -> ProtoResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(storage_error)
+    }
+
     pub fn list_threads(&self) -> ProtoResult<Vec<String>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "chat mutex poisoned".to_owned(),
-            })?;
+        let guard = self.connection()?;
         let mut stmt = guard
-            .prepare("SELECT DISTINCT thread_id FROM chat_messages ORDER BY thread_id")
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| {
-            NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            }
-        })?;
-        let mut threads = Vec::new();
-        for r in rows {
-            threads.push(r.map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?);
-        }
-        if threads.is_empty() {
-            threads.push("default".to_owned());
-        }
-        Ok(threads)
+            .prepare(
+                "SELECT thread_id FROM chat_messages UNION SELECT 'default' ORDER BY thread_id",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(storage_error)
     }
 
     pub fn submit_user_reply(
@@ -159,7 +227,7 @@ impl SqliteChatStore {
         markdown: &str,
     ) -> ProtoResult<ChatMessageRecord> {
         let record =
-            self.insert_message(thread_id, ChatRole::User, "User", markdown, "", 0, None)?;
+            self.insert_message(thread_id, ChatRole::User, "User", markdown, "", None, None)?;
         self.reply_notify.notify_waiters();
         Ok(record)
     }
@@ -172,82 +240,90 @@ impl SqliteChatStore {
         agent_badge: &str,
         markdown: &str,
         correlation_id: &str,
-        chunk_index: u32,
-        diff_proposal_id: Option<&str>,
+        stream: Option<&StreamChunkMeta>,
+        quick_choices: Option<&[String]>,
     ) -> ProtoResult<ChatMessageRecord> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "chat mutex poisoned".to_owned(),
-            })?;
-        // Use a distinct key for every non-streaming message without a caller ID.
+        if stream.is_some() && correlation_id.trim().is_empty() {
+            return Err(invalid_request("streaming requires a correlationId"));
+        }
+        let mut guard = self.connection()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
         let generated;
         let correlation_id = if correlation_id.is_empty() {
-            generated = guard
-                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| {
-                    r.get::<_, String>(0)
+            generated = tx
+                .query_row("SELECT lower(hex(randomblob(16)))", [], |row| {
+                    row.get::<_, String>(0)
                 })
-                .map_err(|e| NitpickProtoError::StorageOrIo {
-                    detail: e.to_string(),
-                })?;
+                .map_err(storage_error)?;
             generated.as_str()
         } else {
             correlation_id
         };
-        // Idempotent check on (correlation_id, chunk_index)
-        if let Ok(existing) = guard.query_row(
-            "SELECT seq, msg_id, thread_id, role, agent_badge, markdown, diff_proposal_id, timestamp_utc
-             FROM chat_messages WHERE correlation_id = ?1 AND chunk_index = ?2",
-            params![correlation_id, chunk_index],
-            |r| {
-                Ok(ChatMessageRecord {
-                    seq: r.get::<_, i64>(0)? as u64,
-                    msg_id: r.get(1)?,
-                    thread_id: r.get(2)?,
-                    role: role_from_str(&r.get::<_, String>(3)?),
-                    agent_badge: r.get(4)?,
-                    markdown: r.get(5)?,
-                    diff_proposal_id: r.get(6)?,
-                    timestamp_utc: r.get(7)?,
-                })
-            },
-        ) {
-            return Ok(existing);
+        let existing = tx
+            .query_row(
+                "SELECT * FROM chat_messages WHERE thread_id = ?1 AND correlation_id = ?2",
+                params![thread_id, correlation_id],
+                message,
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let chunk_index = stream.map_or(0, |s| s.chunk_index);
+        if let Some(previous) = existing {
+            // A retry returns the current message, even after more chunks arrived.
+            let last = previous.stream.as_ref();
+            if chunk_index <= last.map_or(0, |s| s.chunk_index) {
+                return Ok(previous);
+            }
+            let Some(last) = last.filter(|s| !s.is_final) else {
+                return Err(invalid_request("the message is already complete"));
+            };
+            if chunk_index != last.chunk_index + 1 {
+                return Err(invalid_request("stream chunks must be consecutive"));
+            }
+            if previous.role != role || previous.agent_badge != agent_badge {
+                return Err(invalid_request(
+                    "stream role and agentBadge must stay the same",
+                ));
+            }
+        } else if chunk_index != 0 {
+            return Err(invalid_request("the first stream chunk must have index 0"));
         }
 
-        let ts = now_utc_iso();
-        let msg_id = format!("{correlation_id}_{chunk_index}");
-        guard
-            .execute(
-                "INSERT INTO chat_messages (msg_id, thread_id, role, agent_badge, markdown, correlation_id, chunk_index, diff_proposal_id, timestamp_utc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        // Move a growing message to the newest sequence number. A client
+        // polling afterSeq sees the updated text and replaces it by msgId.
+        let choices = quick_choices
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(storage_error)?;
+        let record = tx
+            .query_row(
+                "INSERT INTO chat_messages
+                (msg_id, thread_id, role, agent_badge, markdown, correlation_id,
+                 chunk_index, timestamp_utc, stream_final, quick_choices)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(thread_id, correlation_id) DO UPDATE SET
+                seq = excluded.seq, markdown = chat_messages.markdown || excluded.markdown,
+                chunk_index = excluded.chunk_index, stream_final = excluded.stream_final
+             RETURNING *",
                 params![
-                    msg_id,
+                    format!("{correlation_id}_0"),
                     thread_id,
                     role_to_str(role),
                     agent_badge,
                     markdown,
                     correlation_id,
                     chunk_index,
-                    diff_proposal_id,
-                    ts
+                    now_utc_iso(),
+                    stream.map(|s| s.is_final),
+                    choices
                 ],
+                message,
             )
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("failed to insert chat msg: {e}"),
-            })?;
-        let seq = guard.last_insert_rowid() as u64;
-        Ok(ChatMessageRecord {
-            seq,
-            msg_id,
-            thread_id: thread_id.to_owned(),
-            role,
-            agent_badge: agent_badge.to_owned(),
-            markdown: markdown.to_owned(),
-            diff_proposal_id: diff_proposal_id.map(str::to_owned),
-            timestamp_utc: ts,
-        })
+            .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(record)
     }
 
     pub async fn read_latest(
@@ -255,33 +331,103 @@ impl SqliteChatStore {
         thread_id: &str,
         limit: usize,
     ) -> ProtoResult<Vec<ChatMessageRecord>> {
-        let after = {
-            let db = self
-                .conn
-                .lock()
-                .map_err(|e| NitpickProtoError::StorageOrIo {
-                    detail: e.to_string(),
-                })?;
-            db.query_row("SELECT COALESCE((SELECT seq FROM chat_messages WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2), 0)",
-                params![thread_id, limit as i64], |r| r.get::<_,u64>(0))
-                .map_err(|e| NitpickProtoError::StorageOrIo { detail: e.to_string() })?
-        };
-        self.read_thread(Some(thread_id), after, limit).await
+        let guard = self.connection()?;
+        let mut stmt = guard
+            .prepare("SELECT * FROM chat_messages WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2")
+            .map_err(storage_error)?;
+        let mut messages = stmt
+            .query_map(params![thread_id, limit], message)
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+        messages.reverse();
+        Ok(messages)
     }
 
-    fn latest_seq_in_thread(&self, thread_id: &str) -> u64 {
-        self.conn
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE thread_id = ?1",
-                    params![thread_id],
-                    |r| r.get::<_, i64>(0),
+    /// Resume an earlier question without duplicating it. The request state
+    /// names the immutable question, including the choices offered at the time.
+    pub async fn resume_user_reply(
+        &self,
+        thread_id: Option<&str>,
+        request_state: &str,
+        timeout_sec: u32,
+    ) -> ProtoResult<McpChatAwaitReplyResponse> {
+        let invalid = || invalid_request("requestState must identify a question in this thread");
+        let (tid, seq) = request_state
+            .strip_prefix("thread=")
+            .and_then(|s| s.rsplit_once(";after="))
+            .ok_or_else(invalid)?;
+        if thread_id.is_some_and(|id| id != tid) {
+            return Err(invalid());
+        }
+        let seq = seq.parse::<i64>().map_err(|_| invalid())?;
+        let question = self.connection()?.query_row(
+            "SELECT * FROM chat_messages WHERE thread_id = ?1 AND seq = ?2 AND quick_choices IS NOT NULL",
+            params![tid, seq], message,
+        ).optional().map_err(storage_error)?.ok_or_else(invalid)?;
+        self.wait_for_reply(&question, timeout_sec).await
+    }
+
+    async fn wait_for_reply(
+        &self,
+        question: &ChatMessageRecord,
+        timeout_sec: u32,
+    ) -> ProtoResult<McpChatAwaitReplyResponse> {
+        let tid = &question.thread_id;
+        let baseline = question.seq;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(u64::from(timeout_sec.min(55)));
+        loop {
+            // Subscribe before reading so a reply cannot slip between query and wait.
+            let notified = self.reply_notify.notified();
+            let reply = self
+                .connection()?
+                .query_row(
+                    "SELECT seq, markdown FROM chat_messages
+                 WHERE thread_id = ?1 AND seq > ?2 AND role = 'user' ORDER BY seq LIMIT 1",
+                    params![tid, baseline],
+                    |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
                 )
-                .ok()
-            })
-            .map_or(0, |v| v.max(0) as u64)
+                .optional()
+                .map_err(storage_error)?;
+            if let Some((seq, markdown)) = reply {
+                let selected = question
+                    .quick_choices
+                    .as_ref()
+                    .is_some_and(|choices| choices.contains(&markdown));
+                return Ok(McpChatAwaitReplyResponse {
+                    status: AwaitReplyStatus::Replied,
+                    latest_seq: seq,
+                    selected_choice: selected.then(|| markdown.clone()),
+                    reply_markdown: Some(markdown),
+                    request_state: None,
+                });
+            }
+            if timeout_sec == 0 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            // On timeout read once more in case a reply and timer raced.
+            let _ = tokio::time::timeout_at(deadline, notified).await;
+        }
+        let latest = self
+            .connection()?
+            .query_row(
+                "SELECT MAX(seq) FROM chat_messages WHERE thread_id = ?1",
+                [tid],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        Ok(McpChatAwaitReplyResponse {
+            status: if timeout_sec == 0 {
+                AwaitReplyStatus::InputRequired
+            } else {
+                AwaitReplyStatus::Timeout
+            },
+            latest_seq: latest,
+            reply_markdown: None,
+            selected_choice: None,
+            request_state: Some(format!("thread={tid};after={baseline}")),
+        })
     }
 }
 
@@ -293,62 +439,34 @@ impl ChatStorePort for SqliteChatStore {
         after_seq: u64,
         limit: usize,
     ) -> ProtoResult<Vec<ChatMessageRecord>> {
-        let tid = thread_id.unwrap_or("default");
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "chat mutex poisoned".to_owned(),
-            })?;
+        let guard = self.connection()?;
         let mut stmt = guard
             .prepare(
-                "SELECT seq, msg_id, thread_id, role, agent_badge, markdown, diff_proposal_id, timestamp_utc
-                 FROM chat_messages
-                 WHERE thread_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC
-                 LIMIT ?3",
+                "SELECT * FROM chat_messages
+             WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
             )
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?;
+            .map_err(storage_error)?;
+        let after = i64::try_from(after_seq).unwrap_or(i64::MAX);
         let rows = stmt
-            .query_map(params![tid, after_seq as i64, limit as i64], |r| {
-                Ok(ChatMessageRecord {
-                    seq: r.get::<_, i64>(0)? as u64,
-                    msg_id: r.get(1)?,
-                    thread_id: r.get(2)?,
-                    role: role_from_str(&r.get::<_, String>(3)?),
-                    agent_badge: r.get(4)?,
-                    markdown: r.get(5)?,
-                    diff_proposal_id: r.get(6)?,
-                    timestamp_utc: r.get(7)?,
-                })
-            })
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?);
-        }
-        Ok(out)
+            .query_map(
+                params![thread_id.unwrap_or("default"), after, limit],
+                message,
+            )
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(storage_error)
     }
 
     async fn post_message(
         &self,
         req: &McpChatPostMessageRequest,
     ) -> ProtoResult<ChatMessageRecord> {
-        let tid = req.thread_id.as_deref().unwrap_or("default");
-        let chunk_idx = req.stream.as_ref().map_or(0, |s| s.chunk_index);
         self.insert_message(
-            tid,
+            req.thread_id.as_deref().unwrap_or("default"),
             req.role.unwrap_or(ChatRole::Assistant),
             &req.agent_badge,
             &req.markdown,
             &req.correlation_id,
-            chunk_idx,
+            req.stream.as_ref(),
             None,
         )
     }
@@ -360,61 +478,16 @@ impl ChatStorePort for SqliteChatStore {
         quick_choices: &[String],
         timeout_sec: u32,
     ) -> ProtoResult<McpChatAwaitReplyResponse> {
-        let tid = thread_id.unwrap_or("default");
         let question = self.insert_message(
-            tid,
+            thread_id.unwrap_or("default"),
             ChatRole::Auditor,
             "Question",
             prompt_markdown,
             "",
-            0,
             None,
+            Some(quick_choices),
         )?;
-        let baseline = question.seq;
-        let capped_secs = timeout_sec.min(50) as u64;
-        if capped_secs == 0 {
-            return Ok(McpChatAwaitReplyResponse {
-                status: AwaitReplyStatus::InputRequired,
-                latest_seq: self.latest_seq_in_thread(tid),
-                reply_markdown: None,
-                selected_choice: None,
-                request_state: Some(format!("thread={tid};after={baseline}")),
-            });
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(capped_secs);
-        let mut after = baseline;
-        loop {
-            // Subscribe before reading so a reply cannot slip between query and wait.
-            let notified = self.reply_notify.notified();
-            let msgs = self.read_thread(Some(tid), after, 100).await?;
-            let count = msgs.len();
-            for msg in msgs {
-                after = msg.seq;
-                if msg.role == ChatRole::User {
-                    return Ok(McpChatAwaitReplyResponse {
-                        status: AwaitReplyStatus::Replied,
-                        latest_seq: msg.seq,
-                        selected_choice: quick_choices
-                            .iter()
-                            .find(|c| **c == msg.markdown)
-                            .cloned(),
-                        reply_markdown: Some(msg.markdown),
-                        request_state: None,
-                    });
-                }
-            }
-            if count < 100 && tokio::time::timeout_at(deadline, notified).await.is_err() {
-                break;
-            }
-        }
-        let latest = self.latest_seq_in_thread(tid);
-        Ok(McpChatAwaitReplyResponse {
-            status: AwaitReplyStatus::Timeout,
-            latest_seq: latest,
-            reply_markdown: None,
-            selected_choice: None,
-            request_state: Some(format!("thread={tid};after={baseline}")),
-        })
+        self.wait_for_reply(&question, timeout_sec).await
     }
 }
 
@@ -429,6 +502,154 @@ mod tests {
         assert_eq!(iso_utc(1_709_251_199), "2024-02-29T23:59:59Z");
         assert_eq!(iso_utc(1_798_002_243), "2026-12-23T05:04:03Z");
         assert!(now_utc_iso().ends_with('Z'));
+    }
+
+    fn chunk(
+        thread: &str,
+        chunk_index: u32,
+        text: &str,
+        is_final: bool,
+    ) -> McpChatPostMessageRequest {
+        McpChatPostMessageRequest {
+            thread_id: Some(thread.to_owned()),
+            agent_badge: "Reviewer".to_owned(),
+            role: None,
+            markdown: text.to_owned(),
+            correlation_id: "turn".to_owned(),
+            stream: Some(StreamChunkMeta {
+                chunk_index,
+                is_final,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_updates_have_a_stable_id_and_a_fresh_cursor_per_thread() -> ProtoResult<()> {
+        let store = SqliteChatStore::in_memory()?;
+        let first = chunk("a", 0, "Hello ", false);
+        let a = store.post_message(&first).await?;
+        let b = store.post_message(&chunk("b", 0, "Other", true)).await?;
+        assert_eq!(b.thread_id, "b");
+        assert_eq!(b.markdown, "Other");
+        let reply = store.submit_user_reply("a", "Interleaved")?;
+        let final_chunk = chunk("a", 1, "world", true);
+        let updated = store.post_message(&final_chunk).await?;
+        assert_eq!(updated.msg_id, a.msg_id);
+        assert_eq!(updated.markdown, "Hello world");
+        assert_eq!(updated.stream, final_chunk.stream);
+        assert!(updated.seq > reply.seq);
+        assert_eq!(store.post_message(&first).await?, updated);
+        assert_eq!(store.post_message(&final_chunk).await?, updated);
+        assert_eq!(
+            store.read_thread(Some("a"), a.seq, 10).await?,
+            [reply, updated.clone()]
+        );
+        assert_eq!(store.read_latest("a", 1).await?, [updated]);
+        assert_eq!(store.read_latest("b", 10).await?, [b]);
+        assert!(store.read_thread(Some("a"), u64::MAX, 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_chunks_leave_the_last_valid_message_alone() -> ProtoResult<()> {
+        let store = SqliteChatStore::in_memory()?;
+        let mut no_key = chunk("a", 0, "start", false);
+        no_key.correlation_id.clear();
+        assert!(store.post_message(&no_key).await.is_err());
+        assert!(store
+            .post_message(&chunk("a", 1, "gap", true))
+            .await
+            .is_err());
+        let first = store.post_message(&chunk("a", 0, "start", false)).await?;
+        let mut changed = chunk("a", 1, "x", true);
+        changed.agent_badge = "Somebody else".to_owned();
+        assert!(store.post_message(&changed).await.is_err());
+        assert!(store
+            .post_message(&chunk("a", 2, "gap", true))
+            .await
+            .is_err());
+        assert_eq!(store.read_latest("a", 10).await?, [first]);
+        let finished = store.post_message(&chunk("a", 1, "", true)).await?;
+        assert!(store
+            .post_message(&chunk("a", 2, "extra", true))
+            .await
+            .is_err());
+        assert_eq!(store.read_latest("a", 10).await?, [finished]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_history_survives_reopening_with_thread_scoped_keys() -> ProtoResult<()> {
+        let tmp = tempfile::tempdir().map_err(storage_error)?;
+        let path = tmp.path().join("chat.sqlite3");
+        Connection::open(&path)
+            .map_err(storage_error)?
+            .execute_batch(
+                "CREATE TABLE chat_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT, thread_id TEXT, role TEXT,
+                agent_badge TEXT, markdown TEXT, correlation_id TEXT, chunk_index INTEGER,
+                diff_proposal_id TEXT, timestamp_utc TEXT, UNIQUE(correlation_id,chunk_index)
+             );
+             CREATE INDEX thread_seq ON chat_messages(thread_id,seq);
+             INSERT INTO chat_messages VALUES
+                (3,'turn_0','a','assistant','Agent','A','turn',0,NULL,'epoch:10'),
+                (4,'user_0','b','user','User','Hi','user',0,NULL,'epoch:11'),
+                (5,'turn_1','a','assistant','Agent','B','turn',1,NULL,'epoch:12');",
+            )
+            .map_err(storage_error)?;
+        let store = SqliteChatStore::open_file(&path)?;
+        let old = store.read_thread(Some("a"), 3, 10).await?;
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].seq, 5);
+        assert_eq!(old[0].markdown, "AB");
+        assert_eq!(old[0].timestamp_utc, "epoch:10");
+        let fresh = store.post_message(&chunk("b", 0, "new", false)).await?;
+        assert!(fresh.seq > 5);
+        drop(store);
+        let reopened = SqliteChatStore::open_file(&path)?;
+        assert_eq!(reopened.read_latest("a", 10).await?, old);
+        reopened.post_message(&chunk("b", 1, " text", true)).await?;
+        let other = reopened.read_latest("b", 10).await?;
+        assert_eq!(other.len(), 2);
+        assert_eq!(other[0].msg_id, "user_0");
+        assert_eq!(other[1].markdown, "new text");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quick_choices_and_reply_cursors_survive_a_restart() -> ProtoResult<()> {
+        let tmp = tempfile::tempdir().map_err(storage_error)?;
+        let path = tmp.path().join("chat.sqlite3");
+        let store = SqliteChatStore::open_file(&path)?;
+        let choices = vec!["Yes, please".to_owned(), "Skip 🧭".to_owned()];
+        let thread = "questions;after=5";
+        let prompt = store
+            .await_user_reply(Some(thread), "Continue?", &choices, 0)
+            .await?;
+        assert_eq!(prompt.status, AwaitReplyStatus::InputRequired);
+        let token = prompt
+            .request_state
+            .as_deref()
+            .ok_or_else(|| storage_error("no state"))?;
+        drop(store);
+        let store = SqliteChatStore::open_file(&path)?;
+        store.submit_user_reply("other", "Yes, please")?;
+        assert!(store
+            .resume_user_reply(Some("other"), token, 0)
+            .await
+            .is_err());
+        assert!(store.resume_user_reply(None, "invalid", 0).await.is_err());
+        assert_eq!(store.resume_user_reply(None, token, 0).await?, prompt);
+        let messages = store.read_latest(thread, 10).await?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].quick_choices.as_ref(), Some(&choices));
+        let answer = store.submit_user_reply(thread, &choices[1])?;
+        store.submit_user_reply(thread, "Something else")?;
+        let reply = store.resume_user_reply(None, token, 0).await?;
+        assert_eq!(reply.status, AwaitReplyStatus::Replied);
+        assert_eq!(reply.latest_seq, answer.seq);
+        assert_eq!(reply.selected_choice.as_ref(), Some(&choices[1]));
+        Ok(())
     }
 
     #[tokio::test]
@@ -464,6 +685,7 @@ mod tests {
         })??;
         assert_eq!(res.status, AwaitReplyStatus::Replied);
         assert_eq!(res.reply_markdown.as_deref(), Some("Yes"));
+        assert_eq!(res.selected_choice.as_deref(), Some("Yes"));
         Ok(())
     }
 }

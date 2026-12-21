@@ -12,11 +12,13 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-nitpick-diffopt = { path = "../../crates/nitpick-diffopt" }
 nitpick-proto = { workspace = true }
 nitpick-lsp = { path = "../../crates/nitpick-lsp" }
 nitpick-mcp = { path = "../../crates/nitpick-mcp" }
 axum = { workspace = true }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tempfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

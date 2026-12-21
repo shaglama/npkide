@@ -6,14 +6,32 @@ use nitpick_proto::domain::{
     ChatRole, DiffHunkInput, McpChatPostMessageRequest, McpChatProposeDiffRequest,
     ShadowWorkspaceSnapshot, StreamChunkMeta,
 };
+use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
     BorrowModelPort, ChatStorePort, CompilerOraclePort, DocsIndexPort, FailsafeGraphPort,
-    LimitRulePort, SyntaxEnginePort, WorkbenchBridgePort, WorkspaceManifestPort,
+    LimitRulePort, SyntaxEnginePort, WorkbenchBridgePort, WorkspaceManifestPort, Z3VerifierPort,
 };
 use serde_json::{json, Value};
 
 use crate::catalog::{prompt_spec, resource_spec, tool_spec};
 use crate::transport::AppState;
+
+async fn pane_snapshot(state: &AppState, name: &str) -> Result<Value, (i32, String)> {
+    let snapshot = state
+        .wb
+        .get_pane_snapshot(name)
+        .await
+        .map_err(|e| (-32000, e.to_string()))?;
+    if name == "z3" {
+        if let Some(job) = snapshot["proofJobId"].as_str() {
+            return Ok(match state.z3.query_status(job).await {
+                Ok(report) => json!(report),
+                Err(e) => json!({ "pane": "z3", "status": "unavailable", "error": e.to_string() }),
+            });
+        }
+    }
+    Ok(snapshot)
+}
 
 pub fn list_tools_payload() -> Value {
     let tools: Vec<Value> = ALL_MCP_TOOLS
@@ -87,19 +105,16 @@ pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value, (i32, S
             }))
         }
         "nitpick://workspace/obligations" => {
-            let status = state
-                .wb
-                .get_pane_snapshot("z3")
-                .await
-                .map_err(|e| (-32000, e.to_string()))?;
+            let status = pane_snapshot(state, "z3").await?;
             Ok(json!({
                 "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&status).unwrap_or_default() }]
             }))
         }
         "nitpick://chat/active-thread" => {
+            let context = state.wb.get_context().await.map_err(chat_error)?;
             let msgs = state
                 .chat
-                .read_thread(None, 0, 50)
+                .read_latest(context.active_thread_id.as_deref().unwrap_or("default"), 50)
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(json!({
@@ -235,6 +250,27 @@ async fn run_check(state: &AppState, args: &Value, action: &str) -> Result<Value
     Ok(status)
 }
 
+// A malformed thread id must not redirect the sender into the default thread.
+fn chat_thread(args: &Value) -> Result<Option<&str>, (i32, String)> {
+    args.get("threadId")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|tid| !tid.trim().is_empty())
+                .ok_or((-32602, "threadId must be a nonempty string".to_owned()))
+        })
+        .transpose()
+}
+
+fn chat_error(err: NitpickProtoError) -> (i32, String) {
+    let code = if matches!(err, NitpickProtoError::InvalidChatRequest { .. }) {
+        -32602
+    } else {
+        -32000
+    };
+    (code, err.to_string())
+}
+
 pub async fn dispatch_tool_call(
     state: &AppState,
     name: &str,
@@ -243,20 +279,13 @@ pub async fn dispatch_tool_call(
     let payload = match name {
         "ide.chat.list_threads" => {
             let threads = state
-                .chat
-                .list_threads()
-                .map_err(|e| (-32000, e.to_string()))?;
-            // The workbench shows the `default` thread; there is no other
-            // notion of an active thread, so do not invent one from sort order.
-            let active = if threads.is_empty() || threads.iter().any(|t| t == "default") {
-                json!("default")
-            } else {
-                Value::Null
-            };
-            json!({ "activeThreadId": active, "threads": threads })
+                .chat_threads(&state.wb.list_proposals())
+                .map_err(chat_error)?;
+            let context = state.wb.get_context().await.map_err(chat_error)?;
+            json!({ "activeThreadId": context.active_thread_id, "threads": threads })
         }
         "ide.chat.read_thread" => {
-            let tid = args.get("threadId").and_then(Value::as_str);
+            let tid = chat_thread(args)?;
             let after = args.get("afterSeq").and_then(Value::as_u64).unwrap_or(0);
             // Clamped before the store casts to SQLite's signed LIMIT, where
             // a huge u64 became -1 (unlimited) and returned the whole thread.
@@ -274,15 +303,17 @@ pub async fn dispatch_tool_call(
             json!({ "threadId": tid.unwrap_or("default"), "latestSeq": latest, "messages": msgs })
         }
         "ide.chat.post_message" => {
-            let role = match args.get("role").and_then(Value::as_str) {
-                Some("auditor") => Some(ChatRole::Auditor),
-                Some("system") => Some(ChatRole::System),
-                _ => Some(ChatRole::Assistant),
+            let role = match args.get("role").map(Value::as_str) {
+                Some(Some("auditor")) => ChatRole::Auditor,
+                Some(Some("system")) => ChatRole::System,
+                Some(Some("assistant")) | None => ChatRole::Assistant,
+                _ => return Err((-32602, "invalid chat role".to_owned())),
             };
-            let stream = args.get("stream").map(|s| StreamChunkMeta {
-                chunk_index: s.get("chunkIndex").and_then(Value::as_u64).unwrap_or(0) as u32,
-                is_final: s.get("final").and_then(Value::as_bool).unwrap_or(true),
-            });
+            let stream = args
+                .get("stream")
+                .map(|s| serde_json::from_value::<StreamChunkMeta>(s.clone()))
+                .transpose()
+                .map_err(|e| (-32602, format!("invalid stream: {e}")))?;
             let markdown = args
                 .get("markdown")
                 .and_then(Value::as_str)
@@ -291,16 +322,13 @@ pub async fn dispatch_tool_call(
                 return Err((-32602, "`markdown` must not be empty".to_owned()));
             }
             let req = McpChatPostMessageRequest {
-                thread_id: args
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                thread_id: chat_thread(args)?.map(str::to_owned),
                 agent_badge: args
                     .get("agentBadge")
                     .and_then(Value::as_str)
                     .unwrap_or("External Agent")
                     .to_owned(),
-                role,
+                role: Some(role),
                 markdown: markdown.to_owned(),
                 correlation_id: args
                     .get("correlationId")
@@ -309,48 +337,67 @@ pub async fn dispatch_tool_call(
                     .to_owned(),
                 stream,
             };
-            let msg = state
-                .chat
-                .post_message(&req)
-                .await
-                .map_err(|e| (-32000, e.to_string()))?;
+            let msg = state.chat.post_message(&req).await.map_err(chat_error)?;
             serde_json::to_value(msg).unwrap_or_default()
         }
         "ide.chat.await_user_reply" => {
-            let tid = args.get("threadId").and_then(Value::as_str);
-            let prompt = args
-                .get("promptMarkdown")
-                .and_then(Value::as_str)
-                .unwrap_or("Awaiting reply");
-            let choices: Vec<String> = args
-                .get("quickChoices")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let timeout_sec = args
-                .get("timeoutSec")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 600) as u32;
-            let resp = state
-                .chat
-                .await_user_reply(tid, prompt, &choices, timeout_sec)
+            let tid = chat_thread(args)?;
+            let root = state.wb.workspace_root().display().to_string();
+            let cfg = state
+                .manifest
+                .load_ide_config(&root)
                 .await
-                .map_err(|e| (-32000, e.to_string()))?;
+                .map_err(chat_error)?;
+            let max_wait = u64::from(cfg.mcp_server.await_reply_max_sec);
+            let timeout_sec = match args.get("timeoutSec") {
+                Some(value) => value
+                    .as_u64()
+                    .ok_or((
+                        -32602,
+                        "timeoutSec must be a nonnegative integer".to_owned(),
+                    ))?
+                    .min(max_wait),
+                None => max_wait,
+            } as u32;
+            let resp = if let Some(request_state) = args.get("requestState") {
+                let saved = request_state
+                    .as_str()
+                    .ok_or((-32602, "invalid requestState".to_owned()))?;
+                state.chat.resume_user_reply(tid, saved, timeout_sec).await
+            } else {
+                let prompt = args
+                    .get("promptMarkdown")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or((
+                        -32602,
+                        "a promptMarkdown or requestState is required".to_owned(),
+                    ))?;
+                let choices = args
+                    .get("quickChoices")
+                    .map(|values| serde_json::from_value::<Vec<String>>(values.clone()))
+                    .transpose()
+                    .map_err(|e| (-32602, format!("invalid quickChoices: {e}")))?
+                    .unwrap_or_default();
+                if choices.iter().any(|c| c.trim().is_empty()) {
+                    return Err((
+                        -32602,
+                        "quickChoices cannot contain empty answers".to_owned(),
+                    ));
+                }
+                state
+                    .chat
+                    .await_user_reply(tid, prompt, &choices, timeout_sec)
+                    .await
+            }
+            .map_err(chat_error)?;
             serde_json::to_value(resp).unwrap_or_default()
         }
         "ide.chat.propose_diff" => {
             let hunks: Vec<DiffHunkInput> = serde_json::from_value(args["hunks"].clone())
                 .map_err(|e| (-32602, format!("invalid diff proposal: {e}")))?;
             let req = McpChatProposeDiffRequest {
-                thread_id: args
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                thread_id: chat_thread(args)?.map(str::to_owned),
                 agent_badge: args
                     .get("agentBadge")
                     .and_then(Value::as_str)
@@ -452,11 +499,7 @@ pub async fn dispatch_tool_call(
                 .get("pane")
                 .and_then(Value::as_str)
                 .unwrap_or("failsafe");
-            state
-                .wb
-                .get_pane_snapshot(pane)
-                .await
-                .map_err(|e| (-32000, e.to_string()))?
+            pane_snapshot(state, pane).await?
         }
         "nitpick.graph.failsafe" => {
             let entry = args
@@ -587,7 +630,54 @@ pub async fn dispatch_tool_call(
 
 #[cfg(test)]
 mod tests {
-    use super::percent_decode;
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_chat_arguments_do_not_post_or_fall_back_to_default(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::build(dir.path().into(), "test".into(), None)?;
+        for args in [
+            json!({"threadId": false, "markdown":"wrong thread"}),
+            json!({"role":"user", "markdown":"wrong role"}),
+            json!({"markdown":"missing key", "stream":{"chunkIndex":0,"final":false}}),
+            json!({"markdown":"overflow", "correlationId":"key", "stream":{"chunkIndex":4294967296_u64,"final":true}}),
+        ] {
+            let result = dispatch_tool_call(&state, "ide.chat.post_message", &args).await;
+            assert!(matches!(result, Err((-32602, _))), "{result:?}");
+        }
+        let args = json!({"promptMarkdown":"Bad?", "quickChoices":["Yes",1], "timeoutSec":0});
+        let result = dispatch_tool_call(&state, "ide.chat.await_user_reply", &args).await;
+        assert!(matches!(result, Err((-32602, _))));
+        assert!(state.chat.read_latest("default", 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_thread_resource_uses_latest_messages_of_selected_thread(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::build(dir.path().into(), "test".into(), None)?;
+        state.wb.report_view(nitpick_wb_ipc::ViewReport {
+            active_thread_id: Some("review".into()),
+            ..Default::default()
+        });
+        for n in 0..51 {
+            state.chat.submit_user_reply("review", &n.to_string())?;
+        }
+        let payload = read_resource(&state, "nitpick://chat/active-thread")
+            .await
+            .map_err(|(_, s)| s)?;
+        let records: Vec<Value> = serde_json::from_str(
+            payload["contents"][0]["text"]
+                .as_str()
+                .ok_or("missing chat")?,
+        )?;
+        assert_eq!(records.len(), 50);
+        assert_eq!(records[0]["markdown"], "1");
+        assert_eq!(records[49]["markdown"], "50");
+        Ok(())
+    }
 
     #[test]
     fn resource_slugs_are_percent_decoded() {

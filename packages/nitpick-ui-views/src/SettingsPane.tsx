@@ -14,6 +14,8 @@ export interface SettingsPaneProps {
 }
 
 export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProps) {
+  const mcp = config.mcp_server;
+  const access = !mcp.enabled ? "Disabled" : mcp.transport === "uds_only" ? "Unix socket only" : "Unix socket and loopback HTTP";
   return (
     <div className="npk-pane">
       <div className="npk-pane-header">
@@ -50,12 +52,20 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
               <td className="npk-mono">{String(config.toolchain.extra_picky_no_wildx)}</td>
             </tr>
             <tr>
-              <td>Analysis and verification</td>
-              <td className="npk-mono">{config.verify.trigger}</td>
+              <td>Workbench verification</td>
+              <td>Manual · Verify Z3</td>
             </tr>
             <tr>
-              <td>Tier-1 Z3 rlimit</td>
-              <td className="npk-mono">{config.verify.tier1_rlimit.toLocaleString()}</td>
+              <td>Tier 1 · Z3 limit / timeout per batch</td>
+              <td className="npk-mono">{config.verify.tier1_rlimit.toLocaleString()} / {config.verify.tier1_timeout_ms / 1000} s</td>
+            </tr>
+            <tr>
+              <td>Tier 2 · Z3 limit / timeout per batch</td>
+              <td className="npk-mono">{config.verify.tier2_rlimit.toLocaleString()} / {config.verify.tier2_timeout_ms / 1000} s</td>
+            </tr>
+            <tr>
+              <td>MCP access at startup</td>
+              <td>{access}</td>
             </tr>
             <tr>
               <td>MCP diff approval</td>
@@ -81,7 +91,7 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
                     </span>
                   </td>
                   <td className="npk-mono npk-sub">
-                    {info.ok ? info.path : (info.detail ?? info.path)}
+                    {info.ok ? (info.path ?? info.detail) : (info.detail ?? info.path)}
                   </td>
                 </tr>
               ))}
@@ -90,13 +100,13 @@ export function SettingsPane({ config, doctor, onPatchConfig }: SettingsPaneProp
         </div>
       ) : null}
 
-      <div className="npk-section">
+      {mcp.enabled && <div className="npk-section">
         <div className="npk-section-label">Connect an MCP client over stdio</div>
         <p>Use the absolute path to the workspace open in Anvil.</p>
         <code className="npk-code-block">
           nitpick-mcp-stdio --workspace /absolute/path/to/project
         </code>
-      </div>
+      </div>}
     </div>
   );
 }

@@ -31,16 +31,48 @@ fn print_client_config(client: &str) {
     println!("{cmd}");
 }
 
-async fn forward_post(endpoint: &str, token: &str, body: &str) -> Result<(u16, String), String> {
-    let host_port = endpoint
+async fn forward_post(session: &Value, token: &str, body: &str) -> Result<(u16, String), String> {
+    if let Some(socket) = session.get("unixSocket").and_then(Value::as_str) {
+        let path = std::path::Path::new(socket);
+        let dir = path.parent().ok_or("missing socket directory")?;
+        if dir.parent() != Some(nitpick_mcp::auth::runtime_dir().as_path())
+            || dir.is_symlink()
+            || path.is_symlink()
+            || !path.ends_with("mcp.sock")
+            || !dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("s-"))
+        {
+            return Err("invalid MCP socket location".to_owned());
+        }
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(|e| format!("failed to connect to MCP socket: {e}"))?;
+        return post_to(stream, "localhost", token, body).await;
+    }
+    // Older daemon sessions publish only a loopback HTTP endpoint.
+    let host_port = session
+        .get("httpEndpoint")
+        .and_then(Value::as_str)
+        .ok_or("missing MCP endpoint")?
         .strip_prefix("http://")
         .and_then(|url| url.strip_suffix("/mcp"))
         .and_then(|addr| addr.parse::<SocketAddr>().ok())
         .filter(|addr| addr.ip().is_loopback())
         .ok_or("expected a loopback HTTP MCP endpoint")?;
-    let mut stream = TcpStream::connect(host_port)
+    let stream = TcpStream::connect(host_port)
         .await
         .map_err(|e| format!("failed to connect to {host_port}: {e}"))?;
+    post_to(stream, &host_port.to_string(), token, body).await
+}
+
+async fn post_to(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    host_port: &str,
+    token: &str,
+    body: &str,
+) -> Result<(u16, String), String> {
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nMCP-Protocol-Version: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         nitpick_proto::constants::MCP_VERSION_2026_07_28,
@@ -128,10 +160,6 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let Some(endpoint) = session.get("httpEndpoint").and_then(Value::as_str) else {
-        eprintln!("nitpick-mcp-stdio: missing httpEndpoint");
-        return ExitCode::FAILURE;
-    };
     let Some(token_file) = session.get("bearerTokenFile").and_then(Value::as_str) else {
         eprintln!("nitpick-mcp-stdio: missing bearerTokenFile");
         return ExitCode::FAILURE;
@@ -181,7 +209,7 @@ async fn main() -> ExitCode {
             })
             .to_string()
         };
-        let reply = match forward_post(endpoint, &token, &line).await {
+        let reply = match forward_post(&session, &token, &line).await {
             Ok((200, body)) if !body.trim().is_empty() => body,
             Ok((200, _)) => rpc_error("empty response from nitpickd".to_owned()),
             Ok((status, body)) => {

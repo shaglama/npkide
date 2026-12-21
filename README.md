@@ -2,18 +2,20 @@
 
 Anvil is a local editor for the [Nitpick programming language](https://github.com/alternative-intelligence-cp/nitpick). Write a `.npk` program, inspect the errors that can reach its `failsafe` handler, and check compiler-generated obligations with Z3. The same Rust daemon, `nitpickd`, serves the browser workbench and provides a language server for VS Code and Neovim.
 
-[Download 0.0.6](https://github.com/shaglama/npkide/releases/tag/0.0.6) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.0.6](meta/0.0.6.md)
+[Download 0.0.7](https://github.com/shaglama/npkide/releases/tag/0.0.7) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.0.7](meta/0.0.7.md)
 
 ![Anvil showing hello.npk, the compiler diagnostics panel and the reachable failsafe errors](docs/anvil.png)
 
 ## Quick start on Linux
 
-The prebuilt archive targets **Linux x86-64 with glibc 2.39 or newer**. Download the [Linux archive](https://github.com/shaglama/npkide/releases/download/0.0.6/npkide-0.0.6-linux-x86_64.tar.gz) and [SHA-256 checksums](https://github.com/shaglama/npkide/releases/download/0.0.6/SHA256SUMS.txt) into the same directory. Run these commands there.
+If the 0.0.7 downloads are not yet published, [build this checkout](#build-from-source) or use the [latest published release](https://github.com/shaglama/npkide/releases/latest) with its own instructions.
+
+The prebuilt archive targets **Linux x86-64 with glibc 2.39 or newer**. Download the [Linux archive](https://github.com/shaglama/npkide/releases/download/0.0.7/npkide-0.0.7-linux-x86_64.tar.gz) and [SHA-256 checksums](https://github.com/shaglama/npkide/releases/download/0.0.7/SHA256SUMS.txt) into the same directory. Run these commands there.
 
 ```sh
-grep '  npkide-0.0.6-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum --check -
-tar -xzf npkide-0.0.6-linux-x86_64.tar.gz
-cd npkide-0.0.6-linux-x86_64
+grep '  npkide-0.0.7-linux-x86_64.tar.gz$' SHA256SUMS.txt | sha256sum --check -
+tar -xzf npkide-0.0.7-linux-x86_64.tar.gz
+cd npkide-0.0.7-linux-x86_64
 mkdir -p demo
 cp share/nitpick-ide/onboarding/lesson_01.npk demo/
 ./bin/anvil --workspace "$PWD/demo" --port 4317
@@ -21,7 +23,7 @@ cp share/nitpick-ide/onboarding/lesson_01.npk demo/
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317). The first lesson shows how to handle an error returned by a function. With `npkc` installed, click **Analyze** and look for `lesson_01.EBadInput` in **Failsafe**. Use **Docs** to search for `D-179`, then **Read whole section** to read it with its subsections, or load another example. Stop the daemon with Ctrl+C, which also removes its endpoint and token files. If the port is busy, use `--port 0` and open the address printed in the terminal.
 
-**Use a trusted local workspace.** Anvil binds to IPv4 loopback. The workbench API can write files and run native code, so every call needs a per-start token that only the page Anvil serves carries. A website open in your browser and a connected MCP agent therefore cannot write files or approve diffs; an MCP client approving its own proposal is refused. Other software running on this computer can still fetch that page and read the token, so keep the port private and avoid running Anvil on an untrusted shared host. The compiler and programs run with your account's permissions.
+**Use a trusted local workspace.** Anvil listens on IPv4 loopback. Its browser page carries a per-start workbench token for saving, approving diffs and running code. An MCP bearer alone cannot authorize these operations. Local software that can fetch the page can also read the workbench token. Keep the port private, review your client's own permissions and avoid untrusted shared hosts. Compilers and native programs run with your account's permissions.
 
 ### Toolchain
 
@@ -32,7 +34,8 @@ The archive includes the UI, daemon, formatter, MCP bridge, debugger helpers, gr
 | **Analyze** | `npkc` on `PATH` or an absolute executable path in `NPKC` |
 | **Verify Z3** | `npkc` and `z3` on `PATH` or the solver path in `Z3` |
 | **-O0/-O2** | `npkc`, `npkrt.o` beside the compiler or at `NPKRT_O`, and LLVM 20 tools `llc`, `opt` and `ld.lld` on `PATH` |
-| LLDB discovery | `lldb-dap-20` or `lldb-dap` |
+| **Trace first trap** | `npkc`, `npkrt.o`, LLVM 20 `llc` and `ld.lld`, plus `lldb-20` or `lldb` with permission to launch a process |
+| LLDB adapter discovery | `lldb-dap-20` or `lldb-dap` |
 
 Run `./bin/nitpickd --doctor` to check the host, or add `--json` for a machine-readable report. The exit status covers the compiler, runtime object and LLVM tools. An `llc` or `opt` older than LLVM 20 is found but reported as not usable, since it cannot be relied on to read the compiler's IR. Check the individual Z3 result before verifying. The probes for IKOS, Ollama, the package builder and LLDB are optional.
 
@@ -51,14 +54,40 @@ Z3 4.16 is the tested solver. Older solvers that do not know the `lp.dio` option
 
 ## Working in Anvil
 
-- **Edit and save.** Switch between `.npk`, `.toml` and `.md` files without losing drafts. Ctrl/Cmd+S saves. Ctrl/Cmd+Shift+S saves a copy under a new name. If a file changed on disk, use **Save as** to preserve your draft or **Reload** to read the disk version. When renaming a Nitpick file, update its `mod:` declaration to match the new filename.
-- **Inspect a program.** **Analyze** checks the active buffer in a temporary workspace. Save changes in other modules first. Click a diagnostic to jump to its source. A diagnostic in another workspace file, including one in a subfolder, opens that file at the reported line. Formatting and suggested edits are undoable; Shift+Alt+F formats in the editor and Ctrl+. offers the same fixes there. The **Borrows** pane follows the function around the cursor, and the file list picks up files created outside Anvil. Review generated `failsafe` branches and choose appropriate exit codes before saving.
-- **Verify obligations.** **Verify Z3** runs the compiler and solver on demand. Review open obligations separately from discharged ones. The results apply to the current input and solver limits. Editing or switching files clears previous results.
-- **Compare builds.** Save first. After confirmation, Anvil builds and executes the program at `-O0` and `-O2`, then compares output and exit status and displays an LLVM IR diff. The pane says which of the two differ and shows what each run wrote to standard error. A signal death is shown as a negative signal number. When a run ends in a `failsafe` arm, the pane names the error that arm handles, such as `lesson_01.EBadInput`. It reads this from the source by exit status, so it names an arm only when nothing else in the program exits with the same status. Both runs can have side effects.
-- **Search the docs.** Select **Read whole section** in **Docs** to open the full text and its subsections. Hover in VS Code or Neovim shows a short excerpt.
-- **Review proposals.** Connect an external client using the [MCP walkthrough](packaging/onboarding/06_inverted_mcp_harness.md). **Chat & Diffs** shows the default thread with the time of each message and lets you review proposed edits. A connected client can ask which file and line you are looking at, and can point the editor at a location. Anvil does not generate replies itself.
+- **Edit and save.** Switch between `.npk`, `.toml` and `.md` files without losing drafts. Ctrl/Cmd+S saves and Ctrl/Cmd+Shift+S saves a copy. If the disk version changed, choose **Save as** to keep a copy or **Reload** to take the disk version. Use **Discard draft** to drop a never-saved scratch file after confirmation. For a Nitpick file, match its `mod:` declaration to its filename.
+- **Inspect a program.** **Analyze** checks the active file together with every unsaved Nitpick module in this window. The compiler sees a temporary copy. The drafts stay off disk in your project and out of the MCP buffer store. Click a diagnostic to open the affected file at the reported line, or use its **Docs** button to look up the error code. Shift+Alt+F formats the file and Ctrl+. shows fixes. Both can be undone.
+- **Review errors and borrows.** The **Borrows** pane follows the function around the cursor. **Failsafe** shows reachable errors and can generate missing branches. Review the exit codes before saving. If compilation stops before it can determine reachability, fix the diagnostics and rerun **Analyze**.
+- **Verify obligations.** **Verify Z3** compiles first, then shows solver progress. Filter by kind or state. **Unresolved** includes open, over-budget and unencoded obligations as well as pending work. The compiler handles **Checker** rows itself. **Unencoded** means there was no solver query. **Cancel verification** stops a pending or running solver job. **Run tier 2** repeats the checks with the second budget. Editing or switching files clears results.
+- **Compare builds.** Save all Nitpick drafts first. After confirmation, **-O0/-O2** runs the program twice and compares exit status, stdout, stderr and LLVM IR. A negative exit status denotes a signal. A unique literal exit code can identify a named `failsafe` arm or the `(*)` catch-all. Both runs can have side effects.
+- **Trace a trap.** Load **Trace a division trap (LLDB)** from **Docs**, save it as `trapdemo.npk`, then choose **Traps & Bases → Trace first trap**. Confirm to run the saved program without arguments. Select a frame to jump to its declaration in the entry file. As with build comparison, save all Nitpick drafts first. Anvil checks the saved entry file against the editor revision before running it. See [npkdb](#npkdb) for a command-line example.
+- **Search offline.** Search for a decision such as `D-179` or an exact error code. Choose **Read whole section** to see the text and all subsections. The bundled reference contains 1,564 sections and four examples.
+- **Review proposals.** Connect an external client using the [MCP walkthrough](packaging/onboarding/06_inverted_mcp_harness.md). In **Chat & Diffs**, switch threads, follow streamed messages, answer a question with a quick choice and approve or reject edits. A client can ask which file and line you're viewing or reveal a location. Anvil does not generate replies itself.
 
-Drafts live in the current window. Save before closing. The selected theme and layout are remembered in this browser; **Reset layout** restores the selected arrangement without discarding drafts. The workspace profile is stored in `.nitpick/ide.toml`, with optional user defaults in `$XDG_CONFIG_HOME/nitpick-ide/config.toml` (normally `~/.config/nitpick-ide/config.toml`). Keep `.nitpick/state/` and `.nitpick/mcp-endpoint.json` out of version control.
+Drafts live in this window. Save before closing. The browser remembers your theme and layout. **Reset layout** restores the selected arrangement and keeps drafts. Keep `.nitpick/state/` and `.nitpick/mcp-endpoint.json` out of version control.
+
+### Configure a workspace
+
+Use **Settings** for profile presets and the effective verification budgets. Profiles are `learner`, `standard`, `formal-strict` and `compiler-hacker`. The workspace file is `.nitpick/ide.toml`. It can override user defaults, subject to the executable and MCP restrictions below. These are the standard defaults.
+
+```toml
+profile = "standard"
+
+[verify]
+tier1_rlimit = 2000000
+tier1_timeout_ms = 5000
+tier2_rlimit = 20000000
+tier2_timeout_ms = 30000
+
+[mcp_server]
+enabled = true
+transport = "uds_and_loopback_http"
+require_diff_approval = true
+await_reply_max_sec = 50
+```
+
+The solver limits apply per batch. In this release the workbench runs verification manually even when a profile sets `verify.trigger`. Invalid profile names, triggers, budgets and transports produce errors. Only the user settings file can specify tool paths.
+
+Restart the daemon after changing MCP access. Set `enabled = false` to run Anvil without an MCP endpoint, or `transport = "uds_only"` for MCP over a Unix socket only. In socket-only mode the browser still uses loopback HTTP for Anvil, while `nitpickd --mcp` needs no TCP listener. A workspace cannot re-enable MCP or add HTTP access if your user settings prohibit it. Approval is mandatory. The limit for waiting on a reply is configurable from 5 to 55 seconds.
 
 ## Editor integrations
 
@@ -73,22 +102,23 @@ Both integrations start `nitpickd --lsp` over stdio. Make the extracted `bin` di
 | Formatting | The same formatter as `npkfmt`, with the project's formatter settings. |
 | Lexical diagnostics | Immediate, including unterminated literals, with quick fixes for unsupported numeric prefixes, compound `Result` guards, `?!` precedence and discarded call results. Every quick fix is tested by applying it. |
 | Document symbols | The outline of the current file. |
+| Workspace symbols | Search declarations across the project, including open drafts, with Ctrl+T in VS Code or `:lua vim.lsp.buf.workspace_symbol("name")` in Neovim. Search ignores case and returns up to 250 matches. |
 
-Compiler diagnostics need a folder: a single loose file, or a folder that is `/` or your home directory, gets the other features only. They refresh on open and on save, never while you type. **Inspect Failsafe Source** uses the compiler's latest finished run for the file; before one exists it says so instead of reporting full coverage. Use Anvil for Z3 verification and build comparison.
+Compiler diagnostics need a project folder. A loose file, `/` or your home directory gets only the editor features that work without a project. The compiler runs on open and save and respects `toolchain.extra_picky_no_wildx`. Symbol lookup reuses a project index, refreshed on save, on watched changes or at the next lookup after one second. **Inspect Failsafe Source** uses the compiler's latest finished run for the file; before one exists it says so instead of reporting full coverage. Use Anvil for Z3 verification and build comparison.
 
 ### VS Code
 
-Install the [VSIX](https://github.com/shaglama/npkide/releases/download/0.0.6/nitpick-vscode-0.0.6.vsix) in VS Code 1.90 or later.
+Install the [VSIX](https://github.com/shaglama/npkide/releases/download/0.0.7/nitpick-vscode-0.0.7.vsix) in VS Code 1.90 or later.
 
 ```sh
-code --install-extension nitpick-vscode-0.0.6.vsix
+code --install-extension nitpick-vscode-0.0.7.vsix
 ```
 
 Set `nitpick.serverPath` if needed, open a `.npk` file and try **Nitpick: Inspect Failsafe Source** from the command palette. Set `nitpick.compilerDiagnostics` to `false` to keep the compiler out of the editor. If the server cannot start, the extension says so and offers the setting. **Nitpick: Restart Language Server** picks up a new path without reloading the window. See the [extension guide](packages/nitpick-vscode/README.md).
 
 ### Neovim
 
-Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.0.6/neovim-nitpick-0.0.6.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/`. In Neovim 0.10 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe` or `:NitpickFormat`. To override the default command, add this to `init.lua`.
+Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.0.7/neovim-nitpick-0.0.7.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/`. In Neovim 0.10 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe` or `:NitpickFormat`. To override the default command, add this to `init.lua`.
 
 ```lua
 require("nitpick").setup({
@@ -109,15 +139,21 @@ The formatter tidies and does not rewrite. It fixes indentation, the spacing aro
 
 `npkdb --trap program.npk` builds the program without optimisation, runs it under LLDB and prints the chain of Nitpick functions at the first trap, innermost first. Add `--json` for a machine-readable report and pass the program's own arguments after `--`.
 
-```text
-$ npkdb --trap demo/trap.npk
-demo/trap.npk trapped. The call chain, innermost first:
-  third   demo/trap.npk:5
-  second  demo/trap.npk:9
-  main    demo/trap.npk:14
+Try the included example from the extracted archive.
+
+```sh
+cp share/nitpick-ide/onboarding/trapdemo.npk demo/
+./bin/npkdb --trap demo/trapdemo.npk
 ```
 
-The compiler emits no debug information yet, so each line is where the function is declared, not the statement that trapped. The command runs the program, so use it on code you trust. It needs `npkc`, `npkrt.o`, `llc`, `ld.lld` and `lldb`.
+```text
+demo/trapdemo.npk trapped. The call chain, innermost first:
+  third   demo/trapdemo.npk:3
+  second  demo/trapdemo.npk:7
+  main    demo/trapdemo.npk:12
+```
+
+With no arguments the divisor is zero. Run `./bin/npkdb --trap demo/trapdemo.npk -- one` to see a normal exit with status 101. Frame lines point to function declarations because the compiler does not yet emit statement locations. Tracing executes the code noninteractively and needs `npkc`, `npkrt.o`, `llc`, `ld.lld` and `lldb-20` or `lldb`.
 
 `npkdb` also offers `--check-lldb-dap`, `--map-ir file.ll` and `--format-value 0x05 tryte`. The archive includes an LLDB Python formatter in `share/nitpick-ide/lldb/`. Stepping through source lines and setting breakpoints in an editor wait on debug information from the compiler.
 
@@ -150,7 +186,15 @@ python3 tests/e2e/stdio.py
 npm run test:browser
 ```
 
-With Neovim installed, run `nvim --headless -u NONE -i NONE -n -l tests/e2e/neovim.lua`. The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. The live tests exercise implemented operations. `npm test` includes a check that runs the editor's Nitpick grammar through Monaco's own tokenizer. Tests that need `npkc`, Z3, LLVM or LLDB skip themselves when the tool is missing, and `run_e2e.py` prints each group of checks it skipped. Run `nitpickd --doctor` first to know what a green run covered.
+The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. `npm test` also runs Monaco's Nitpick tokenizer. Run `nitpickd --doctor` to check available tools. The API suite reports skipped compiler, solver and native checks. Browser verification needs `npkc` and Z3 and skips the trace when its optional tools are missing.
+
+To exercise installed editors and the optional desktop shell, run the following on Linux. The last two commands use a virtual display. Set `CODE_BIN` or `ELECTRON_BIN` if those programs are outside `PATH`.
+
+```sh
+nvim --headless -u NONE -i NONE -n -l tests/e2e/neovim.lua
+xvfb-run -a python3 -B tests/e2e/vscode.py
+xvfb-run -a node tests/e2e/electron.mjs
+```
 
 ### Package a release
 
@@ -159,7 +203,7 @@ Build the UI and extension with `npm run build`, then run the following on Linux
 ```sh
 cargo build --locked --workspace --release
 python3 scripts/package_release.py
-(cd release/v0.0.6 && sha256sum --check SHA256SUMS.txt)
+(cd release/v0.0.7 && sha256sum --check SHA256SUMS.txt)
 ```
 
 To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`, or pass their paths with `--docs` and `--nitpick`. The bundle keeps every section whole and records the commit of each checkout. Rebuild the Rust binaries after changing the bundle.

@@ -1,0 +1,32 @@
+mod:trapdemo;
+
+func:third = int32(int32:d) {
+    pass 100i32 / d;
+};
+
+func:second = int32(int32:d) {
+    int32:r = relay third(d);
+    pass r + 1i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:zero = (argv.len =>! int32) - 1i32;
+    int32:r = second(zero) ?| 0i32;
+    exit r;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable)    { exit 95i32; },
+        (HeapOom)        { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; },
+        (WildLeak)       { exit 96i32; },
+        (StackExhausted) { exit 97i32; },
+        (MachineFault)   { exit 98i32; },
+        (IntOverflow)    { exit 93i32; },
+        (DivByZero)      { exit 8i32; },
+        (DivOverflow)    { exit 9i32; },
+        (*)              { exit 99i32; }
+    }
+    exit 99i32;
+};

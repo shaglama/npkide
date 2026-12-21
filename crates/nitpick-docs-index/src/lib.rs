@@ -207,53 +207,28 @@ impl OfflineDocsIndex {
         Ok(self.query_fts(token, 1)?.pop())
     }
 
-    /// The section whose stored `error_codes` list contains this exact code,
-    /// rather than the best full-text hit for it (which may only mention the
-    /// code in passing). The bundle is small, so a scan is fine.
-    fn query_exact_error_code(&self, error_code: &str) -> ProtoResult<Option<DocCard>> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "docs index mutex poisoned".to_owned(),
-            })?;
-        let mut stmt = guard
-            .prepare(
-                "SELECT title, source_kind, rel_path, markdown, decisions, rowid
-                 FROM docs_fts
-                 WHERE ' ' || error_codes || ' ' LIKE '% ' || ?1 || ' %'
-                 LIMIT 1",
-            )
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("error-code lookup error: {e}"),
-            })?;
-        let found = stmt
-            .query_row(params![error_code], |row| {
-                let title: String = row.get(0)?;
-                let source_kind: String = row.get(1)?;
-                let rel_path: String = row.get(2)?;
-                let markdown: String = row.get(3)?;
-                let decisions_raw: String = row.get(4)?;
-                let (tutorial_rel_path, spec_rel_path) = if source_kind == "tutorial" {
-                    (Some(rel_path), None)
-                } else {
-                    (None, Some(rel_path))
-                };
-                Ok(DocCard {
-                    title,
-                    tutorial_rel_path,
-                    spec_rel_path,
-                    decision_ids: decisions_raw
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect(),
-                    markdown_excerpt: markdown.chars().take(600).collect(),
-                    runnable_example_id: None,
-                    section_id: u32::try_from(row.get::<_, i64>(5)? - 1).ok(),
-                })
-            })
-            .ok();
-        Ok(found)
+    fn card(&self, id: usize) -> Option<DocCard> {
+        let section = self.sections.get(id)?;
+        let tutorial = section.source_kind == "tutorial";
+        Some(DocCard {
+            title: section.title.clone(),
+            tutorial_rel_path: tutorial.then(|| section.rel_path.clone()),
+            spec_rel_path: (!tutorial).then(|| section.rel_path.clone()),
+            decision_ids: section.decisions.clone(),
+            markdown_excerpt: section.markdown.chars().take(EXCERPT_CHARS).collect(),
+            runnable_example_id: None,
+            section_id: u32::try_from(id).ok(),
+        })
+    }
+
+    fn query_exact_error_code(&self, code: &str) -> Option<DocCard> {
+        let id = self.sections.iter().position(|entry| {
+            entry
+                .error_codes
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(code))
+        })?;
+        self.card(id)
     }
 
     fn query_fts(&self, raw_query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
@@ -269,52 +244,37 @@ impl OfflineDocsIndex {
         let fts_query = sanitize_fts_query(raw_query);
         let mut stmt = guard
             .prepare(
-                "SELECT title, source_kind, rel_path, markdown, decisions, rowid
+                "SELECT rowid
                  FROM docs_fts
                  WHERE docs_fts MATCH ?1
-                 ORDER BY bm25(docs_fts)
+                 ORDER BY (substr(title, 1, length(?3) + 1) = ?3 || ' ' COLLATE NOCASE) DESC,
+                          bm25(docs_fts), rowid
                  LIMIT ?2",
             )
             .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("FTS5 prepare error: {e}"),
             })?;
         let rows = stmt
-            .query_map(params![fts_query, limit as i64], |row| {
-                let title: String = row.get(0)?;
-                let source_kind: String = row.get(1)?;
-                let rel_path: String = row.get(2)?;
-                let markdown: String = row.get(3)?;
-                let decisions_raw: String = row.get(4)?;
-                let rowid: i64 = row.get(5)?;
-                let (tutorial_rel_path, spec_rel_path) = if source_kind == "tutorial" {
-                    (Some(rel_path), None)
-                } else {
-                    (None, Some(rel_path))
-                };
-                let decision_ids = decisions_raw
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect();
-                let excerpt = markdown.chars().take(EXCERPT_CHARS).collect();
-                Ok(DocCard {
-                    title,
-                    tutorial_rel_path,
-                    spec_rel_path,
-                    decision_ids,
-                    markdown_excerpt: excerpt,
-                    runnable_example_id: None,
-                    section_id: u32::try_from(rowid.saturating_sub(1)).ok(),
-                })
-            })
+            .query_map(
+                params![
+                    fts_query,
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    raw_query.trim()
+                ],
+                |row| row.get::<_, usize>(0),
+            )
             .map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("FTS5 query error: {e}"),
             })?;
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|e| NitpickProtoError::StorageOrIo {
+            let rowid = row.map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: format!("FTS5 row decode error: {e}"),
-            })?);
+            })?;
+            if let Some(card) = rowid.checked_sub(1).and_then(|id| self.card(id)) {
+                out.push(card);
+            }
         }
         Ok(out)
     }
@@ -327,7 +287,7 @@ impl DocsIndexPort for OfflineDocsIndex {
     }
 
     async fn doc_for_error_code(&self, error_code: &str) -> ProtoResult<Option<DocCard>> {
-        if let Some(exact) = self.query_exact_error_code(error_code)? {
+        if let Some(exact) = self.query_exact_error_code(error_code) {
             return Ok(Some(exact));
         }
         let mut hits = self.query_fts(error_code, 1)?;
@@ -358,17 +318,23 @@ mod tests {
         assert!(err_doc.is_some());
         // The exact-code path (not the full-text fallback) finds it, and a
         // code no section carries does not exact-match anything.
-        assert!(idx.query_exact_error_code("NITPICK-REACH-002")?.is_some());
-        assert!(idx.query_exact_error_code("NITPICK-NOPE-999")?.is_none());
+        assert!(idx.query_exact_error_code("NITPICK-REACH-002").is_some());
+        assert!(idx.query_exact_error_code("NITPICK-NOPE-999").is_none());
 
         let d179 = idx.search_docs("D-179", 3).await?;
-        assert!(!d179.is_empty());
+        assert!(d179[0].title.starts_with("D-179 "));
+        assert!(idx.query_exact_error_code("NITPICK-%").is_none());
+        assert!(err_doc
+            .and_then(|c| c.section_id)
+            .and_then(|id| idx.section(id))
+            .is_some());
 
         let kw = idx.doc_for_token("wildx").await?;
         assert!(kw.is_some());
 
         assert!(idx.load_runnable_example("01_hello").is_some());
         assert!(idx.load_runnable_example("03_pump_ctrl").is_some());
+        assert!(idx.load_runnable_example("04_trapdemo").is_some());
         Ok(())
     }
 

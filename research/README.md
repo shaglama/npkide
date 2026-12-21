@@ -1,3 +1,5 @@
+> Historical design material. The paths, milestones and proposed capabilities below predate Anvil. See the [project README](../README.md) and [release record](../meta/0.0.7.md) for the current tools and their limits.
+
 Model: Neon
 Date: 2026-12-20
 Project: Nitpick Toolchain, Unified LSP/MCP Daemon (`nitpickd`), and Turnkey IDE (`nitpick-ide`)

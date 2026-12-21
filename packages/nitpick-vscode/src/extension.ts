@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { LanguageClient, State, TransportKind } from "vscode-languageclient/node";
 
 let client: LanguageClient | undefined;
+let sources: vscode.FileSystemWatcher;
 
 function settings() {
   const config = vscode.workspace.getConfiguration("nitpick");
@@ -20,6 +21,7 @@ async function startServer(): Promise<void> {
     {
       documentSelector: [{ scheme: "file", language: "nitpick" }],
       initializationOptions: { compilerDiagnostics },
+      synchronize: { fileEvents: sources },
     },
   );
   client = server;
@@ -62,8 +64,10 @@ function restartServer(): Promise<void> {
 
 export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel("Nitpick Failsafe");
+  sources = vscode.workspace.createFileSystemWatcher("**/*.npk");
   // Commands are registered first so they exist even when the server is missing.
   context.subscriptions.push(
+    sources,
     output,
     vscode.commands.registerCommand("nitpick.format", async () => {
       if (vscode.window.activeTextEditor?.document.languageId !== "nitpick") {

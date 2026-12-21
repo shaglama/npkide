@@ -43,3 +43,9 @@ Because `nitpickd` and `packages/nitpick-ui-views/` are decoupled behind frozen 
 Anvil uses React 19, Monaco and Dockview, built with Vite 6. The browser and optional Electron shell load the same UI over loopback HTTP from `nitpickd`. This keeps the build independent of Theia's desktop dependencies and allows testing the production UI in Chromium. The Linux archive includes a browser launcher. Electron is a separate installation.
 
 The VS Code extension ships as a VSIX with a bundled language client. Both it and the Neovim integration launch `nitpickd --lsp`. See the [release decisions](../../meta/0.0.2.md) for the limits of each interface.
+
+## 5. Shell and editor checks in 0.0.7
+
+The browser and Electron load the same production assets. The desktop launcher resolves a relative workspace and `NITPICKD_BIN` from the directory where npm was invoked. It closes the local daemon on exit. Electron stays optional and outside the Linux archive.
+
+The browser suite exercises a live daemon with Playwright. The desktop test launches Electron in a temporary profile, opens a workspace with spaces in its path and checks session cleanup. The VS Code test builds and extracts the VSIX and runs its bundled client in an isolated extension host. The Neovim test opens a Nitpick file and exercises the LSP client. See [Verify a checkout](../../README.md#verify-a-checkout) for commands.

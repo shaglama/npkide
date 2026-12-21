@@ -11,7 +11,7 @@
     }
   ],
   "entry_count": 1564,
-  "example_count": 3,
+  "example_count": 4,
   "entries": [
     {
       "source_kind": "tutorial",
@@ -19871,6 +19871,12 @@
       "title": "Pump Controller (Rules, Borrows, Z3)",
       "filename": "pump_ctrl.npk",
       "source": "mod:pump_ctrl;\n\n// Valid on struct fields because vacant value (0i32) satisfies 0 <= $ <= 100\nRules<int32>:r_duty_pct = { $ >= 0i32, $ <= 100i32 };\n\n// Parameter-only rule: excludes 0i32 (would trigger NITPICK-TYPE-077 on a struct field!)\nRules<int32>:r_nonzero_div = { $ >= 1i32, $ <= 1000i32 };\n\n// Narrower rule that mathematically implies r_duty_pct\nRules<int32>:r_cruise_pct = { $ >= 20i32, $ <= 80i32 };\n\npub struct:PumpState = {\n    limit<r_duty_pct> int32:duty;\n    int64:ticks;\n    sealed bool:armed;\n};\n\npub func:compute_step_flow = int32(\n    PumpState->:st,\n    limit<r_nonzero_div> int32:divisor\n) never fails {\n    pass ((<-st).duty / divisor);\n};\n\npub func:ramp_to_cruise = int32(\n    PumpState->:st,\n    limit<r_cruise_pct> int32:target\n) never fails {\n    (<-st).duty = target;\n    while ((<-st).ticks < 10i64) decreases (10i64 - (<-st).ticks) {\n        (<-st).ticks += 1i64;\n    }\n    pass (<-st).duty;\n};\n\nfunc:main = int32(cstring[]:_~argv) {\n    PumpState:pump = PumpState { duty: 0i32, ticks: 0i64, armed: true };\n    int32:duty = raw ramp_to_cruise($$m pump, 50i32);\n    fixed int32:flow = raw compute_step_flow($$i pump, 5i32);\n    if ((flow != 10i32) || (duty != 50i32)) { exit 2i32; }\n    exit 0i32;\n};\n\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (Unreachable, HeapOom, HeapBadRequest, WildLeak, StackExhausted, MachineFault) {\n            exit 70i32;\n        },\n        (IntOverflow, LimitViolated, DecreasesViolated, DivByZero, DivOverflow) {\n            exit 65i32;\n        },\n        (*) { exit 1i32; }\n    }\n    exit 1i32;\n};\n"
+    },
+    {
+      "id": "04_trapdemo",
+      "title": "Trace a division trap (LLDB)",
+      "filename": "trapdemo.npk",
+      "source": "mod:trapdemo;\n\nfunc:third = int32(int32:d) {\n    pass 100i32 / d;\n};\n\nfunc:second = int32(int32:d) {\n    int32:r = relay third(d);\n    pass r + 1i32;\n};\n\nfunc:main = int32(cstring[]:argv) {\n    int32:zero = (argv.len =>! int32) - 1i32;\n    int32:r = second(zero) ?| 0i32;\n    exit r;\n};\n\nfunc:failsafe = int32(Error:e) {\n    pick (e) {\n        (Unreachable)    { exit 95i32; },\n        (HeapOom)        { exit 92i32; },\n        (HeapBadRequest) { exit 91i32; },\n        (WildLeak)       { exit 96i32; },\n        (StackExhausted) { exit 97i32; },\n        (MachineFault)   { exit 98i32; },\n        (IntOverflow)    { exit 93i32; },\n        (DivByZero)      { exit 8i32; },\n        (DivOverflow)    { exit 9i32; },\n        (*)              { exit 99i32; }\n    }\n    exit 99i32;\n};\n"
     }
   ]
 }

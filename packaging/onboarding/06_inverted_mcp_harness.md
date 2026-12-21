@@ -1,6 +1,6 @@
 # Lesson 6 · Connect an MCP client
 
-Anvil can share a local Nitpick workspace with a client that supports the Model Context Protocol (MCP). The client starts a stdio bridge. The bridge discovers the running daemon for that workspace and authenticates to its loopback endpoint. The client controls which model, if any, receives the data.
+Anvil can share a local Nitpick workspace with a client that supports the Model Context Protocol (MCP). The client starts a stdio bridge. The bridge discovers the running daemon for that workspace and authenticates over its Unix socket. With an older daemon that publishes only a loopback HTTP endpoint, the bridge uses that endpoint. The client controls which model, if any, receives the data.
 
 Use a trusted project and client. An MCP client can read workspace files and request analysis. Review the client's own filesystem access separately from Anvil's proposal controls.
 
@@ -9,6 +9,8 @@ Use a trusted project and client. An MCP client can read workspace files and req
 1. Start Anvil and open **Chat & Diffs**. Keep the daemon running.
 2. In the client's stdio server configuration, set the command to the absolute path of `bin/nitpick-mcp-stdio`. Pass `--workspace` and the absolute path of the same project as two arguments.
 3. Start the client under the same user account and runtime environment as the daemon. Request `tools/list` and look for `nitpick.docs.lookup`. The bridge expects one JSON-RPC message per line.
+
+**Settings** shows which MCP transports were enabled at startup. Restart Anvil after changing `[mcp_server]`. Use `transport = "uds_only"` to disable MCP over HTTP and keep the bridge working. Use `enabled = false` to run the editor without MCP. A workspace cannot loosen these user settings.
 
 For a quick check without a client, run the following from the extracted Linux archive while the README demo is running.
 
@@ -20,7 +22,7 @@ For a quick check without a client, run the following from the extracted Linux a
 JSON
 ```
 
-Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. Restart the bridge after restarting the daemon. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so a leftover file means it was killed. Keep session files and tokens private.
+Expect an initialization reply and a documentation result. If discovery fails, check that the workspace contains `.nitpick/mcp-endpoint.json` and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. Restart the bridge after restarting the daemon. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so check for a stale session if a daemon was interrupted. Keep session files and tokens private.
 
 ## Work with the project
 
@@ -33,13 +35,40 @@ Expect an initialization reply and a documentation result. If discovery fails, c
 | `nitpick.graph.failsafe` | Supply `entryRelPath` to inspect the entry point with `npkc`. |
 | `nitpick.verify.z3` | Supply `entryRelPath` to check the compiler's proof obligations. |
 | `nitpick.build.run_gated` | Set `action` to `check`, `fmt_check` or `verify`. Set `entryRelPath` if the entry file differs from `src/main.npk`. |
-| `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to the default thread shown in Anvil. |
+| `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to `default`. Pass it explicitly for other threads, even if they are selected in the UI. |
+| `ide.chat.list_threads` | Get the thread names and `activeThreadId`. The resource `nitpick://chat/active-thread` follows the UI selection. |
+| `ide.chat.read_thread` | Supply `threadId` and optionally `afterSeq` and `limit`. Keep the returned `latestSeq` for the next poll. |
+| `ide.chat.await_user_reply` | Ask using `promptMarkdown` and optional `quickChoices` or pass `requestState` to resume. |
 | `ide.chat.propose_diff` | Supply `title`, `rationaleMarkdown` and `hunks`. Each file needs one entry with `relPath`, `expectedBaseSha256` and `unifiedDiff`. |
 | `ide.workbench.get_diff_status` | Supply the returned `proposalId` to check the decision. |
 | `nitpick.docs.lookup` | Supply `query`, or `errorCode` for one diagnostic. Each result is the start of a section and carries a `sectionId`. Pass `sectionId` to read that section whole, with its subsections. |
 
 Every tool in `tools/list` carries a description and a JSON schema for its arguments, so a client can discover the rest from there. `prompts/list` offers five ready-made workflows, such as `nitpick/discharge-z3-obligation`, each of which takes the entry file as its argument.
 
-Inspect the proposed changes in **Chat & Diffs**. Choose **Accept & Apply** or reject the proposal. If a file has changed, read it again and regenerate the proposal from the current contents. Approved files are replaced individually. A write failure during a multi-file change can leave earlier replacements in place.
+## Stream one reply and ask a question
+
+Use these as the `arguments` of two consecutive `ide.chat.post_message` calls. Each chunk carries only the new text.
+
+```json
+{"threadId":"review","correlationId":"check-1","markdown":"The compiler ","stream":{"chunkIndex":0,"final":false}}
+```
+
+```json
+{"threadId":"review","correlationId":"check-1","markdown":"finished.","stream":{"chunkIndex":1,"final":true}}
+```
+
+Open `review` in **Chat & Diffs** to see one message. Start indexes at zero and keep the role, badge and correlation ID stable. Retry the same chunk if delivery is uncertain. A stream retains its `msgId` while `seq` advances. Replace the earlier message with the same ID in that thread when polling. Ordinary messages may also use a correlation ID to deduplicate retries within a thread.
+
+Now call `ide.chat.await_user_reply` with these arguments.
+
+```json
+{"threadId":"review","promptMarkdown":"Which check should I run?","quickChoices":["Verify","Format"],"timeoutSec":0}
+```
+
+Zero polls immediately. If the response says `input_required`, keep its `requestState`. Choose a button or type a reply in Anvil. Call the same tool with `requestState` set to the saved value and `timeoutSec` set to zero to retrieve the answer. The saved state works after a daemon restart. Without an explicit timeout the daemon waits up to `mcp_server.await_reply_max_sec` seconds, normally 50. Each question takes the first subsequent user reply in its thread. Use separate threads for concurrent questions.
+
+## Review changes
+
+Inspect the proposed changes in **Chat & Diffs**. Choose **Accept & Apply** or reject the proposal. If a file has changed, read it again and regenerate the proposal from the current contents. Save or reload any drafts touched by the proposal before applying it. If a write fails partway through, Anvil attempts to restore the original files and marks the proposal as a conflict. Check the reported files before retrying.
 
 For headless use, start `nitpickd --mcp --workspace /absolute/path/to/project` instead of Anvil. This mode omits the browser workbench and its approval controls. Use Anvil for interactive review.

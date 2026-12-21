@@ -19,6 +19,8 @@ local result = clients[1]:request_sync("textDocument/documentSymbol", {
 assert(result.result[1].name == "main", "expected main in document outline")
 vim.api.nvim_buf_set_lines(0, 0, -1, false, {"mod:a;int32:x=1i32+2i32;"})
 vim.cmd("NitpickFormat")
-assert(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("1i32 + 2i32", 1, true))
+assert(vim.wait(6000, function()
+  return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("1i32 + 2i32", 1, true) ~= nil
+end), "NitpickFormat never applied the edit")
 clients[1]:stop()
 print("Neovim checks passed")
