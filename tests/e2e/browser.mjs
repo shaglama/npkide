@@ -85,6 +85,10 @@ try {
   await page.getByPlaceholder("Search NITPICK-", { exact: false }).fill("D-179");
   await button("Search").click();
   await page.getByText("D-179", { exact: true }).first().waitFor();
+  await button("Read whole section").first().click();
+  await button("Back to results").waitFor();
+  await button("Back to results").click();
+  await page.getByText(/^Results \(\d+\)$/).waitFor();
   await page.keyboard.press("Control+s");
   await status.filter({ hasText: "Saved hello.npk" }).waitFor();
   assert.match(await readFile(hello, "utf8"), /^\/\/ retained draft/);

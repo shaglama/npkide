@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod exits;
+
+pub use exits::{ExitMap, FailsafeArm};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use nitpick_proto::domain::{
@@ -120,28 +124,16 @@ impl FailsafeGraphAnalyzer {
                 };
                 for sub in node.descendants() {
                     if sub.kind() == SyntaxKind::PickArm {
-                        let arm_text = sub.text().to_string();
                         let arm_line = lines.line(usize::from(sub.text_range().start()));
-                        if let Some(open) = arm_text.find('(') {
-                            if let Some(close) = arm_text[open..].find(')') {
-                                let pat = arm_text[open + 1..open + close].trim();
-                                if pat == "*" {
-                                    wildcard_line = arm_line;
-                                } else {
-                                    let exit_code = arm_text.find("exit").and_then(|pos| {
-                                        let tail =
-                                            arm_text[pos + 4..].trim_start_matches([' ', '(']);
-                                        let digits: String =
-                                            tail.chars().take_while(char::is_ascii_digit).collect();
-                                        digits.parse::<u8>().ok()
-                                    });
-                                    for name in pat.split(',') {
-                                        let id = name.trim();
-                                        if !id.is_empty() {
-                                            covered.insert(id.to_owned(), exit_code);
-                                        }
-                                    }
-                                }
+                        let arm = exits::read_arm(&sub.text().to_string(), arm_line);
+                        if arm.wildcard {
+                            wildcard_line = arm_line;
+                        } else {
+                            // Read from the arm's tokens, so an `exit` inside a
+                            // name or a comment is not taken for the statement.
+                            let exit_code = arm.exit_statuses.first().copied();
+                            for name in arm.names {
+                                covered.insert(name, exit_code);
                             }
                         }
                     }

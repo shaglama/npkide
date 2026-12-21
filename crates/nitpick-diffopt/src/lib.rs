@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nitpick_failsafe::ExitMap;
 use nitpick_oracle::discover_npkc;
 use nitpick_proto::domain::{DualLegDiffReport, OptLegOutcome};
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
@@ -45,6 +46,79 @@ pub fn compare_leg_outcomes(
         leg_o0,
         leg_o2,
         ir_diff_unified,
+    }
+}
+
+/// The oldest LLVM whose `llc` and `opt` read the IR `npkc` emits; the
+/// compiler is built and tested against LLVM 20.
+pub const MIN_LLVM_MAJOR: u32 = 20;
+
+/// The major version in what an LLVM tool prints for `--version`, such as
+/// `Ubuntu LLVM version 18.1.3` or `LLVM version 20.1.2`.
+pub fn llvm_major(version_text: &str) -> Option<u32> {
+    version_text.lines().find_map(|line| {
+        let (_, after) = line.split_once("LLVM version ")?;
+        after.split('.').next()?.trim().parse().ok()
+    })
+}
+
+/// Why an LLVM tool that runs still cannot be used, if it is too old.
+pub fn llvm_too_old(tool: &str, version_text: &str) -> Option<String> {
+    let major = llvm_major(version_text)?;
+    (major < MIN_LLVM_MAJOR).then(|| {
+        format!("{tool} is LLVM {major}; the IR npkc emits needs LLVM {MIN_LLVM_MAJOR} or newer")
+    })
+}
+
+/// More `.npk` files than this under the entry's folder, and the comparison
+/// does not try to rule out other exits.
+const MAX_PROGRAM_FILES: usize = 2_000;
+
+/// The exits of the program rooted at `entry`: its own file and the library
+/// files under its folder. `None` when the entry cannot be read or the folder
+/// holds too many files to read.
+pub fn program_exit_map(entry: &Path) -> Option<ExitMap> {
+    let mut map = ExitMap::read(&std::fs::read_to_string(entry).ok()?);
+    let mut pending = vec![entry.parent()?.to_path_buf()];
+    let mut read = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(items) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let path = item.path();
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            let Ok(kind) = item.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && name.ends_with(".npk") && path != entry {
+                read += 1;
+                if read > MAX_PROGRAM_FILES {
+                    return None;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    map.include(ExitMap::read(&text));
+                }
+            }
+        }
+    }
+    Some(map)
+}
+
+/// Names the `failsafe` arm each leg's exit status belongs to, where the
+/// program's source makes that certain.
+pub fn name_failsafe_arms(entry: &Path, legs: [&mut OptLegOutcome; 2]) {
+    let Some(map) = program_exit_map(entry) else {
+        return;
+    };
+    for leg in legs {
+        leg.trapped_failsafe_error = map.arm_for_status(leg.exit_code);
     }
 }
 
@@ -259,12 +333,13 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
         })?;
         let ll_path = self.emit_ll(entry_rel_path, dir.path()).await?;
 
-        let (o0, ir0) = self
+        let (mut o0, ir0) = self
             .build_and_run_leg("-O0", &ll_path, dir.path(), args, timeout_ms)
             .await?;
-        let (o2, ir2) = self
+        let (mut o2, ir2) = self
             .build_and_run_leg("-O2", &ll_path, dir.path(), args, timeout_ms)
             .await?;
+        name_failsafe_arms(Path::new(entry_rel_path), [&mut o0, &mut o2]);
         Ok(compare_leg_outcomes(o0, o2, &ir0, &ir2))
     }
 }
@@ -322,6 +397,64 @@ mod tests {
         assert!(r.ir_diff_unified.contains("+ret i32 65"));
     }
 
+    #[test]
+    fn reads_llvm_versions() {
+        assert_eq!(
+            llvm_major("LLVM (http://llvm.org/):\n  LLVM version 20.1.2\n"),
+            Some(20)
+        );
+        assert_eq!(llvm_major("Ubuntu LLVM version 18.1.3"), Some(18));
+        assert_eq!(llvm_major("Z3 version 4.16.0"), None);
+        assert!(llvm_too_old("llc", "Ubuntu LLVM version 18.1.3").is_some());
+        assert!(llvm_too_old("llc", "LLVM version 21.1.0").is_none());
+        assert!(llvm_too_old("llc", "something else").is_none());
+    }
+
+    #[test]
+    fn names_the_failsafe_arm_of_each_leg() -> ProtoResult<()> {
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        let lessons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/onboarding");
+        let entry = dir.path().join("lesson_01.npk");
+        std::fs::copy(lessons.join("lesson_01.npk"), &entry).map_err(io)?;
+        // Another program's root in the same folder does not count against it.
+        std::fs::copy(
+            lessons.join("lesson_02.npk"),
+            dir.path().join("lesson_02.npk"),
+        )
+        .map_err(io)?;
+        let leg = |exit_code| OptLegOutcome {
+            opt_label: "-O0".to_owned(),
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+            trapped_failsafe_error: None,
+        };
+        let (mut trapped, mut clean) = (leg(66), leg(0));
+        name_failsafe_arms(&entry, [&mut trapped, &mut clean]);
+        assert_eq!(
+            trapped.trapped_failsafe_error.as_deref(),
+            Some("lesson_01.EBadInput")
+        );
+        assert_eq!(clean.trapped_failsafe_error, None);
+
+        // A library module under the folder that can also exit 66 makes it uncertain.
+        std::fs::create_dir(dir.path().join("lib")).map_err(io)?;
+        std::fs::write(
+            dir.path().join("lib/util.npk"),
+            "mod:util;\nfunc:stop = int32() { exit 66i32; };\n",
+        )
+        .map_err(io)?;
+        let mut again = leg(66);
+        let mut other = leg(65);
+        name_failsafe_arms(&entry, [&mut again, &mut other]);
+        assert_eq!(again.trapped_failsafe_error, None);
+        assert_eq!(other.trapped_failsafe_error.as_deref(), Some("IntOverflow"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn real_o0_vs_o2_matches_on_hello() -> ProtoResult<()> {
         let svc = DiffOptRunnerService::new();
@@ -347,6 +480,28 @@ mod tests {
         assert!(report.identical_behavior);
         assert_eq!(report.leg_o0.exit_code, 0);
         assert_eq!(report.leg_o2.stdout, "hello from Nitpick\n");
+        assert_eq!(report.leg_o0.trapped_failsafe_error, None);
+
+        // A program that fails into its own handler: both legs end in the arm for EBadInput.
+        let lesson =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/onboarding/lesson_01.npk");
+        let source = std::fs::read_to_string(lesson)
+            .map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?
+            .replace("double_positive(21i32)", "double_positive(0i32)");
+        let failing = dir.path().join("lesson_01.npk");
+        std::fs::write(&failing, source).map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let report = svc
+            .run_dual_leg(&failing.display().to_string(), &[], 5_000)
+            .await?;
+        assert_eq!(report.leg_o0.exit_code, 66, "{}", report.leg_o0.stderr);
+        assert_eq!(
+            report.leg_o2.trapped_failsafe_error.as_deref(),
+            Some("lesson_01.EBadInput")
+        );
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 import {
   MOCK_BORROW_RANGES,
   MOCK_DOC_CARD,
+  MOCK_DOC_SECTION,
   MOCK_DUAL_OPT_DIFF,
   MOCK_FAILSAFE_PATHS,
   MOCK_IDE_CONFIG,
@@ -95,6 +96,70 @@ describe("Optimization comparison", () => {
     expect(noisy).toContain("DIVERGENCE");
     expect(noisy).toContain("The two builds differ in exit code, stderr.");
     expect(noisy).toContain("trap: IntOverflow");
+    expect(noisy).not.toContain("failsafe arm");
+  });
+
+  it("names the failsafe arm a leg ended in", () => {
+    const trapped = renderToStaticMarkup(
+      <DiffOptLocksPane
+        diffOpt={{
+          ...MOCK_DUAL_OPT_DIFF,
+          legO0: {
+            ...MOCK_DUAL_OPT_DIFF.legO0,
+            exitCode: 66,
+            trappedFailsafeError: "lesson_01.EBadInput",
+          },
+          legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, exitCode: 1, trappedFailsafeError: "*" },
+        }}
+      />,
+    );
+    expect(trapped).toContain("Exit 66 is the failsafe arm for lesson_01.EBadInput.");
+    expect(trapped).toContain("Exit 1 is the failsafe catch-all arm (*).");
+  });
+
+  it("says when the IR diff preview is cut", () => {
+    const long = renderToStaticMarkup(
+      <DiffOptLocksPane diffOpt={{ ...MOCK_DUAL_OPT_DIFF, irDiffUnified: "x".repeat(5000) }} />,
+    );
+    expect(long).toContain("Showing the first 2,400 of 5,000 characters.");
+    expect(renderToStaticMarkup(<DiffOptLocksPane diffOpt={MOCK_DUAL_OPT_DIFF} />)).not.toContain(
+      "Showing the first",
+    );
+  });
+});
+
+describe("Offline docs", () => {
+  it("offers a result's whole section and reads it with its subsections", () => {
+    const results = renderToStaticMarkup(
+      <OfflineDocsPane hits={[MOCK_DOC_CARD]} examples={[]} onOpenSection={() => undefined} />,
+    );
+    expect(results).toContain("Read whole section");
+    // Without a way to open sections, the button is not offered.
+    expect(
+      renderToStaticMarkup(<OfflineDocsPane hits={[MOCK_DOC_CARD]} examples={[]} />),
+    ).not.toContain("Read whole section");
+
+    const reader = renderToStaticMarkup(
+      <OfflineDocsPane
+        hits={[MOCK_DOC_CARD]}
+        examples={[]}
+        section={MOCK_DOC_SECTION}
+        onOpenSection={() => undefined}
+        onCloseSection={() => undefined}
+      />,
+    );
+    expect(reader).toContain("Why `(*)` counts for nothing");
+    expect(reader).toContain("Back to results");
+    expect(reader).not.toContain("Results (1)");
+    const last = renderToStaticMarkup(
+      <OfflineDocsPane
+        hits={[]}
+        examples={[]}
+        section={{ ...MOCK_DOC_SECTION, nextId: null }}
+        onOpenSection={() => undefined}
+      />,
+    );
+    expect(last).toMatch(/<button[^>]*disabled=""[^>]*>Next section/);
   });
 });
 

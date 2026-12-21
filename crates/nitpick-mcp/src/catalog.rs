@@ -178,11 +178,12 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             object(json!({ "entryRelPath": text(ENTRY) }), &[]),
         ),
         "nitpick.docs.lookup" => (
-            "Search the offline Nitpick reference, or fetch the page for one diagnostic code. Works with no network.",
+            "Search the offline Nitpick reference, or fetch the page for one diagnostic code. Each result is the start of a section and carries its `sectionId`; pass that id back to read the section whole, with its subsections. Works with no network.",
             object(
                 json!({
                     "query": text("Words to search for, such as `failsafe` or `limit rules`."),
                     "errorCode": text("A diagnostic code, such as `NITPICK-REACH-002`. When given, `query` is ignored."),
+                    "sectionId": { "type": "integer", "minimum": 0, "description": "The `sectionId` of an earlier result. When given, the whole section comes back and the other arguments are ignored." },
                 }),
                 &[],
             ),
@@ -232,7 +233,7 @@ pub fn resource_spec(uri: &str) -> Option<(&'static str, &'static str, &'static 
         ),
         "nitpick://docs/spec/{doc_slug}" => (
             "Reference page",
-            "A page of the offline Nitpick reference; replace `{doc_slug}` with a topic or diagnostic code.",
+            "The section of the offline Nitpick reference that best matches `{doc_slug}`, a topic or diagnostic code, whole and with its subsections.",
             "text/markdown",
         ),
         _ => return None,

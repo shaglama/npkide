@@ -755,6 +755,10 @@ pub mod domain {
         pub exit_code: i32,
         pub stdout: String,
         pub stderr: String,
+        /// The `failsafe` arm the exit status belongs to, spelled as the arm's
+        /// pattern (`lesson_01.EBadInput`, or `*` for the catch-all). Read from
+        /// source: `None` for a clean exit, or when another `exit` in the
+        /// program could have written the same status.
         pub trapped_failsafe_error: Option<String>,
     }
 
@@ -778,6 +782,28 @@ pub mod domain {
         pub decision_ids: Vec<String>,
         pub markdown_excerpt: String,
         pub runnable_example_id: Option<String>,
+        /// Which section of the offline reference this card was cut from, for
+        /// reading it whole; `None` for a card that is not from the bundle.
+        #[serde(default)]
+        pub section_id: Option<u32>,
+    }
+
+    /// One section of the offline reference, whole: its own text and the
+    /// subsections under its heading.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct DocSection {
+        pub id: u32,
+        pub title: String,
+        /// `tutorial` for nitpick-docs, `spec` for the compiler's `meta/specs`.
+        pub source_kind: String,
+        pub rel_path: String,
+        pub markdown: String,
+        pub decision_ids: Vec<String>,
+        /// The section before this one in the same file, at its level or above.
+        pub previous_id: Option<u32>,
+        /// The section after this one and its subsections, in the same file.
+        pub next_id: Option<u32>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
