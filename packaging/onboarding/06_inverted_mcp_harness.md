@@ -7,7 +7,7 @@ Use a trusted project and client. An MCP client can read workspace files and req
 ## Connect
 
 1. Start Anvil and open **Chat & Diffs**. Keep the daemon running.
-2. In the client's stdio server configuration, set the command to the absolute path of `bin/nitpick-mcp-stdio`. Pass `--workspace` and the absolute path of the same project as two arguments. (You can inspect the merged 4-layer config for a workspace with `bin/nitpickd --print-config --workspace /absolute/path/to/project`.)
+2. In the client's stdio server configuration, set the command to the absolute path of `bin/nitpick-mcp-stdio`. Pass `--workspace` and the absolute path of the same project as two arguments. To see the settings that apply to the project, run `bin/nitpickd --print-config --workspace /absolute/path/to/project`. It prints the profile's defaults, your user file and the project's `.nitpick/ide.toml`, merged.
 3. Start the client under the same user account and runtime environment as the daemon. Request `tools/list` and look for `nitpick.docs.lookup`. The bridge expects one JSON-RPC message per line and handles concurrent requests cleanly.
 
 **Settings** shows which MCP transports were enabled at startup. Restart Anvil after changing `[mcp_server]`. Use `transport = "uds_only"` to disable MCP over HTTP and keep the bridge working. Use `enabled = false` to run the editor without MCP. A workspace cannot loosen these user settings.
@@ -29,13 +29,13 @@ Expect an initialization reply and a documentation result. The bridge finds the 
 | Tool | Arguments and behavior |
 | --- | --- |
 | `ide.workbench.get_context` | No arguments. Returns the file, line and selection the person has in front of them in Anvil, plus the open tabs and panes. Anvil reports this every few seconds. |
-| `ide.workbench.read_buffer` | Supply `relPath`, such as `lesson_01.npk`. Add `startLine` and `endLine` to read part of a long file. `content` is the text and `numberedContent` is the same text with line numbers. Quote the returned `sha256` when proposing changes. Save browser drafts first. |
+| `ide.workbench.read_buffer` | Supply `relPath`, such as `lesson_01.npk`. Add `startLine` and `endLine` to read part of a long file. `content` is the text exactly as stored, `numberedContent` is the same text with line numbers, `lineEnding` is `lf`, `crlf`, `mixed` or `none`, and `finalNewline` says whether the file ends with one. Keep the file's line endings in a diff. Quote the returned `sha256` when proposing changes. Save browser drafts first. |
 | `ide.workbench.open_location` | Supply `relPath` and optionally `line` and `col`. Anvil opens the file and moves the cursor there. |
 | `ide.pane.get_snapshot` | Supply `pane`: `diagnostics`, `failsafe`, `borrows`, `limits`, `z3` or `diffopt`. Returns what that pane showed after its last run. |
 | `nitpick.graph.failsafe` | Supply `entryRelPath` to inspect the entry point with `npkc`. |
 | `nitpick.verify.z3` | Supply `entryRelPath` to check the compiler's proof obligations with Z3. |
-| `nitpick.verify.nikos` | Supply `entryRelPath` to run the NIKOS / IKOS abstract-interpretation pass (when `ikos-analyzer` is installed). |
-| `nitpick.diffopt.compare` | Supply `entryRelPath` (and optional `args`) to compare `-O0` vs `-O2` exit status, stdout/stderr, and LLVM IR diff. |
+| `nitpick.graph.borrows` | Supply `relPath` and `fnName` (`main` if omitted) to see the borrows, moves and unpaired allocations in one function. Read from the source text, not from the compiler's borrow check. |
+| `nitpick.limits.evaluate` | Supply `relPath` to list the file's `Rules` with the integer range each allows, and the loops and `limit` fields that need attention. Read from the source text. |
 | `nitpick.build.run_gated` | Set `action` to `check`, `fmt_check` or `verify`. Set `entryRelPath` if the entry file differs from `src/main.npk`. |
 | `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to `default`. Pass it explicitly for other threads, even if they are selected in the UI. |
 | `ide.chat.list_threads` | Get the thread names and `activeThreadId`. The resource `nitpick://chat/active-thread` follows the UI selection. |
@@ -47,14 +47,14 @@ Expect an initialization reply and a documentation result. The bridge finds the 
 
 ## Resources (6) & Prompts (5)
 
-`resources/list` exposes six live workspace resources, and `resources/templates/list` advertises the `nitpick://docs/spec/{slug}` Markdown reference template:
+`resources/list` names six resources. The first five return JSON:
 
-- `nitpick://workspace/manifest` — parsed `nitpick.toml` (when present), `workspaceRoot`, and workspace `.npk` file list.
-- `nitpick://workspace/ide-config` — merged 4-layer `.nitpick/ide.toml` configuration.
-- `nitpick://chat/active-thread` — active thread ID and recent messages.
-- `nitpick://panes/diagnostics` — latest compiler/static diagnostic snapshot.
-- `nitpick://panes/z3-proof-table` — latest Z3 verification obligation table.
-- `nitpick://docs/bundle-index` — summary index of the bundled offline Nitpick reference.
+- `nitpick://workspace/manifest`: the project's folder, its parsed `nitpick.toml` when there is one, and the profile in use.
+- `nitpick://workspace/diagnostics`: the diagnostics of the last compiler run.
+- `nitpick://workspace/failsafe-ledger`: what the **Failsafe** pane last showed.
+- `nitpick://workspace/obligations`: the last Z3 run, obligation by obligation.
+- `nitpick://chat/active-thread`: the latest 50 messages of the thread selected in Anvil.
+- `nitpick://docs/spec/{doc_slug}`: a section of the bundled reference, as Markdown. Put a topic or a diagnostic code in place of `{doc_slug}`. `resources/templates/list` offers it as a template.
 
 `prompts/list` offers five ready-made workflows (`nitpick/discharge-z3-obligation`, `nitpick/audit-o0-o2-divergence`, `nitpick/resolve-failsafe-and-defers`, `nitpick/idiomatic-port-review`, `nitpick/cross-family-handoff`), each taking the entry file as its argument.
 
