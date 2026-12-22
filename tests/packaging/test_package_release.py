@@ -65,6 +65,57 @@ class SourceFiles(unittest.TestCase):
         self.assertFalse(any("build.log" in d for d in dirty), dirty)
 
 
+class CrateNotices(unittest.TestCase):
+    """The archive carries the notices of the crates its programs contain."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.packages: list[dict] = []
+        self.nodes: list[dict] = []
+
+    def crate(self, name: str, deps: dict[str, str | None], files: dict[str, str], *, ours: bool = False) -> None:
+        folder = self.root / name
+        folder.mkdir()
+        for file, text in files.items():
+            (folder / file).write_text(text, encoding="utf-8")
+        self.packages.append({"id": name, "name": name, "version": "1.0.0", "license": "MIT",
+                              "source": None if ours else "registry",
+                              "manifest_path": str(folder / "Cargo.toml")})
+        self.nodes.append({"id": name, "deps": [
+            {"pkg": dep, "dep_kinds": [{"kind": kind}]} for dep, kind in deps.items()]})
+
+    def notices(self) -> str:
+        metadata = {"packages": self.packages, "resolve": {"nodes": self.nodes}}
+        return package_release.crate_notices(metadata, ("tool",)).decode("utf-8")
+
+    def test_every_shipped_crate_is_listed_with_its_notice(self) -> None:
+        self.crate("tool", {"ours": None}, {}, ours=True)
+        self.crate("ours", {"direct": None, "tester": "dev", "builder": "build"}, {}, ours=True)
+        self.crate("direct", {"deep": None}, {"LICENSE-MIT": "Copyright Direct\n", "NOTICE": "Made by Direct\n"})
+        self.crate("deep", {}, {"license.txt": "Copyright Deep\n"})
+        self.crate("twin", {}, {"LICENSE": "Copyright Direct\n"})
+        self.nodes[-2]["deps"].append({"pkg": "twin", "dep_kinds": [{"kind": None}]})
+        self.crate("tester", {}, {"LICENSE": "Copyright Tester\n"})
+        self.crate("builder", {}, {"LICENSE": "Copyright Builder\n"})
+        self.crate("unrelated", {}, {"LICENSE": "Copyright Unrelated\n"})
+        text = self.notices()
+        for expected in ("deep 1.0.0 (MIT)", "direct 1.0.0 (MIT)", "twin 1.0.0 (MIT)",
+                         "Copyright Deep", "Made by Direct"):
+            self.assertIn(expected, text)
+        # A text two crates share is printed once, under both names.
+        self.assertEqual(text.count("Copyright Direct"), 1)
+        for absent in ("Tester", "Builder", "Unrelated", "ours 1.0.0"):
+            self.assertNotIn(absent, text)
+
+    def test_a_crate_without_a_notice_stops_the_release(self) -> None:
+        self.crate("tool", {"bare": None}, {}, ours=True)
+        self.crate("bare", {}, {"README.md": "no licence here\n"})
+        with self.assertRaisesRegex(FileNotFoundError, "bare"):
+            self.notices()
+
+
 class ReadmeVersion(unittest.TestCase):
     """Every place the README names this release is checked, not only its links."""
 

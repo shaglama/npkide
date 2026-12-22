@@ -218,6 +218,64 @@ def npm_notices(packages: tuple[str, ...]) -> bytes:
     return ("\n\n".join(notices) + "\n").encode("utf-8")
 
 
+NOTICE_FILE = re.compile(r"(?:licen[sc]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
+
+
+def crate_notices(metadata: dict, binaries: tuple[str, ...]) -> bytes:
+    """Collect notices for the crates compiled into `binaries`.
+
+    `metadata` is what `cargo metadata` prints. Crates used only to build or to
+    test are left out. A text that several crates share is given once.
+    """
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    pending = [i for i, p in packages.items() if p["source"] is None and p["name"] in binaries]
+    shipped: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current in shipped:
+            continue
+        shipped.add(current)
+        pending.extend(dep["pkg"] for dep in nodes[current]["deps"]
+                       if any(kind["kind"] is None for kind in dep["dep_kinds"]))
+    crates = sorted((packages[i] for i in shipped if packages[i]["source"] is not None),
+                    key=lambda p: (p["name"], p["version"]))
+    users: dict[str, list[str]] = {}
+    for crate in crates:
+        folder = Path(crate["manifest_path"]).parent
+        files = sorted(p for p in folder.iterdir() if p.is_file() and NOTICE_FILE.match(p.name))
+        if not files:
+            raise FileNotFoundError(f"Missing notice for {crate['name']} {crate['version']}")
+        for path in files:
+            text = path.read_text(encoding="utf-8").strip()
+            names = users.setdefault(text, [])
+            if (name := f"{crate['name']} {crate['version']}") not in names:
+                names.append(name)
+    listing = [f"{c['name']} {c['version']} ({c['license']})" for c in crates]
+    parts = ["Rust crates compiled into the programs in bin/, with the licence each states:",
+             "\n".join(listing)]
+    for text, names in users.items():
+        parts.append("=" * 72 + "\n" + ", ".join(names) + "\n" + "=" * 72)
+        parts.append(text)
+    return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+def cargo_metadata() -> dict:
+    """The locked dependency graph for the archive's own platform."""
+    out = subprocess.run(
+        ["cargo", "metadata", "--locked", "--format-version", "1",
+         "--filter-platform", "x86_64-unknown-linux-gnu"],
+        cwd=REPO_ROOT, check=True, capture_output=True,
+    ).stdout
+    return json.loads(out)
+
+
+def rust_library_notice() -> bytes:
+    """The Rust standard library's own notice, which rustc installs."""
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=REPO_ROOT, text=True).strip()
+    return (Path(sysroot) / "share" / "doc" / "rust" / "COPYRIGHT-library.html").read_bytes()
+
+
 def build_linux_bundle(version: str, out_dir: Path) -> Path:
     bundle_name = f"npkide-{version}-linux-x86_64"
     archive_path = out_dir / f"{bundle_name}.tar.gz"
@@ -290,6 +348,9 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             "monaco-editor", "@vscode/diff", "dompurify", "marked",
         ))
         add_bytes_to_tar(tf, f"{bundle_name}/UI-NOTICES.txt", notices, 0o644)
+        add_bytes_to_tar(tf, f"{bundle_name}/RUST-NOTICES.txt",
+                         crate_notices(cargo_metadata(), BINARIES), 0o644)
+        add_bytes_to_tar(tf, f"{bundle_name}/RUST-LIBRARY-NOTICES.html", rust_library_notice(), 0o644)
         add_file_to_tar(tf, REPO_ROOT / "LICENSE", f"{bundle_name}/LICENSE", mode=0o644)
 
     return archive_path
