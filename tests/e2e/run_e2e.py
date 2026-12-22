@@ -58,7 +58,8 @@ def check_transports() -> None:
         ):
             root = Path(td)
             rt_root = Path(rt_td)
-            env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": td}
+            env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": td,
+                   "XDG_STATE_HOME": rt_td}
             cfg = root / ".nitpick" / "ide.toml"
             cfg.parent.mkdir()
             cfg.write_text(f"[mcp_server]\n{setting}\n")
@@ -132,7 +133,8 @@ def main() -> None:
                 "--ui-dist",
                 str(UI_DIST),
             ],
-            env={**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(ws)},
+            env={**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(ws),
+                 "XDG_STATE_HOME": rt_td},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

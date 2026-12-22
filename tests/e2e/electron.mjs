@@ -28,6 +28,7 @@ try {
       NITPICKD_BIN: process.env.NITPICKD_BIN ?? "target/debug/nitpickd",
       XDG_CONFIG_HOME: root,
       XDG_RUNTIME_DIR: root,
+      XDG_STATE_HOME: root,
       XDG_CACHE_HOME: root,
     },
     timeout: 15000,

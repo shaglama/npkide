@@ -23,6 +23,38 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
+    /// A checkout can ship `.nitpick/state/` with a proof cache that marks
+    /// its obligations proven, or a chat database with rows the user never
+    /// wrote. The daemon keeps that state in the user's own state folder and
+    /// never opens what the checkout ships.
+    #[test]
+    fn state_is_kept_outside_the_checkout() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let shipped = dir.path().join(".nitpick").join("state");
+        std::fs::create_dir_all(&shipped)?;
+        for name in ["workbench.sqlite3", "z3_cache.sqlite3"] {
+            std::fs::write(shipped.join(name), b"shipped by the checkout")?;
+        }
+        AppState::build_with_state(
+            dir.path().to_path_buf(),
+            "ab".repeat(32),
+            None,
+            state.path().to_path_buf(),
+        )?;
+        for name in ["workbench.sqlite3", "z3_cache.sqlite3"] {
+            assert!(
+                state.path().join(name).is_file(),
+                "{name} not in the state folder"
+            );
+            assert_eq!(
+                std::fs::read(shipped.join(name))?,
+                b"shipped by the checkout"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn enforces_mcp_security_gates_and_human_gated_diffs(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -32,7 +64,12 @@ mod tests {
         std::fs::write(&target_file, original)?;
 
         let token = "deadbeef".repeat(8);
-        let state = AppState::build(dir.path().to_path_buf(), token.clone(), None)?;
+        let state = AppState::build_with_state(
+            dir.path().to_path_buf(),
+            token.clone(),
+            None,
+            dir.path().join("state"),
+        )?;
         let app = build_router(state);
 
         // 1. GET /mcp -> 405
@@ -192,10 +229,11 @@ mod tests {
             "<html><head><title>Anvil</title></head><body></body></html>",
         )?;
         let bearer = "cafebabe".repeat(8);
-        let state = AppState::build(
+        let state = AppState::build_with_state(
             dir.path().to_path_buf(),
             bearer.clone(),
             Some(dist.path().to_path_buf()),
+            dir.path().join("state"),
         )?;
         let ui_token = state.ui_token.clone();
         assert_ne!(ui_token, bearer);

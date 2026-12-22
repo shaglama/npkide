@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -126,7 +127,7 @@ fn make_private(dir: &Path) -> ProtoResult<()> {
     }
     match runtime_dir_fault(dir) {
         Some(why) => Err(NitpickProtoError::UnsafePath {
-            path: format!("runtime directory {why}"),
+            path: format!("directory {why}"),
         }),
         None => Ok(()),
     }
@@ -182,6 +183,36 @@ fn workspace_tag(workspace_root: &Path) -> String {
     let mut hash = Sha256::new();
     hash.update(workspace_root.display().to_string().as_bytes());
     hex::encode(hash.finalize())[..8].to_owned()
+}
+
+/// The folder for this user's persistent state: `$XDG_STATE_HOME`, else
+/// `~/.local/state`. An empty or relative value is ignored, as the XDG base
+/// directory specification says, so it cannot point into the current folder.
+fn state_home(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|p| p.is_absolute());
+    xdg_state_home.and_then(absolute).or_else(|| {
+        home.and_then(absolute)
+            .map(|h| h.join(".local").join("state"))
+    })
+}
+
+/// Where the daemon keeps the chat history and the proof cache for the
+/// project whose canonical path is given: a folder in the user's state
+/// folder that only this user can write. A checkout can ship files of
+/// any name, so nothing the daemon trusts is read from it.
+pub fn workspace_state_dir(workspace_root: &Path) -> ProtoResult<PathBuf> {
+    let base = state_home(env::var_os("XDG_STATE_HOME"), env::var_os("HOME")).ok_or_else(|| {
+        NitpickProtoError::StorageOrIo {
+            detail: "no state folder: set HOME or XDG_STATE_HOME to an absolute path".to_owned(),
+        }
+    })?;
+    let mut hash = Sha256::new();
+    hash.update(workspace_root.display().to_string().as_bytes());
+    let dir = base
+        .join("nitpick-ide")
+        .join(&hex::encode(hash.finalize())[..16]);
+    make_private(&dir)?;
+    Ok(dir)
 }
 
 /// Where the server for the workspace at `workspace_root` (its canonical
@@ -346,6 +377,24 @@ pub fn validate_mcp_header_parity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_home_ignores_relative_and_empty_values() {
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            state_home(os("/x/state"), os("/h")),
+            Some(PathBuf::from("/x/state"))
+        );
+        for odd in ["", "state", "./state"] {
+            assert_eq!(
+                state_home(os(odd), os("/h")),
+                Some(PathBuf::from("/h/.local/state")),
+                "XDG_STATE_HOME={odd:?}"
+            );
+        }
+        assert_eq!(state_home(None, os("relative/home")), None);
+        assert_eq!(state_home(None, None), None);
+    }
 
     #[test]
     fn only_a_directory_this_user_alone_can_write_holds_session_files() -> std::io::Result<()> {

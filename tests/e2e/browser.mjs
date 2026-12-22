@@ -28,7 +28,7 @@ const daemon = spawn(
     "--ui-dist",
     process.env.ANVIL_DIST ?? "apps/nitpick-ide/dist",
   ],
-  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir, XDG_CONFIG_HOME: root } },
+  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir, XDG_CONFIG_HOME: root, XDG_STATE_HOME: runtimeDir } },
 );
 let browser, page;
 try {

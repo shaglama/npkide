@@ -89,23 +89,33 @@ impl AppState {
         Ok(threads)
     }
 
+    /// Builds the state for the project at the given canonical path, keeping
+    /// its chat history and proof cache in the user's state folder.
     pub fn build(
         workspace_root: PathBuf,
         bearer_token: String,
         ui_dist: Option<PathBuf>,
     ) -> Result<Self, String> {
+        // Before the state folder is made for it.
+        refuse_wide_workspace(&workspace_root, std::env::var_os("HOME").map(PathBuf::from))?;
+        let state_dir =
+            crate::auth::workspace_state_dir(&workspace_root).map_err(|e| e.to_string())?;
+        Self::build_with_state(workspace_root, bearer_token, ui_dist, state_dir)
+    }
+
+    /// As [`AppState::build`], with the chat history and proof cache in
+    /// `state_dir`, which must be outside the checkout.
+    pub fn build_with_state(
+        workspace_root: PathBuf,
+        bearer_token: String,
+        ui_dist: Option<PathBuf>,
+        state_dir: PathBuf,
+    ) -> Result<Self, String> {
         refuse_wide_workspace(&workspace_root, std::env::var_os("HOME").map(PathBuf::from))?;
         let docs = OfflineDocsIndex::from_bundled().map_err(|e| e.to_string())?;
-        let state_dir = workspace_root.join(".nitpick").join("state");
         let chat_db = state_dir.join("workbench.sqlite3");
         let z3_db = state_dir.join("z3_cache.sqlite3");
-        for subpath in [
-            ".nitpick",
-            ".nitpick/ide.toml",
-            ".nitpick/state",
-            ".nitpick/state/workbench.sqlite3",
-            ".nitpick/state/z3_cache.sqlite3",
-        ] {
+        for subpath in [".nitpick", ".nitpick/ide.toml"] {
             if workspace_root.join(subpath).is_symlink() {
                 return Err(format!("linked workbench state path: {subpath}"));
             }

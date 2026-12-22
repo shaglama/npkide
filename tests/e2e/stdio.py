@@ -245,7 +245,8 @@ def invalid_args(root: Path) -> None:
     ):
         result = subprocess.run(
             [BIN / args[0], *args[1:]], cwd=root, capture_output=True, timeout=5,
-            env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root)},
+            env={**os.environ, "XDG_RUNTIME_DIR": str(root), "XDG_CONFIG_HOME": str(root),
+                 "XDG_STATE_HOME": str(root)},
         )
         assert result.returncode == 2 and result.stderr, (args, result)
     assert not (root / ".nitpick").exists()
@@ -254,7 +255,8 @@ def invalid_args(root: Path) -> None:
 def mcp(root: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="npk-rt-") as rt_td:
         rt_root = Path(rt_td)
-        env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(root)}
+        env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(root),
+               "XDG_STATE_HOME": rt_td}
         with subprocess.Popen(
             [BIN / "nitpickd", "--mcp", "--workspace", root],
             stdout=subprocess.PIPE, text=True, env=env,

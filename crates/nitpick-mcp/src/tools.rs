@@ -687,7 +687,12 @@ mod tests {
     async fn invalid_chat_arguments_do_not_post_or_fall_back_to_default(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let state = AppState::build(dir.path().into(), "test".into(), None)?;
+        let state = AppState::build_with_state(
+            dir.path().into(),
+            "test".into(),
+            None,
+            dir.path().join("state"),
+        )?;
         for args in [
             json!({"threadId": false, "markdown":"wrong thread"}),
             json!({"role":"user", "markdown":"wrong role"}),
@@ -708,7 +713,12 @@ mod tests {
     async fn active_thread_resource_uses_latest_messages_of_selected_thread(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let state = AppState::build(dir.path().into(), "test".into(), None)?;
+        let state = AppState::build_with_state(
+            dir.path().into(),
+            "test".into(),
+            None,
+            dir.path().join("state"),
+        )?;
         state.wb.report_view(nitpick_wb_ipc::ViewReport {
             active_thread_id: Some("review".into()),
             ..Default::default()
