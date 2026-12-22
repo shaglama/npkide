@@ -1231,10 +1231,13 @@ impl FormatterPort for NitpickFormatter {
         }
         // A line diff can pair alike lines wrongly, and keeping only the
         // hunks in the range can then split a deletion from its insertion.
-        // The chosen edits must keep every token, as whole-file formatting
-        // does; when they do not, the whole file is formatted instead.
+        // The chosen edits must keep every token and every comment, as
+        // whole-file formatting does; when they do not, the whole file is
+        // formatted instead.
         let patched = apply_line_col_edits(&cst.lossless_text, &edits);
-        if verify_token_stream_equivalence(&cst.lossless_text, &patched).is_err() {
+        if verify_token_stream_equivalence(&cst.lossless_text, &patched).is_err()
+            || comments(&cst.lossless_text) != comments(&patched)
+        {
             return Ok(vec![whole_document_edit(
                 &cst.lossless_text,
                 full.formatted_text,
@@ -1242,6 +1245,16 @@ impl FormatterPort for NitpickFormatter {
         }
         Ok(edits)
     }
+}
+
+/// The comments of `source` in order, without the space around each line.
+fn comments(source: &str) -> Vec<String> {
+    let (tokens, _) = nitpick_syntax::lex(source);
+    tokens
+        .iter()
+        .filter(|t| t.text.starts_with("//") || t.text.starts_with("/*"))
+        .map(|t| t.text.lines().map(str::trim).collect::<Vec<_>>().join("\n"))
+        .collect()
 }
 
 /// Applies `edits` (1-based lines, 1-based byte columns, in the coordinates
@@ -1380,6 +1393,46 @@ mod tests {
                 verify_token_stream_equivalence(src, &patched).is_ok(),
                 "range on line {line} changed the program:\n{patched}"
             );
+        }
+        Ok(())
+    }
+
+    /// Comments are not tokens of the program, so they need a check of their
+    /// own: two alike comments can pair up wrongly as two statements can.
+    #[test]
+    fn format_range_never_drops_or_repeats_a_comment() -> ProtoResult<()> {
+        use nitpick_proto::ports::{FormatterPort, SyntaxEnginePort};
+        let fmt = NitpickFormatter::new();
+        let cfg = default_cfg();
+        for (src, comment) in [
+            (
+                "func:f = NIL() {\n    int32:a = 1i32;\n  //step\n    //step\n};\n",
+                "//step",
+            ),
+            (
+                "func:f = NIL() {\n    int32:a = 1i32;\n  /* step */\n    /* step */\n};\n",
+                "/* step */",
+            ),
+        ] {
+            let cst = nitpick_syntax::SyntaxEngine::new().parse_cst(src);
+            for line in 1..=5u32 {
+                let edits = fmt.format_range(
+                    &cst,
+                    LineColRange {
+                        start_line: line,
+                        start_col: 1,
+                        end_line: line,
+                        end_col: 40,
+                    },
+                    &cfg,
+                )?;
+                let patched = apply_edits(src, &edits);
+                assert_eq!(
+                    patched.matches(comment).count(),
+                    2,
+                    "range on line {line} changed the comments:\n{patched}"
+                );
+            }
         }
         Ok(())
     }

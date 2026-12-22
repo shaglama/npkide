@@ -3,3 +3,4 @@
 - **Trace refuses a program argument that contains a line break or any other control character.** 0.1.0 refused only a backtick. A line break got through, and LLDB ran what followed it as a debugger command, `platform shell` included, so such an argument could run any shell command. The workbench's own argument box cannot send one; `npkdb --trap` and the workbench's HTTP route could.
 - **npkfmt keeps a private file's text private while it rewrites it.** The temporary file it fills is now readable only by you until it takes the file's own mode; in 0.1.0 it had the mode any new file gets.
 - **npkfmt refuses a read-only file again.** 0.1.0 replaced it and reported success.
+- **Formatting a range never deletes or repeats a comment.** Two alike comments could be paired wrongly, as two alike statements could before 0.1.0; the whole file is formatted instead when that happens.
