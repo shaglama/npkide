@@ -2,7 +2,7 @@
   "name": "nitpick-vscode",
   "displayName": "Nitpick (Anvil Language Support)",
   "description": "Nitpick syntax highlighting, semantic tokens, compiler diagnostics, go to definition, references, folding, completions, document symbols, quick fixes, failsafe sync, and formatting with nitpickd",
-  "version": "0.0.8",
+  "version": "0.1.0",
   "publisher": "alternative-intelligence-cp",
   "license": "AGPL-3.0-only",
   "engines": {

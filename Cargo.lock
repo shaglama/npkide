@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-borrow"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-chat-store"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-dap"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-diffopt",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-diffopt"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-failsafe",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-docs-index"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-failsafe"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "nitpick-oracle",
  "nitpick-proto",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-fmt"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-harness-out"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-hir"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-limits"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-lsp"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "lsp-server",
  "lsp-types",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-mcp"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-mcp-stdio"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "nitpick-mcp",
  "nitpick-proto",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-nikos"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-oracle"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-pkg"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-proto"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-syntax"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "hex",
  "nitpick-proto",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-testkit"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "nitpick-proto",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-wb-ipc"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "diffy",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "nitpick-z3"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "nitpickd"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "axum",
  "hyper",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "npkdb"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "nitpick-dap",
  "nitpick-hir",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "npkfmt"
-version = "0.0.8"
+version = "0.1.0"
 dependencies = [
  "nitpick-fmt",
  "nitpick-hir",

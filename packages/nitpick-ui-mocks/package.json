@@ -1,6 +1,6 @@
 {
   "name": "@nitpick/ui-mocks",
-  "version": "0.0.8",
+  "version": "0.1.0",
   "description": "Deterministic strongly-typed mock payloads for all 8 Nitpick IDE panes and chat bridge (WP-03)",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -13,7 +13,7 @@
     }
   },
   "dependencies": {
-    "@nitpick/protocol": "0.0.8"
+    "@nitpick/protocol": "0.1.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
