@@ -19,10 +19,10 @@
       "include": "#operators"
     },
     {
-      "include": "#keywords"
+      "include": "#declarations"
     },
     {
-      "include": "#declarations"
+      "include": "#keywords"
     },
     {
       "include": "#identifiers"
@@ -317,13 +317,24 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(func|mod|struct|enum|trait|error):([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "match": "\\b(func):([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
             "1": {
               "name": "keyword.declaration.nitpick"
             },
             "2": {
               "name": "entity.name.function.nitpick"
+            }
+          }
+        },
+        {
+          "match": "\\b(mod|struct|enum|trait|error):([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.nitpick"
+            },
+            "2": {
+              "name": "entity.name.type.nitpick"
             }
           }
         }
