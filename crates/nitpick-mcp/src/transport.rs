@@ -94,6 +94,7 @@ impl AppState {
         bearer_token: String,
         ui_dist: Option<PathBuf>,
     ) -> Result<Self, String> {
+        refuse_wide_workspace(&workspace_root, std::env::var_os("HOME").map(PathBuf::from))?;
         let docs = OfflineDocsIndex::from_bundled().map_err(|e| e.to_string())?;
         let state_dir = workspace_root.join(".nitpick").join("state");
         let chat_db = state_dir.join("workbench.sqlite3");
@@ -178,6 +179,28 @@ pub fn socket_router(state: AppState) -> Router {
     mcp_routes()
         .layer(axum::middleware::from_fn(loopback_only))
         .with_state(state)
+}
+
+/// Refuses to serve the file system root, the user's home folder or a folder
+/// that holds it. The workbench API and an MCP client with the bearer can
+/// read any file under `root`, `~/.ssh` included. `root` is canonical.
+fn refuse_wide_workspace(root: &Path, home: Option<PathBuf>) -> Result<(), String> {
+    if root.parent().is_none() {
+        return Err(format!(
+            "refusing to serve the file system root ({}); open a project folder",
+            root.display()
+        ));
+    }
+    let home = home
+        .filter(|h| h.is_absolute())
+        .map(|h| h.canonicalize().unwrap_or(h));
+    if home.is_some_and(|h| h.starts_with(root)) {
+        return Err(format!(
+            "refusing to serve {}: it is or holds your home folder; open a project folder",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn build_router(state: AppState) -> Router {
