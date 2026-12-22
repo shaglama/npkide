@@ -652,6 +652,16 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
         // so a run that ends with that status names exactly one arm.
         let exits = exits::ExitMap::read(&self.source_text);
         let mut taken: BTreeSet<u8> = BTreeSet::new();
+        // A new `failsafe` ends with a catch-all `(*)` arm. Its status is
+        // reserved first, as the highest one nothing else writes (255 when
+        // free), so it never shares a status with an arm or another exit.
+        let catch_all = (!inspection.has_failsafe).then(|| {
+            (1..=u8::MAX)
+                .rev()
+                .find(|s| !exits.writes_status(*s))
+                .unwrap_or(u8::MAX)
+        });
+        taken.extend(catch_all);
         let mut assigned_arms: Vec<(&str, u8)> = Vec::with_capacity(dag.missing_arms.len());
         for arm in &dag.missing_arms {
             let status = (default_exit_code..=u8::MAX)
@@ -676,7 +686,10 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
             for (arm, code) in &assigned_arms {
                 block.push_str(&format!("        ({arm}) {{ exit {code}i32; }},\n"));
             }
-            block.push_str("        (*) { exit 255i32; }\n    }\n};\n");
+            let catch_all = catch_all.unwrap_or(u8::MAX);
+            block.push_str(&format!(
+                "        (*) {{ exit {catch_all}i32; }}\n    }}\n}};\n"
+            ));
             return Ok(vec![TextEditHunk {
                 range: LineColRange {
                     start_line: end_line,
@@ -994,6 +1007,30 @@ mod tests {
         assert!(patched.contains("        (a.E1) { exit 67i32; },\n        (a.E2) { exit 68i32; },\n        (a.E3) { exit 69i32; },\n        (*) { exit 99i32; }"), "{patched}");
         // And each of those statuses now names its arm.
         assert_eq!(failsafe_arm_for_exit(&patched, 68).as_deref(), Some("a.E2"));
+        Ok(())
+    }
+
+    /// A scaffolded `failsafe`'s catch-all `(*)` gets a status of its own,
+    /// as each arm does, so no status means two things.
+    #[test]
+    fn the_scaffolded_catch_all_status_is_reserved() -> ProtoResult<()> {
+        let catch_all = |text: &str| -> Option<u8> {
+            let at = text.find("(*) { exit ")? + "(*) { exit ".len();
+            text[at..].split("i32").next()?.parse().ok()
+        };
+        // `exit -1i32` ends the program with status 255.
+        let source = "mod:a;\nfunc:main = int32() {\n    exit -1i32;\n};\n";
+        let (analyzer, dag) = dag_missing(source, &["a.E1"])?;
+        let block = &analyzer.synthesize_failsafe_arms(&dag, 65)?[0].new_text;
+        assert!(block.contains("(a.E1) { exit 65i32; }"), "{block}");
+        assert_eq!(catch_all(block), Some(254), "{block}");
+        // An arm asked to start at 255 does not take the catch-all's status.
+        let source = "mod:a;\nfunc:main = int32() {\n    exit 0i32;\n};\n";
+        let (analyzer, dag) = dag_missing(source, &["a.E1", "a.E2"])?;
+        let block = &analyzer.synthesize_failsafe_arms(&dag, 255)?[0].new_text;
+        assert_eq!(catch_all(block), Some(255), "{block}");
+        assert!(block.contains("(a.E1) { exit 1i32; }"), "{block}");
+        assert!(block.contains("(a.E2) { exit 2i32; }"), "{block}");
         Ok(())
     }
 
