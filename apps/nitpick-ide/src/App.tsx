@@ -56,6 +56,7 @@ import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
+import { proofUpdate } from "./proofUpdate.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
@@ -612,14 +613,16 @@ export function App() {
       if (proofJob.current !== job) return;
       const update = await proofProgress(job);
       if (proofJob.current !== job) return;
+      // Apply only the job's news: rebuilding from `result` would undo a
+      // Borrows function chosen at the cursor since it arrived.
       if ("error" in update) {
         stopProof();
-        setAnalysis({ ...result, proofStatus: null, proofJobId: null, analysisError: update.error });
+        setAnalysis(proofUpdate(result, { proofStatus: null, proofJobId: null, analysisError: update.error }));
         setStatus(update.error);
         return;
       }
       proof = update;
-      setAnalysis({ ...result, proofStatus: proof });
+      setAnalysis(proofUpdate(result, { proofStatus: update }));
     }
     proofJob.current = null;
     const { discharged, total, open } = proof.elisionSummary;
