@@ -250,25 +250,34 @@ async fn serve_socket(
     }
 }
 
-/// Resolves on Ctrl-C or a terminate signal.
+/// Resolves on Ctrl-C, a terminate signal, or a hangup (the terminal
+/// running nitpickd was closed), so each of them removes the endpoint,
+/// session and token files.
 async fn stop_requested() {
     let interrupt = async {
         let _ = tokio::signal::ctrl_c().await;
     };
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+    let on = |kind: tokio::signal::unix::SignalKind| async move {
+        match tokio::signal::unix::signal(kind) {
             Ok(mut signal) => {
                 signal.recv().await;
             }
             Err(_) => std::future::pending::<()>().await,
         }
     };
+    #[cfg(unix)]
+    let terminate = on(tokio::signal::unix::SignalKind::terminate());
+    #[cfg(unix)]
+    let hangup = on(tokio::signal::unix::SignalKind::hangup());
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    #[cfg(not(unix))]
+    let hangup = std::future::pending::<()>();
     tokio::select! {
         () = interrupt => {}
         () = terminate => {}
+        () = hangup => {}
     }
 }
 
