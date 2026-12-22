@@ -1222,7 +1222,66 @@ impl FormatterPort for NitpickFormatter {
                 new_text,
             });
         }
+        // A line diff can pair alike lines wrongly, and keeping only the
+        // hunks in the range can then split a deletion from its insertion.
+        // The chosen edits must keep every token, as whole-file formatting
+        // does; when they do not, the whole file is formatted instead.
+        let patched = apply_line_col_edits(&cst.lossless_text, &edits);
+        if verify_token_stream_equivalence(&cst.lossless_text, &patched).is_err() {
+            return Ok(vec![whole_document_edit(
+                &cst.lossless_text,
+                full.formatted_text,
+            )]);
+        }
         Ok(edits)
+    }
+}
+
+/// Applies `edits` (1-based lines, 1-based byte columns, in the coordinates
+/// of `source`) to `source`, as an editor would.
+fn apply_line_col_edits(source: &str, edits: &[TextEditHunk]) -> String {
+    let offset = |line: u32, col: u32| {
+        let mut start = 0usize;
+        for (n, text) in source.split('\n').enumerate() {
+            if n + 1 == line as usize {
+                return start + (col.max(1) as usize - 1).min(text.len());
+            }
+            start += text.len() + 1;
+        }
+        source.len()
+    };
+    let mut spans: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            (
+                offset(e.range.start_line, e.range.start_col),
+                offset(e.range.end_line, e.range.end_col),
+                e.new_text.as_str(),
+            )
+        })
+        .collect();
+    spans.sort_by_key(|span| std::cmp::Reverse(span.0));
+    let mut out = source.to_owned();
+    for (start, end, text) in spans {
+        if start <= end && end <= out.len() {
+            out.replace_range(start..end, text);
+        }
+    }
+    out
+}
+
+/// One edit that replaces all of `source` with `formatted`.
+fn whole_document_edit(source: &str, formatted: String) -> TextEditHunk {
+    let last = source.split('\n').count();
+    let last_len = source.rsplit('\n').next().map_or(0, str::len);
+    TextEditHunk {
+        range: LineColRange {
+            start_line: 1,
+            start_col: 1,
+            end_line: u32::try_from(last).unwrap_or(u32::MAX),
+            end_col: u32::try_from(last_len + 1).unwrap_or(u32::MAX),
+        },
+        new_text: formatted,
     }
 }
 
@@ -1241,32 +1300,7 @@ mod tests {
     }
 
     fn apply_edits(source: &str, edits: &[TextEditHunk]) -> String {
-        fn offset(source: &str, line: u32, col: u32) -> usize {
-            let mut start = 0usize;
-            for (n, l) in source.split('\n').enumerate() {
-                if n + 1 == line as usize {
-                    return start + (col as usize - 1).min(l.len());
-                }
-                start += l.len() + 1;
-            }
-            source.len()
-        }
-        let mut spans: Vec<(usize, usize, &str)> = edits
-            .iter()
-            .map(|e| {
-                (
-                    offset(source, e.range.start_line, e.range.start_col),
-                    offset(source, e.range.end_line, e.range.end_col),
-                    e.new_text.as_str(),
-                )
-            })
-            .collect();
-        spans.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let mut out = source.to_owned();
-        for (s, e, t) in spans {
-            out.replace_range(s..e, t);
-        }
-        out
+        apply_line_col_edits(source, edits)
     }
 
     #[test]
@@ -1310,6 +1344,36 @@ mod tests {
             edits.is_empty(),
             "untouched range must stay empty: {edits:?}"
         );
+        Ok(())
+    }
+
+    /// Two lines that are alike after formatting can pair up wrongly in a
+    /// line diff, and a range then keeps a deletion without the insertion it
+    /// belongs with. Whatever the range, the edits must keep every token.
+    #[test]
+    fn format_range_never_drops_or_repeats_a_statement() -> ProtoResult<()> {
+        use nitpick_proto::ports::{FormatterPort, SyntaxEnginePort};
+        let fmt = NitpickFormatter::new();
+        let cfg = default_cfg();
+        let src = "func:f = NIL() {\nint32:a=1i32;\n    x += 1i32;\n    x+=1i32;\n};\n";
+        let cst = nitpick_syntax::SyntaxEngine::new().parse_cst(src);
+        for line in 1..=5u32 {
+            let edits = fmt.format_range(
+                &cst,
+                LineColRange {
+                    start_line: line,
+                    start_col: 1,
+                    end_line: line,
+                    end_col: 40,
+                },
+                &cfg,
+            )?;
+            let patched = apply_edits(src, &edits);
+            assert!(
+                verify_token_stream_equivalence(src, &patched).is_ok(),
+                "range on line {line} changed the program:\n{patched}"
+            );
+        }
         Ok(())
     }
 
