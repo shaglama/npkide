@@ -4,10 +4,11 @@
 //! end in `exit <literal>`. When the status a run ended with is written by one
 //! arm and by nothing else in the program, the run ended in that arm. This is
 //! a reading of the source, like the other source views: it names an arm only
-//! when no other `exit` could have produced the same status. One repetition
-//! is expected and allowed: the `exit` that closes `failsafe` after its pick
-//! usually writes the `(*)` arm's status again, and that status still means
-//! the catch-all.
+//! when no other `exit` could have produced the same status. The `exit`
+//! that closes `failsafe` after its pick usually writes the `(*)` arm's status
+//! again. That status still means the catch-all when every named arm ends in
+//! an `exit` of its own, since no named arm then reaches the closing one.
+//! When a named arm might run off its end, the status names nothing.
 
 use std::collections::BTreeSet;
 
@@ -25,6 +26,10 @@ pub struct FailsafeArm {
     pub exit_statuses: BTreeSet<u8>,
     /// Whether one of its `exit` statements takes a computed value.
     pub computed_exit: bool,
+    /// Whether its last statement is a plain `exit`, so that a run which took
+    /// it never reaches the lines after the pick. Any other ending counts as
+    /// one that might, even an `if` whose branches both exit.
+    pub ends_in_exit: bool,
     pub line: u32,
 }
 
@@ -38,7 +43,7 @@ pub struct ExitMap {
     other_computed: bool,
     /// Statuses written in `failsafe` after its `pick`, where a run arrives
     /// when the arm it took did not exit. By convention this repeats the
-    /// `(*)` arm's status, and then it still means "no named arm".
+    /// `(*)` arm's status. See `arm_for_status` for when that still means `(*)`.
     after_pick_statuses: BTreeSet<u8>,
     /// Whether the file declares `main` or `failsafe`, as only a program's root does.
     pub is_program_root: bool,
@@ -212,7 +217,11 @@ impl ExitMap {
             return None;
         }
         if arm.wildcard {
-            return Some("*".to_owned());
+            // The lines after the pick write it too: it is the catch-all's
+            // only when no named arm can reach them.
+            let certain = !self.after_pick_statuses.contains(&status)
+                || self.arms.iter().all(|a| a.wildcard || a.ends_in_exit);
+            return certain.then(|| "*".to_owned());
         }
         // A named arm shares its status with the lines after the pick: the
         // run may have gone through another arm that did not exit.
@@ -261,6 +270,43 @@ pub(crate) fn error_pick_arms(func: &SyntaxNode) -> Vec<SyntaxNode> {
     })
 }
 
+/// Whether an arm's `{ ... }` has a plain `exit <value>;` as its last statement.
+fn ends_in_exit(body: &[&LexToken<'_>]) -> bool {
+    if body.first().is_none_or(|t| t.kind != SyntaxKind::LBrace) {
+        return false;
+    }
+    let mut depth = 0usize;
+    // Whether the next token begins a statement written directly in the body.
+    let mut starts_statement = false;
+    let mut last_is_exit = false;
+    for tok in body {
+        match tok.kind {
+            SyntaxKind::LBrace | SyntaxKind::LParen | SyntaxKind::LBracket => {
+                if depth == 1 && starts_statement {
+                    last_is_exit = false;
+                }
+                depth += 1;
+                starts_statement = depth == 1;
+            }
+            SyntaxKind::RBrace | SyntaxKind::RParen | SyntaxKind::RBracket => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return last_is_exit;
+                }
+                starts_statement = depth == 1 && tok.kind == SyntaxKind::RBrace;
+            }
+            SyntaxKind::Semi => starts_statement = depth == 1,
+            _ => {
+                if depth == 1 && starts_statement {
+                    last_is_exit = tok.kind == SyntaxKind::Keyword && tok.text == "exit";
+                }
+                starts_statement = false;
+            }
+        }
+    }
+    false
+}
+
 /// Reads one `pick` arm: the names between its parentheses and its exits.
 pub(crate) fn read_arm(text: &str, line: u32) -> FailsafeArm {
     let (tokens, _) = lex(text);
@@ -288,9 +334,11 @@ pub(crate) fn read_arm(text: &str, line: u32) -> FailsafeArm {
         wildcard,
         exit_statuses: BTreeSet::new(),
         computed_exit: false,
+        ends_in_exit: false,
         line,
     };
     let body_start = close.map_or(0, |close| close + 1);
+    arm.ends_in_exit = ends_in_exit(&code[body_start..]);
     for idx in body_start..code.len() {
         if code[idx].kind == SyntaxKind::Keyword && code[idx].text == "exit" {
             match exit_value(&code, idx) {

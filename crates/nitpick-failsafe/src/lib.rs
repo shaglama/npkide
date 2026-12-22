@@ -1218,10 +1218,11 @@ mod tests {
         let failsafe = |before: &str, after: &str| {
             format!("func:failsafe = int32(Error:e) {{\n{before}    pick (e) {{\n        (HeapOom) {{ exit 92i32; }},\n        (WildLeak) {{ cleanup(); }},\n        (*) {{ exit 99i32; }}\n    }}\n{after}}};\n")
         };
-        // The usual shape: the closing exit repeats the catch-all's status.
+        // The closing exit repeats the catch-all's status. A run that went
+        // through `WildLeak`, which does not exit, ends with 99 as well.
         let usual = exits::ExitMap::read(&failsafe("", "    exit 99i32;\n"));
         assert_eq!(usual.arm_for_status(92).as_deref(), Some("HeapOom"));
-        assert_eq!(usual.arm_for_status(99).as_deref(), Some("*"));
+        assert_eq!(usual.arm_for_status(99), None);
         // The closing exit writes a named arm's status: a run that went
         // through `WildLeak`, which does not exit, ends with 92 as well.
         let shared = exits::ExitMap::read(&failsafe("", "    exit 92i32;\n"));
@@ -1234,7 +1235,7 @@ mod tests {
             "    exit 99i32;\n",
         ));
         assert_eq!(early.arm_for_status(92), None);
-        assert_eq!(early.arm_for_status(99).as_deref(), Some("*"));
+        assert_eq!(early.arm_for_status(99), None);
         let early_all = exits::ExitMap::read(&failsafe(
             "    if (quiet) { exit 99i32; }\n",
             "    exit 99i32;\n",
@@ -1254,6 +1255,40 @@ mod tests {
         // Each of these is a status the file writes, for whoever picks a new one.
         assert!(shared.writes_status(92) && early.writes_status(92) && usual.writes_status(99));
         assert!(!usual.writes_status(93));
+    }
+
+    #[test]
+    fn a_repeated_catch_all_status_names_it_only_when_every_named_arm_exits() {
+        let status_99 = |arm: &str| {
+            exits::ExitMap::read(&format!("func:failsafe = int32(Error:e) {{\n    pick (e) {{\n        (HeapOom) {{ exit 92i32; }},\n        (WildLeak) {{ {arm} }},\n        (*) {{ note(); exit 99i32; }}\n    }}\n    exit 99i32;\n}};\n"))
+                .arm_for_status(99)
+        };
+        // Every named arm ends in an `exit` of its own, so only the
+        // catch-all can end a run with 99.
+        for arm in [
+            "exit 96i32;",
+            "cleanup(); exit 96i32;",
+            "if (quiet) { cleanup(); } exit (96i32); // done\n",
+        ] {
+            assert_eq!(status_99(arm).as_deref(), Some("*"), "{arm}");
+        }
+        // An arm that can run off its end reaches the closing exit.
+        for arm in [
+            "",
+            "cleanup();",
+            "exit_code = 96i32;",
+            "if (quiet) { exit 96i32; }",
+            "if (quiet) { exit 96i32; } cleanup();",
+        ] {
+            assert_eq!(status_99(arm), None, "{arm}");
+        }
+        // A deliberate under-claim: both branches exit, so this arm never
+        // runs off its end, but only a plain `exit` as the last statement is
+        // read as ending the arm. Naming nothing is the safe answer.
+        assert_eq!(
+            status_99("if (quiet) { exit 96i32; } else { exit 97i32; }"),
+            None
+        );
     }
 
     #[test]
