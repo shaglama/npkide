@@ -829,10 +829,17 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
     let mut statement_indent: Option<(usize, usize)> = None;
 
     for (i, tok) in tokens.iter().enumerate() {
-        // Respect `// npkfmt: off` .. `// npkfmt: on` verbatim regions
+        // Respect `// npkfmt: off` .. `// npkfmt: on` verbatim regions. A
+        // directive that changes nothing, such as `on` with no region open, is
+        // an ordinary comment.
         if tok.kind == SyntaxKind::LineComment {
             let directive = tok.text.trim();
-            if directive == "// npkfmt: off" || directive == "// npkfmt: on" {
+            let switches = if verbatim_off {
+                directive == "// npkfmt: on"
+            } else {
+                directive == "// npkfmt: off"
+            };
+            if switches {
                 if directive.ends_with("off") && !out.is_empty() && !line_start {
                     out.push('\n');
                 }
@@ -1417,6 +1424,33 @@ mod tests {
         assert!(out.formatted_text.contains("// keep me"));
         assert!(out.formatted_text.contains("int32:x=1i32+2i32;"));
         assert!(out.formatted_text.contains("int32:y = 3i32 + 4i32;"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_directive_that_changes_nothing_is_an_ordinary_comment() -> ProtoResult<()> {
+        let fmt = NitpickFormatter::new();
+        for (src, want) in [
+            // `on` with no region open keeps its own line, indentation and blank line.
+            (
+                "mod:a;\n// npkfmt: on\nint32:y=3i32;\n",
+                "mod:a;\n// npkfmt: on\nint32:y = 3i32;\n",
+            ),
+            (
+                "func:f = int32() {\n    int32:y = 3i32;\n\n    // npkfmt: on\n    pass y;\n};\n",
+                "func:f = int32() {\n    int32:y = 3i32;\n\n    // npkfmt: on\n    pass y;\n};\n",
+            ),
+            // `off` inside a region is part of the region.
+            (
+                "mod:a;\n// npkfmt: off\nint32:x=1i32;\n    // npkfmt: off\nint32:z=2i32;\n// npkfmt: on\nint32:y=3i32;\n",
+                "mod:a;\n// npkfmt: off\nint32:x=1i32;\n    // npkfmt: off\nint32:z=2i32;\n// npkfmt: on\nint32:y = 3i32;\n",
+            ),
+        ] {
+            let out = fmt.format_source(src, &default_cfg())?;
+            assert_eq!(out.formatted_text, want);
+            let again = fmt.format_source(&out.formatted_text, &default_cfg())?;
+            assert_eq!(again.formatted_text, want);
+        }
         Ok(())
     }
 
