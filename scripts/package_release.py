@@ -60,6 +60,31 @@ def read_workspace_version() -> str:
     return str(cargo_toml["workspace"]["package"]["version"])
 
 
+# Where the README names this release outside its download and tag links.
+# Other versions in it, such as the solver's, are not this project's.
+README_VERSION = r"(\d+\.\d+\.\d+)"
+README_MENTIONS = (
+    rf"\b(?:npkide|nitpick-vscode|neovim-nitpick)-{README_VERSION}",
+    rf"\brelease/v{README_VERSION}",
+    rf"\bmeta/{README_VERSION}\.md",
+    rf"\b[Dd]ownload {README_VERSION}",
+    rf"\bchanged in {README_VERSION}",
+    rf"\b{README_VERSION} downloads\b",
+)
+
+
+def stale_readme_mentions(readme: str, version: str) -> list[str]:
+    """README lines that name another release in a file name, path or sentence."""
+    core = version.split("-", 1)[0]
+    return [
+        f"README.md:{number}: {match.group(0)!r} names {match.group(1)}, not {version}"
+        for number, line in enumerate(readme.splitlines(), start=1)
+        for pattern in README_MENTIONS
+        for match in re.finditer(pattern, line)
+        if match.group(1) != core
+    ]
+
+
 def check_version_consistency(version: str) -> None:
     """Every place the version is written down must agree, or the release
     ships an archive whose own README downloads the previous release."""
@@ -89,6 +114,7 @@ def check_version_consistency(version: str) -> None:
     tagged = set(re.findall(r"releases/tag/([^/)\s]+)", readme))
     if tagged and tagged != {version}:
         problems.append(f"README.md tag links point at {sorted(tagged)}, not {version}")
+    problems.extend(stale_readme_mentions(readme, version))
     if not (REPO_ROOT / "meta" / f"{version}.md").is_file():
         problems.append(f"meta/{version}.md (this release's notes) is missing")
     if problems:
