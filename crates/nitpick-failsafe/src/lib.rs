@@ -247,6 +247,85 @@ struct FnWalkState<'a> {
     call_sites: Vec<(String, u32, String)>,
 }
 
+/// Records what one statement's text can do: a division or trap after a
+/// registered defer is a hazard, each is a witness, and each call is a
+/// call site.
+fn check_statement(st: &str, ln: u32, state: &mut FnWalkState<'_>) {
+    let trimmed = st.trim().to_owned();
+    let divides = has_risky_division(st);
+    let traps = has_trap_operator(st);
+    if divides || traps {
+        if let Some(&dl) = state.defer_stack.last() {
+            if ln > dl {
+                state.defer_hazards.push(DeferHazard {
+                    fn_name: state.fn_name.to_owned(),
+                    uri: state.uri.to_owned(),
+                    defer_line: dl,
+                    trap_line: ln,
+                    trap_expr: trimmed.clone(),
+                    warning:
+                        "defer block is bypassed if this expression traps straight to `failsafe`"
+                            .to_owned(),
+                });
+            }
+        }
+        if divides {
+            state.direct_witnesses.push((
+                "DivByZero".to_owned(),
+                WitnessHop {
+                    fn_name: state.fn_name.to_owned(),
+                    uri: state.uri.to_owned(),
+                    line: ln,
+                    expr: trimmed.clone(),
+                    smt_discharged: None,
+                },
+            ));
+        }
+        if traps {
+            for err_id in trap_operator_error_ids(st) {
+                state.direct_witnesses.push((
+                    err_id,
+                    WitnessHop {
+                        fn_name: state.fn_name.to_owned(),
+                        uri: state.uri.to_owned(),
+                        line: ln,
+                        expr: trimmed.clone(),
+                        smt_discharged: None,
+                    },
+                ));
+            }
+        }
+    }
+    for callee in statement_callees(st) {
+        state.call_sites.push((callee, ln, trimmed.clone()));
+    }
+}
+
+/// The header of an `if`, loop or `pick` statement: its text before the
+/// body's `{`. The parser leaves these tokens flat under the statement.
+fn statement_header(node: &SyntaxNode) -> String {
+    let body_start = node.children().next().map(|c| c.text_range().start());
+    let end = node.text_range().end();
+    let mut header = String::new();
+    let mut depth = 0usize;
+    let mut tok = node.first_token();
+    while let Some(t) = tok {
+        let at = t.text_range().start();
+        if at >= end || body_start.is_some_and(|s| at >= s) {
+            break;
+        }
+        match t.kind() {
+            SyntaxKind::LParen | SyntaxKind::LBracket => depth += 1,
+            SyntaxKind::RParen | SyntaxKind::RBracket => depth = depth.saturating_sub(1),
+            SyntaxKind::LBrace if depth == 0 => break,
+            _ => {}
+        }
+        header.push_str(t.text());
+        tok = t.next_token();
+    }
+    header
+}
+
 fn walk_fn_node(node: &SyntaxNode, state: &mut FnWalkState<'_>) {
     match node.kind() {
         SyntaxKind::Block => {
@@ -267,52 +346,16 @@ fn walk_fn_node(node: &SyntaxNode, state: &mut FnWalkState<'_>) {
         }
         SyntaxKind::Stmt => {
             let st = node.text().to_string();
-            let trimmed = st.trim().to_owned();
             let ln = state.lines.line(usize::from(node.text_range().start()));
-            let divides = has_risky_division(&st);
-            let traps = has_trap_operator(&st);
-            if divides || traps {
-                if let Some(&dl) = state.defer_stack.last() {
-                    if ln > dl {
-                        state.defer_hazards.push(DeferHazard {
-                            fn_name: state.fn_name.to_owned(),
-                            uri: state.uri.to_owned(),
-                            defer_line: dl,
-                            trap_line: ln,
-                            trap_expr: trimmed.clone(),
-                            warning: "defer block is bypassed if this expression traps straight to `failsafe`".to_owned(),
-                        });
-                    }
-                }
-                if divides {
-                    state.direct_witnesses.push((
-                        "DivByZero".to_owned(),
-                        WitnessHop {
-                            fn_name: state.fn_name.to_owned(),
-                            uri: state.uri.to_owned(),
-                            line: ln,
-                            expr: trimmed.clone(),
-                            smt_discharged: None,
-                        },
-                    ));
-                }
-                if traps {
-                    for err_id in trap_operator_error_ids(&st) {
-                        state.direct_witnesses.push((
-                            err_id,
-                            WitnessHop {
-                                fn_name: state.fn_name.to_owned(),
-                                uri: state.uri.to_owned(),
-                                line: ln,
-                                expr: trimmed.clone(),
-                                smt_discharged: None,
-                            },
-                        ));
-                    }
-                }
-            }
-            for callee in statement_callees(&st) {
-                state.call_sites.push((callee, ln, trimmed.clone()));
+            check_statement(&st, ln, state);
+        }
+        SyntaxKind::IfStmt | SyntaxKind::LoopStmt | SyntaxKind::PickStmt => {
+            // The condition or scrutinee runs before the body, and can
+            // divide, trap or call just as a statement can.
+            let ln = state.lines.line(usize::from(node.text_range().start()));
+            check_statement(&statement_header(node), ln, state);
+            for child in node.children() {
+                walk_fn_node(&child, state);
             }
         }
         _ => {
@@ -1402,6 +1445,65 @@ mod tests {
             "expected main -> leaf witness chain: {:?}",
             dag.witness_paths
         );
+        Ok(())
+    }
+
+    #[test]
+    fn if_while_and_pick_headers_are_checked_like_statements() -> ProtoResult<()> {
+        let src = concat!(
+            "func:leaf = int32() {\n",
+            "    int32:v = bad() ?! ELeaf;\n",
+            "    pass v;\n",
+            "};\n",
+            "func:main = int32(int32:a, int32:b) {\n",
+            "    defer { close_fd(); }\n",
+            "    if (a / b > 0i32) {\n",
+            "        exit 1i32;\n",
+            "    } else if (b % a > 0i32) {\n",
+            "        exit 6i32;\n",
+            "    }\n",
+            "    while (next() ?! E9 > 0i32) {\n",
+            "        exit 2i32;\n",
+            "    }\n",
+            "    pick (a / b) {\n",
+            "        (0i32) { exit 3i32; },\n",
+            "        (*) { exit 4i32; }\n",
+            "    }\n",
+            "    if (leaf() > 0i32) {\n",
+            "        exit 5i32;\n",
+            "    }\n",
+            "    exit 0i32;\n",
+            "};\n",
+        );
+        let dag = FailsafeGraphAnalyzer::with_source("file:///ws/heads.npk", src)
+            .compute_failsafe_dag(
+                &NpkcAnalysisBundle {
+                    clean_exit: true,
+                    diagnostics: Vec::new(),
+                    reach_arms: vec!["ELeaf".into(), "E9".into(), "DivByZero".into()],
+                    raw_escape_refs: String::new(),
+                    smt_rows: Vec::new(),
+                    emitted_ll_path: None,
+                },
+                None,
+            )?;
+        // Each header that divides or traps runs after the defer.
+        let mut trap_lines: Vec<u32> = dag.defer_hazards.iter().map(|h| h.trap_line).collect();
+        trap_lines.sort_unstable();
+        assert_eq!(trap_lines, vec![7, 9, 12, 15], "{:?}", dag.defer_hazards);
+        let lines_for = |error_id: &str| -> BTreeSet<u32> {
+            dag.witness_paths
+                .iter()
+                .filter(|c| c.error_id == error_id)
+                .flat_map(|c| c.hops.iter())
+                .filter(|h| h.fn_name == "main")
+                .map(|h| h.line)
+                .collect()
+        };
+        assert_eq!(lines_for("DivByZero"), BTreeSet::from([7, 9, 15]));
+        assert_eq!(lines_for("E9"), BTreeSet::from([12]));
+        // A call made in a condition is a hop of the witness chain.
+        assert_eq!(lines_for("ELeaf"), BTreeSet::from([19]));
         Ok(())
     }
 }
