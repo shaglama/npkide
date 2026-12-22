@@ -52,9 +52,36 @@ fn staged_file(target: &Path, content: &str) -> ProtoResult<tempfile::NamedTempF
         tmp.as_file()
             .set_permissions(meta.permissions())
             .map_err(storage)?;
+    } else {
+        // A temporary file is made 0600; a new file should get the mode
+        // any other new file in the folder gets.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(new_file_mode()))
+                .map_err(storage)?;
+        }
     }
     tmp.as_file().sync_all().map_err(storage)?;
     Ok(tmp)
+}
+
+/// The mode `open(2)` gives a new file: 0666 less this process's umask, read
+/// from `/proc` (the lints forbid the `unsafe` a `umask` call needs);
+/// 022 is assumed when it cannot be read.
+#[cfg(unix)]
+fn new_file_mode() -> u32 {
+    let umask = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Umask:"))
+                .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
+        })
+        .unwrap_or(0o022);
+    0o666 & !umask
 }
 
 /// An unguessable proposal id. Sequential ids let any local caller find a
@@ -777,6 +804,28 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
 mod tests {
     use super::*;
     use nitpick_proto::domain::DiffHunkInput;
+
+    /// A file saved for the first time gets the mode any other new file in
+    /// the folder gets (0666 less the umask), not the temporary file's 0600.
+    #[cfg(unix)]
+    #[test]
+    fn new_files_get_the_usual_mode() -> ProtoResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        store.save_file("src/new_mod.npk", "mod:new_mod;\n", None)?;
+        let plain = dir.path().join("src").join("plain.npk");
+        fs::write(&plain, "mod:plain;\n").map_err(storage)?;
+        let mode = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        let saved = mode(&dir.path().join("src/new_mod.npk")).map_err(storage)?;
+        let usual = mode(&plain).map_err(storage)?;
+        assert_eq!(saved, usual, "saved {saved:o}, a plain new file {usual:o}");
+        // An existing file keeps its own mode.
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o640)).map_err(storage)?;
+        store.save_file("src/plain.npk", "mod:plain;\n// again\n", None)?;
+        assert_eq!(mode(&plain).map_err(storage)?, 0o640);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn late_analysis_cannot_replace_newer_proof_or_diagnostics() -> ProtoResult<()> {
