@@ -1,6 +1,6 @@
 {
   "name": "@nitpick/ide",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Anvil \u2014 Nitpick desktop and web IDE (Electron + Vite + React 19 + Monaco + Dockview)",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,8 +13,8 @@
     "start:electron": "electron electron/main.cjs"
   },
   "dependencies": {
-    "@nitpick/protocol": "0.1.0",
-    "@nitpick/ui-views": "0.1.0",
+    "@nitpick/protocol": "0.1.1",
+    "@nitpick/ui-views": "0.1.1",
     "dockview-core": "^8.11.1",
     "dockview-react": "^8.11.1",
     "monaco-editor": "^0.58.0",
