@@ -2,6 +2,7 @@
 #![deny(missing_debug_implementations)]
 
 use std::env;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,17 +36,83 @@ fn build_doctor_report() -> DoctorReport {
     }
 }
 
-fn print_help() {
-    println!("nitpickd {VERSION} — Unified Nitpick LSP/MCP daemon & Workbench API host");
-    println!();
-    println!("USAGE:");
-    println!("  nitpickd --version");
-    println!("  nitpickd --doctor [--json]");
-    println!("  nitpickd --print-config [--workspace PATH]");
-    println!("  nitpickd --lsp");
-    println!("  nitpickd --mcp [--port N] [--workspace PATH]");
-    println!("  nitpickd --serve-ui [--port N] [--workspace PATH] [--ui-dist PATH]");
-    println!("  nitpickd --help");
+fn doctor_text(report: &DoctorReport) -> String {
+    let mut lines = vec![format!(
+        "nitpickd {} (MCP {}) — toolchain doctor",
+        report.nitpickd_version, report.protocol_version
+    )];
+    for t in &report.tools {
+        let status = if t.working {
+            "OK"
+        } else if t.found {
+            "NOT USABLE"
+        } else if t.required {
+            "MISSING (required)"
+        } else {
+            "missing (optional)"
+        };
+        let loc = t.path.as_deref().unwrap_or("-");
+        let ver = t.version.as_deref().unwrap_or("");
+        let version = if ver.is_empty() {
+            String::new()
+        } else {
+            format!(" ({ver})")
+        };
+        lines.push(format!(
+            "  {:<14} {:<24} {}{}",
+            t.name, status, loc, version
+        ));
+    }
+    lines.push(format!(
+        "summary: {}",
+        if report.all_required_ok {
+            "ready"
+        } else {
+            "required tools are missing or not usable"
+        }
+    ));
+    lines.join("\n")
+}
+
+/// Writes `text` and a line break to stdout in one piece. Returns false if
+/// its reader is gone, which `println!` would turn into a panic.
+fn say(text: &str) -> std::io::Result<bool> {
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(format!("{text}\n").as_bytes())
+        .and_then(|()| stdout.flush());
+    match written {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Prints a report and ends with `code`, also when its reader stopped early.
+fn report(text: &str, code: ExitCode) -> ExitCode {
+    match say(text) {
+        Ok(_) => code,
+        Err(e) => {
+            eprintln!("nitpickd: cannot write to stdout: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn help() -> String {
+    [
+        &format!("nitpickd {VERSION} — Unified Nitpick LSP/MCP daemon & Workbench API host"),
+        "",
+        "USAGE:",
+        "  nitpickd --version",
+        "  nitpickd --doctor [--json]",
+        "  nitpickd --print-config [--workspace PATH]",
+        "  nitpickd --lsp",
+        "  nitpickd --mcp [--port N] [--workspace PATH]",
+        "  nitpickd --serve-ui [--port N] [--workspace PATH] [--ui-dist PATH]",
+        "  nitpickd --help",
+    ]
+    .join("\n")
 }
 
 fn http_options(args: &[String]) -> Result<(PathBuf, u16, Option<PathBuf>), String> {
@@ -214,20 +281,27 @@ async fn run_http_server(
     } else {
         None
     };
+    let mut hello = Vec::new();
     if let Some(url) = endpoint {
-        println!("nitpickd {VERSION} listening on {url}");
+        hello.push(format!("nitpickd {VERSION} listening on {url}"));
         if serve_ui {
             // The one address that opens the workbench: it carries the
             // token, which the page served at `/` does not.
-            println!("  Open Anvil   : {}", workbench_link(&url, &state.ui_token));
+            hello.push(format!(
+                "  Open Anvil   : {}",
+                workbench_link(&url, &state.ui_token)
+            ));
         }
     }
     if let Some((path, session, _)) = &session {
-        println!("nitpickd {VERSION} listening on {}", path.display());
+        hello.push(format!(
+            "nitpickd {VERSION} listening on {}",
+            path.display()
+        ));
         if let Some(url) = mcp_url {
-            println!("  MCP endpoint : {url}");
+            hello.push(format!("  MCP endpoint : {url}"));
         }
-        println!("  Session file : {}", session.display());
+        hello.push(format!("  Session file : {}", session.display()));
     }
     let router = build_router(state.clone());
     let http = async {
@@ -242,10 +316,14 @@ async fn run_http_server(
         };
         serve_socket(listener, nitpick_mcp::transport::socket_router(state)).await
     };
-    let served = tokio::select! {
-        () = stop => Ok(()),
-        result = http => result,
-        result = unix => result,
+    let served = match say(&hello.join("\n")) {
+        Ok(true) => tokio::select! {
+            () = stop => Ok(()),
+            result = http => result,
+            result = unix => result,
+        },
+        Ok(false) => Err(std::io::Error::other("stdout is closed; not serving")),
+        Err(e) => Err(e),
     };
     if let Some((path, session, secret)) = &session {
         remove_session_and_token_files(&workspace, path, session, secret);
@@ -302,12 +380,10 @@ fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()>> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
-        return ExitCode::SUCCESS;
+        return report(&help(), ExitCode::SUCCESS);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("nitpickd {VERSION}");
-        return ExitCode::SUCCESS;
+        return report(&format!("nitpickd {VERSION}"), ExitCode::SUCCESS);
     }
     if args.iter().any(|a| a == "--print-config") {
         let folder = match print_config_folder(&args) {
@@ -318,10 +394,7 @@ fn main() -> ExitCode {
             }
         };
         return match merged_config_json(&folder) {
-            Ok(json) => {
-                println!("{json}");
-                ExitCode::SUCCESS
-            }
+            Ok(json) => report(&json, ExitCode::SUCCESS),
             Err(error) => {
                 eprintln!("nitpickd: {error}");
                 ExitCode::FAILURE
@@ -333,52 +406,24 @@ fn main() -> ExitCode {
         eprintln!("nitpickd: {note}");
     }
     if args.iter().any(|a| a == "--doctor") {
-        let report = build_doctor_report();
-        if args.iter().any(|a| a == "--json") {
-            match serde_json::to_string_pretty(&report) {
-                Ok(json) => println!("{json}"),
+        let doctor = build_doctor_report();
+        let text = if args.iter().any(|a| a == "--json") {
+            match serde_json::to_string_pretty(&doctor) {
+                Ok(json) => json,
                 Err(err) => {
                     eprintln!("failed to serialize doctor report: {err}");
                     return ExitCode::FAILURE;
                 }
             }
         } else {
-            println!(
-                "nitpickd {} (MCP {}) — toolchain doctor",
-                report.nitpickd_version, report.protocol_version
-            );
-            for t in &report.tools {
-                let status = if t.working {
-                    "OK"
-                } else if t.found {
-                    "NOT USABLE"
-                } else if t.required {
-                    "MISSING (required)"
-                } else {
-                    "missing (optional)"
-                };
-                let loc = t.path.as_deref().unwrap_or("-");
-                let ver = t.version.as_deref().unwrap_or("");
-                if ver.is_empty() {
-                    println!("  {:<14} {:<24} {}", t.name, status, loc);
-                } else {
-                    println!("  {:<14} {:<24} {} ({})", t.name, status, loc, ver);
-                }
-            }
-            println!(
-                "summary: {}",
-                if report.all_required_ok {
-                    "ready"
-                } else {
-                    "required tools are missing or not usable"
-                }
-            );
-        }
-        return if report.all_required_ok {
+            doctor_text(&doctor)
+        };
+        let code = if doctor.all_required_ok {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         };
+        return report(&text, code);
     }
     if args.iter().any(|a| a == "--lsp") {
         return match nitpick_lsp::run_stdio_lsp() {
@@ -417,8 +462,7 @@ fn main() -> ExitCode {
     }
 
     eprintln!("unknown arguments: {}", args.join(" "));
-    print_help();
-    ExitCode::from(2)
+    report(&help(), ExitCode::from(2))
 }
 
 #[cfg(test)]
