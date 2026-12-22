@@ -35,18 +35,24 @@ npm run build
 
 ## Verify your change
 
-Run the checks before opening a pull request; CI runs the same list.
+Build first, then run the checks before opening a pull request. CI
+runs the same list, without the compiler.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+NITPICK_REQUIRE_TOOLS=1 cargo test --locked --workspace
 npm run typecheck
 npm test
 npm run verify:contracts
 python3 tests/e2e/run_e2e.py
 python3 tests/e2e/stdio.py
+python3 -B -m unittest discover -s tests/packaging
 ```
+
+`NITPICK_REQUIRE_TOOLS=1` fails a Rust test whose tool (the compiler,
+Z3 or lldb) is not installed. Leave it out if you do not have them all,
+and the test prints a `SKIPPED` line and passes instead.
 
 The e2e and browser suites skip the legs whose tools (the compiler,
 Z3, lldb, Chrome) are not installed, and say so in their output; a
@@ -74,7 +80,8 @@ python3 scripts/check_lexer_parity.py --formatter
   clippy with `-D warnings` are clean on main and stay that way.
 - **Record the change in `meta/unreleased.md`.** Do not bump version
   numbers: versions are taken when a release is cut, and the notes
-  accumulate in `meta/unreleased.md` until then.
+  accumulate in `meta/unreleased.md` until then. Each release folds the
+  file into its own note and removes it, so if it is not there, start it.
 - **Docs move with behaviour.** If a change alters something the
   README or `docs/` describes, update the description in the same
   change.
