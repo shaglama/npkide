@@ -219,9 +219,20 @@ fn refuse_wide_workspace(root: &Path, home: Option<PathBuf>) -> Result<(), Strin
             root.display()
         ));
     }
-    let home = home
-        .filter(|h| h.is_absolute())
-        .map(|h| h.canonicalize().unwrap_or(h));
+    let home = home.filter(|h| h.is_absolute()).map(|h| {
+        // A `..` after a folder that does not exist cannot be resolved, so
+        // it is taken out by name first.
+        h.canonicalize().unwrap_or_else(|_| {
+            let mut named = PathBuf::new();
+            for part in h.components() {
+                match part {
+                    std::path::Component::ParentDir => _ = named.pop(),
+                    part => named.push(part),
+                }
+            }
+            named.canonicalize().unwrap_or(named)
+        })
+    });
     if home.is_some_and(|h| h.starts_with(root)) {
         return Err(format!(
             "refusing to serve {}: it is or holds your home folder; open a project folder",

@@ -59,6 +59,30 @@ fn refuses_the_home_folder_and_its_parents() -> std::io::Result<()> {
 }
 
 #[test]
+fn refuses_the_home_folder_however_home_is_spelled() -> std::io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let data = scratch.path().join("data");
+    let home = data.join("someone");
+    std::fs::create_dir_all(&home)?;
+    let link = scratch.path().join("link");
+    std::os::unix::fs::symlink(&data, &link)?;
+    // `missing` does not exist, so the system cannot resolve these.
+    for spelled in ["data/missing/../someone", "link/missing/../someone"] {
+        let spelled = scratch.path().join(spelled);
+        let Some((code, stderr)) = start(&home, &spelled, scratch.path())? else {
+            return Err(std::io::Error::other(format!(
+                "nitpickd served {} with HOME={}",
+                home.display(),
+                spelled.display()
+            )));
+        };
+        assert_ne!(code, 0, "{stderr}");
+        assert!(stderr.contains("home folder"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_the_file_system_root() -> std::io::Result<()> {
     let scratch = tempfile::tempdir()?;
     let home = scratch.path().join("home");
