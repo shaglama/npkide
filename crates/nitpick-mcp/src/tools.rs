@@ -535,8 +535,19 @@ pub async fn dispatch_tool_call(
                 .get("relPath")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing relPath".to_owned()))?;
-            let line = args.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
-            let col = args.get("col").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let position = |key: &str| match args.get(key) {
+                None => Ok(1),
+                Some(value) => value
+                    .as_u64()
+                    .filter(|n| *n >= 1)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or((
+                        -32602,
+                        format!("{key} must be an integer from 1 to {}", u32::MAX),
+                    )),
+            };
+            let line = position("line")?;
+            let col = position("col")?;
             state
                 .wb
                 .open_location(rel, line, col)
@@ -785,6 +796,48 @@ mod tests {
         assert_eq!(records.len(), 50);
         assert_eq!(records[0]["markdown"], "1");
         assert_eq!(records[49]["markdown"], "50");
+        Ok(())
+    }
+
+    /// A line or column that does not fit is refused, not cut down to
+    /// another place in the file.
+    #[tokio::test]
+    async fn open_location_refuses_a_position_that_does_not_fit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::build_with_state(
+            dir.path().into(),
+            "test".into(),
+            None,
+            dir.path().join("state"),
+        )?;
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        for args in [
+            json!({"relPath": "a.npk", "line": 4294967297_u64}),
+            json!({"relPath": "a.npk", "line": 2, "col": 4294967296_u64}),
+            json!({"relPath": "a.npk", "line": 0}),
+            json!({"relPath": "a.npk", "line": -3}),
+            json!({"relPath": "a.npk", "col": "7"}),
+        ] {
+            let result = dispatch_tool_call(&state, "ide.workbench.open_location", &args).await;
+            assert!(matches!(result, Err((-32602, _))), "{args}: {result:?}");
+        }
+        let args = json!({"relPath": "a.npk", "line": 4294967295_u64, "col": 3});
+        dispatch_tool_call(&state, "ide.workbench.open_location", &args)
+            .await
+            .map_err(|(_, why)| why)?;
+        let context = state.wb.get_context().await?;
+        assert_eq!(context.cursor_line, u32::MAX);
+        assert_eq!(context.cursor_col, 3);
+        dispatch_tool_call(
+            &state,
+            "ide.workbench.open_location",
+            &json!({"relPath": "a.npk"}),
+        )
+        .await
+        .map_err(|(_, why)| why)?;
+        let context = state.wb.get_context().await?;
+        assert_eq!((context.cursor_line, context.cursor_col), (1, 1));
         Ok(())
     }
 
