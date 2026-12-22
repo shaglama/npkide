@@ -156,6 +156,17 @@ fn type_range(target_type: &str) -> IntInterval {
     }
 }
 
+/// Whether every value of the type is a whole number. `tfp64`, `flt64`,
+/// `frac32` and the like have values between them, and an unknown type may.
+fn holds_whole_numbers(target_type: &str) -> bool {
+    let t = target_type.trim();
+    matches!(t, "trit" | "tryte" | "nit" | "nyte")
+        || ["uint", "int", "tbb"].iter().any(|family| {
+            t.strip_prefix(family)
+                .is_some_and(|bits| bits.parse::<u32>().is_ok())
+        })
+}
+
 /// The rule a `limit<name>` clause pulls in, if this clause is one.
 fn clause_limit_ref(clause: &str) -> Option<String> {
     let compact: String = clause.split_whitespace().collect();
@@ -1147,10 +1158,29 @@ impl LimitRulePort for LimitRuleAnalyzer {
             |t| type_range(t),
         );
         let sub = sub.intersect(sub_type);
+        let cannot_decide = |why: &str| NitpickProtoError::StorageOrIo {
+            detail: format!("cannot decide whether {sub_rule} is subsumed by {super_rule}: {why}"),
+        };
+        // The hulls and the search below step through whole numbers. They
+        // prove nothing for a type that has values between them.
+        let whole = [sub_rule, super_rule].iter().all(|rule| {
+            self.known_target_types
+                .get(*rule)
+                .is_some_and(|t| holds_whole_numbers(t))
+        });
+        let proven = || {
+            if whole {
+                Ok(None)
+            } else {
+                Err(cannot_decide(
+                    "their type has values between the whole numbers",
+                ))
+            }
+        };
         // Vacuously empty interval subsumes everything.
         if let (Some(lo), Some(hi)) = (sub.min, sub.max) {
             if lo > hi {
-                return Ok(None);
+                return proven();
             }
         }
         let sfx = self
@@ -1181,9 +1211,6 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 (Some(true), Some(false)) => Some(true),
                 _ => None,
             }
-        };
-        let cannot_decide = |why: &str| NitpickProtoError::StorageOrIo {
-            detail: format!("cannot decide whether {sub_rule} is subsumed by {super_rule}: {why}"),
         };
         let mut candidates: Vec<i128> = vec![0, -1, 1];
         for bound in [sub.min, sub.max, sup.min, sup.max].into_iter().flatten() {
@@ -1241,7 +1268,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 }
             }
             if hull_decided && !unknown {
-                return Ok(None);
+                return proven();
             }
             return Err(cannot_decide(if unknown {
                 "a clause could not be evaluated"
@@ -1257,7 +1284,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
             .get(super_rule)
             .is_some_and(|clauses| clauses.iter().all(|c| is_interval_clause(c)))
         {
-            return Ok(None);
+            return proven();
         }
         // Otherwise its other clauses (`$ != k`, `$ % m == r`, transitive
         // `limit<...>`) are checked on the candidates. Finding no
@@ -1272,7 +1299,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
             }
         }
         if hull_decided && !unknown {
-            return Ok(None);
+            return proven();
         }
         Err(cannot_decide(if unknown {
             "a clause could not be evaluated"
@@ -1719,5 +1746,42 @@ func:main = int32() {
             Some("101u8")
         );
         Ok(())
+    }
+
+    /// The proofs count whole numbers, and a fraction can lie between two of
+    /// them: 0.5 is above 0 and not at least 1.
+    #[tokio::test]
+    async fn subsumption_is_not_claimed_for_types_with_fractions() {
+        for (ty, sub, sup) in [
+            ("tfp64", "$ > 0tfp64", "$ >= 1tfp64"),
+            ("tfp64", "$ > 0tfp64, $ < 1tfp64", "$ >= 5tfp64"),
+            (
+                "tfp64",
+                "$ >= 0tfp64, $ <= 10tfp64",
+                "$ >= 0tfp64, $ <= 10tfp64, $ != 0.5tfp64",
+            ),
+            (
+                "flt64",
+                "$ >= 0i32, $ <= 10i32",
+                "$ >= 0i32, $ <= 10i32, $ != 0.5flt64",
+            ),
+            ("flt64", "$ > 0i32", "$ >= 1i32"),
+        ] {
+            let src =
+                format!("Rules<{ty}>:r_sub = {{ {sub} }};\nRules<{ty}>:r_sup = {{ {sup} }};\n");
+            let answer = LimitRuleAnalyzer::from_source(&src)
+                .check_rule_subsumption("r_sub", "r_sup")
+                .await;
+            assert!(
+                matches!(&answer, Err(e) if e.to_string().contains("cannot decide")),
+                "{src}{answer:?}"
+            );
+        }
+        // A value checked against both rules still refutes it.
+        let src = "Rules<tfp64>:r_sub = { $ >= 0tfp64 };\nRules<tfp64>:r_sup = { $ >= 5tfp64 };\n";
+        let answer = LimitRuleAnalyzer::from_source(src)
+            .check_rule_subsumption("r_sub", "r_sup")
+            .await;
+        assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
     }
 }
