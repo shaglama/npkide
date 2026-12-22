@@ -17,7 +17,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
@@ -134,6 +134,36 @@ def add_dir_to_tar(
             add_file_to_tar(tf, fpath, f"{arc_prefix}/{rel_path}")
 
 
+def git_lines(root: Path, *args: str) -> list[str]:
+    """Runs git in `root` and returns its NUL-separated output."""
+    out = subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True).stdout
+    return [entry for entry in out.decode("utf-8", "surrogateescape").split("\0") if entry]
+
+
+def dirty_paths(root: Path) -> list[str]:
+    """Changed, staged or untracked files (`git status`), ignored ones left out.
+
+    A release is packed from the commit, so these must not exist.
+    """
+    return git_lines(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+
+
+def tracked_files(root: Path, rel_dir: str) -> list[str]:
+    """The files git tracks under `rel_dir`, as repository paths."""
+    return sorted(git_lines(root, "ls-files", "-z", "--", rel_dir))
+
+
+def add_source_dir_to_tar(tf: tarfile.TarFile, root: Path, rel_dir: str, arc_prefix: str,
+                          skip_dirs: set[str] | None = None) -> None:
+    """Adds the files git tracks under `rel_dir`, never untracked or ignored ones."""
+    skip = DEFAULT_SKIP_DIRS | (skip_dirs or set())
+    for rel in tracked_files(root, rel_dir):
+        sub = PurePosixPath(rel).relative_to(rel_dir)
+        if skip.intersection(sub.parts[:-1]) or sub.name.endswith((".tsbuildinfo", ".pyc")):
+            continue
+        add_file_to_tar(tf, root / rel, f"{arc_prefix}/{sub.as_posix()}")
+
+
 @contextmanager
 def reproducible_tar(path: Path):
     # Tar member times alone do not control the timestamp in the gzip header.
@@ -199,18 +229,20 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             f"{bundle_name}/share/nitpick-ide/lldb/npk_lldb_formatters.py",
             mode=0o755,
         )
-        add_dir_to_tar(
+        add_source_dir_to_tar(
             tf,
-            REPO_ROOT / "packaging" / "onboarding",
+            REPO_ROOT,
+            "packaging/onboarding",
             f"{bundle_name}/share/nitpick-ide/onboarding",
         )
-        add_dir_to_tar(
+        add_source_dir_to_tar(
             tf,
-            REPO_ROOT / "grammars",
+            REPO_ROOT,
+            "grammars",
             f"{bundle_name}/share/nitpick-ide/grammars",
             skip_dirs={"node_modules", "build", ".git"},
         )
-        add_dir_to_tar(tf, REPO_ROOT / "docs", f"{bundle_name}/docs")
+        add_source_dir_to_tar(tf, REPO_ROOT, "docs", f"{bundle_name}/docs")
         for rel in (
             "README.md",
             "packages/nitpick-vscode/README.md",
@@ -220,9 +252,12 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/{rel}", mode=0o644)
         # Every release record, discovered rather than listed: a hardcoded
         # list silently omitted the newest release's own notes.
-        for meta_file in sorted((REPO_ROOT / "meta").glob("*.md")):
+        for rel in tracked_files(REPO_ROOT, "meta"):
+            meta_file = PurePosixPath(rel)
+            if meta_file.parent.as_posix() != "meta" or meta_file.suffix != ".md":
+                continue
             add_file_to_tar(
-                tf, meta_file, f"{bundle_name}/meta/{meta_file.name}", mode=0o644,
+                tf, REPO_ROOT / rel, f"{bundle_name}/meta/{meta_file.name}", mode=0o644,
             )
         notices = npm_notices((
             "react", "react-dom", "scheduler", "dockview", "dockview-react", "dockview-core",
@@ -323,10 +358,9 @@ def build_vsix(version: str, out_dir: Path) -> Path:
 def build_neovim_bundle(version: str, out_dir: Path) -> Path:
     bundle_name = f"neovim-nitpick-{version}"
     archive_path = out_dir / f"{bundle_name}.tar.gz"
-    nvim_dir = REPO_ROOT / "editors" / "neovim-nitpick"
 
     with reproducible_tar(archive_path) as tf:
-        add_dir_to_tar(tf, nvim_dir, bundle_name)
+        add_source_dir_to_tar(tf, REPO_ROOT, "editors/neovim-nitpick", bundle_name)
         add_file_to_tar(tf, REPO_ROOT / "LICENSE", f"{bundle_name}/LICENSE", mode=0o644)
 
     return archive_path
@@ -358,6 +392,14 @@ def main() -> int:
             f"{read_workspace_version()}; bump the workspace version instead"
         )
     check_version_consistency(version)
+    # Pack the commit: the archives' source files come from git, and a
+    # changed or untracked file would make them differ from it.
+    dirty = dirty_paths(REPO_ROOT)
+    if dirty:
+        parser.error(
+            "commit or remove these changes first; a release is packed from the commit:\n  "
+            + "\n  ".join(dirty)
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     # Never remove user files from --out-dir. Publish only the four artifacts
     # after all builds and checksums have succeeded.
