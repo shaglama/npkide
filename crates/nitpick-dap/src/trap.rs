@@ -245,6 +245,18 @@ pub async fn trap_backtrace(
                 .to_owned(),
         );
     }
+    // LLDB also reads its settings line by line: what follows a line break in
+    // an argument would run as a debugger command. No other control character
+    // is known to reach the program as given either, so none is passed.
+    if let Some(c) = program_args
+        .iter()
+        .flat_map(|arg| arg.chars())
+        .find(|c| c.is_control())
+    {
+        return Err(format!(
+            "Trace cannot pass an argument containing a control character ({c:?}) to the program: LLDB would run what follows a line break. Use Compare for that argument."
+        ));
+    }
     let lldb = discover_lldb()
         .ok_or("lldb not found on PATH (install LLDB 20; `nitpickd --doctor` lists the tools)")?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -632,6 +644,35 @@ mod tests {
             matches!(&refused, Err(e) if e.contains("backtick")),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// LLDB reads its settings line by line, so what follows a line break in
+    /// a program argument would run as a debugger command, `platform shell`
+    /// included. Such an argument is refused before anything is built.
+    #[tokio::test]
+    async fn trap_refuses_control_characters_in_arguments() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("trapdemo.npk");
+        std::fs::write(&file, TRAPPING).map_err(|e| e.to_string())?;
+        let path = file.display().to_string();
+        for arg in [
+            "a\"\nplatform shell true\nversion",
+            "a\rversion",
+            "a\r\nversion",
+            "a\n",
+            "\0",
+            "a\tb",
+            "\u{1b}[0m",
+            "\u{7f}",
+            "\u{85}",
+        ] {
+            let refused = trap_backtrace(&path, &["ok".to_owned(), arg.to_owned()], false).await;
+            assert!(
+                matches!(&refused, Err(e) if e.contains("control character")),
+                "argument {arg:?}: {refused:?}"
+            );
+        }
         Ok(())
     }
 

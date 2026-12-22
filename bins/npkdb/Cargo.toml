@@ -16,3 +16,6 @@ nitpick-dap = { path = "../../crates/nitpick-dap" }
 nitpick-hir = { path = "../../crates/nitpick-hir" }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
