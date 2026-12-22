@@ -127,3 +127,20 @@ fn a_private_files_text_is_never_readable_by_others() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+/// Replacing a file needs only write permission on its folder, so npkfmt has
+/// to look at the file's own mode to leave a read-only one alone.
+#[test]
+fn a_read_only_file_is_refused_and_kept() -> std::io::Result<()> {
+    let scratch = Scratch::new("read-only")?;
+    let file = scratch.0.join("kept.npk");
+    let original = cramped_source();
+    fs::write(&file, &original)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+    let out = npkfmt(&file)?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(fs::read_to_string(&file)?, original);
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o444);
+    assert_eq!(fs::read_dir(&scratch.0)?.count(), 1);
+    Ok(())
+}
