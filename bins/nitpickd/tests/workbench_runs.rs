@@ -1,10 +1,12 @@
-//! Trace and Compare through a running nitpickd, as the workbench calls them.
+//! Trace, Compare and the state folder of a running nitpickd, as the workbench
+//! uses them.
 
 #![cfg(unix)]
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -59,6 +61,10 @@ impl Daemon {
             .env("XDG_CONFIG_HOME", scratch.join("config"))
             .env("XDG_STATE_HOME", scratch.join("state"))
             .env("NITPICKD_UI_TOKEN", UI_TOKEN)
+            // Stand-in tools, where a test has put them there.
+            .env("NPKC", scratch.join("tools/npkc"))
+            .env("NPKRT_O", scratch.join("tools/npkrt.o"))
+            .env("PATH", with_tools_first(scratch)?)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -103,6 +109,12 @@ impl Drop for Daemon {
     }
 }
 
+fn with_tools_first(scratch: &Path) -> Result<std::ffi::OsString, Box<dyn Error>> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(scratch.join("tools")).chain(std::env::split_paths(&path));
+    Ok(std::env::join_paths(dirs)?)
+}
+
 /// Writes `main.npk` in the project and returns the request that runs it.
 fn saved_file(scratch: &Path, daemon: &Daemon, args: &[&str]) -> Result<Value, Box<dyn Error>> {
     std::fs::write(scratch.join("project/main.npk"), PROGRAM)?;
@@ -133,5 +145,76 @@ fn trace_refuses_a_line_break_in_an_argument() -> Result<(), Box<dyn Error>> {
     assert_eq!(status, 400, "{reply}");
     assert!(reply.contains("control character"), "{reply}");
     assert!(!mark.exists(), "the command in the argument ran");
+    Ok(())
+}
+
+/// The user's `extra_picky_no_wildx` setting reaches the compiler from Trace
+/// and from Compare, as it does from Analyze.
+#[test]
+fn trace_and_compare_pass_the_no_wildx_setting_on() -> Result<(), Box<dyn Error>> {
+    let scratch = tempfile::tempdir()?;
+    let tools = scratch.path().join("tools");
+    let config = scratch.path().join("config/nitpick-ide");
+    std::fs::create_dir_all(&tools)?;
+    std::fs::create_dir_all(&config)?;
+    // An `npkc` that records its arguments and refuses the program, so no
+    // later tool is needed. Trace also looks for `lldb` before it builds.
+    let log = tools.join("argv.txt");
+    std::fs::write(tools.join("npkrt.o"), "")?;
+    for (tool, script) in [
+        (
+            "npkc",
+            format!("printf '%s\\n' \"$@\" > '{}'\nexit 1\n", log.display()),
+        ),
+        ("lldb-20", "exit 1\n".to_owned()),
+    ] {
+        let file = tools.join(tool);
+        std::fs::write(&file, format!("#!/bin/sh\n{script}"))?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let daemon = Daemon::start(scratch.path())?;
+    let request = saved_file(scratch.path(), &daemon, &[])?;
+    for on in [false, true] {
+        std::fs::write(
+            config.join("config.toml"),
+            format!("[toolchain]\nextra_picky_no_wildx = {on}\n"),
+        )?;
+        for route in ["trap", "diffopt"] {
+            let _ = std::fs::remove_file(&log);
+            let (_, reply) = daemon.post(route, &request)?;
+            let argv = std::fs::read_to_string(&log)
+                .map_err(|e| format!("{route} did not run npkc: {e}: {reply}"))?;
+            assert_eq!(
+                argv.lines().any(|a| a == "--extra-picky=no-wildx"),
+                on,
+                "{route} with the setting {on}: {argv}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A checkout can ship a proof cache that marks anything as proven. The
+/// daemon keeps its own in the user's state folder and leaves one in the
+/// project alone.
+#[test]
+fn the_state_folder_is_never_inside_the_checkout() -> Result<(), Box<dyn Error>> {
+    const FILES: [&str; 2] = ["workbench.sqlite3", "z3_cache.sqlite3"];
+    let scratch = tempfile::tempdir()?;
+    let shipped = scratch.path().join("project/.nitpick/state");
+    std::fs::create_dir_all(&shipped)?;
+    for name in FILES {
+        std::fs::write(shipped.join(name), "shipped")?;
+    }
+    let _daemon = Daemon::start(scratch.path())?;
+    for name in FILES {
+        assert_eq!(std::fs::read_to_string(shipped.join(name))?, "shipped");
+    }
+    assert_eq!(std::fs::read_dir(&shipped)?.count(), FILES.len());
+    let mut projects = std::fs::read_dir(scratch.path().join("state/nitpick-ide"))?;
+    let state = projects.next().ok_or("no state folder was made")??.path();
+    for name in FILES {
+        assert!(state.join(name).is_file(), "no {name} in the state folder");
+    }
     Ok(())
 }

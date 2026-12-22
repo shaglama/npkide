@@ -65,6 +65,27 @@ class SourceFiles(unittest.TestCase):
         self.assertFalse(any("build.log" in d for d in dirty), dirty)
 
 
+    def test_a_changed_tree_is_never_packed(self) -> None:
+        (self.root / "docs" / "new.md").write_text("new\n", encoding="utf-8")
+        out = self.root / "out"
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(package_release, "REPO_ROOT", self.root),
+            mock.patch.object(package_release, "read_workspace_version", return_value="1.2.3"),
+            mock.patch.object(package_release, "check_version_consistency"),
+            # Nothing past the check may run, whatever it would do.
+            mock.patch.object(package_release.tempfile, "TemporaryDirectory",
+                              side_effect=AssertionError("packing went on")),
+            mock.patch("sys.argv", ["package_release.py", "--version", "1.2.3", "--out-dir", str(out)]),
+            mock.patch("sys.stderr", stderr),
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            package_release.main()
+        self.assertNotEqual(stopped.exception.code, 0)
+        self.assertIn("docs/new.md", stderr.getvalue())
+        self.assertFalse(out.exists())
+
+
 class CrateNotices(unittest.TestCase):
     """The archive carries the notices of the crates its programs contain."""
 
