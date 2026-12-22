@@ -1,0 +1,95 @@
+==================
+An interpolation between two pieces of text
+==================
+
+string:s = `a &{x} b`;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string
+        (template_chars)
+        (expr
+          (identifier))
+        (template_chars)))))
+
+==================
+A backslash is an ordinary character in a template
+==================
+
+string:p = `C:\`; int32:y = 1; string:q = `z`;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string
+        (template_chars))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string
+        (template_chars)))))
+
+==================
+An ampersand that opens no interpolation is text
+==================
+
+string:s = `a & b && &{x}&`;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string
+        (template_chars)
+        (expr
+          (identifier))
+        (template_chars)))))
+
+==================
+Interpolations with no text around them
+==================
+
+string:s = `&{x}&{y}`; string:e = ``;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string
+        (expr
+          (identifier))
+        (expr
+          (identifier)))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string))))

@@ -14,7 +14,14 @@ module.exports = grammar({
 
   conflicts: ($) => [
     [$.type_expr, $.expr],
-    [$.var_decl, $.expr_stmt],
+    // `wild`, `wildx` and `dyn` begin a type and also stand before one.
+    [$.memory_qualifier, $.type_expr],
+    [$.param, $.type_expr],
+    [$.field_decl, $.type_expr],
+    // `unit` is a type and also begins a unit declaration.
+    [$.unit_decl, $.builtin_type],
+    [$.type_expr, $.constant_literal],
+    [$.exit_stmt, $.expr],
   ],
 
   rules: {
@@ -297,15 +304,18 @@ module.exports = grammar({
       ),
 
     if_stmt: ($) =>
-      seq(
-        "if",
-        "(",
-        $.expr,
-        ")",
-        optional("then"),
-        $.block,
-        optional(seq("else", choice($.if_stmt, $.block))),
-        optional("end")
+      // An `else` belongs to the nearest `if`.
+      prec.right(
+        seq(
+          "if",
+          "(",
+          $.expr,
+          ")",
+          optional("then"),
+          $.block,
+          optional(seq("else", choice($.if_stmt, $.block))),
+          optional("end")
+        )
       ),
 
     defer_stmt: ($) => seq("defer", $.block),

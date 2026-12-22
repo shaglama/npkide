@@ -26,29 +26,21 @@ bool tree_sitter_nitpick_external_scanner_scan(void *payload, TSLexer *lexer, co
   }
 
   if (valid_symbols[TEMPLATE_CHARS]) {
+    // The text of a template up to its closing backtick or the next `&{`. A
+    // template has no escapes: a backslash is an ordinary character.
     bool has_content = false;
-    while (lexer->lookahead != 0) {
-      if (lexer->lookahead == '`') {
-        break;
-      }
+    while (lexer->lookahead != 0 && lexer->lookahead != '`') {
       if (lexer->lookahead == '&') {
+        // The text ends in front of the `&` when a `{` follows it.
         lexer->mark_end(lexer);
         lexer->advance(lexer, false);
         if (lexer->lookahead == '{') {
-          break;
+          lexer->result_symbol = TEMPLATE_CHARS;
+          return has_content;
         }
-        has_content = true;
-        continue;
-      }
-      if (lexer->lookahead == '\\') {
+      } else {
         lexer->advance(lexer, false);
-        if (lexer->lookahead != 0) {
-          lexer->advance(lexer, false);
-        }
-        has_content = true;
-        continue;
       }
-      lexer->advance(lexer, false);
       has_content = true;
     }
     if (has_content) {
