@@ -349,11 +349,12 @@ fn scan_workspace(dir: &Path, budget: &mut usize, visit: &mut dyn FnMut(&Path)) 
             }
             if kind.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                // Hidden folders (`.git`, `.nitpick`, `.venv`, `.cache`) hold
+                // no project source, and they sort first: walked, a large one
+                // used up the budget before any project folder was reached.
                 if depth < MAX_DEPTH
-                    && !matches!(
-                        name,
-                        ".git" | "target" | "build" | "node_modules" | ".nitpick"
-                    )
+                    && !name.starts_with('.')
+                    && !matches!(name, "target" | "build" | "node_modules")
                 {
                     subdirs.push((path, depth + 1));
                 }
@@ -1631,5 +1632,29 @@ mod tests {
             ),
         );
         assert!(doc_resp.error.is_none());
+    }
+
+    #[test]
+    fn a_large_dot_folder_does_not_use_up_the_scan() -> Result<(), Box<dyn std::error::Error>> {
+        // `.venv` sorts before `src`, and every entry seen counts against
+        // the budget: walked first, it left nothing for the project.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let venv = root.join(".venv").join("lib");
+        std::fs::create_dir_all(&venv)?;
+        for i in 0..4_100 {
+            std::fs::write(venv.join(format!("m{i}.py")), "")?;
+        }
+        std::fs::create_dir_all(root.join(".cache").join("deep"))?;
+        std::fs::write(root.join(".cache").join("deep").join("old.npk"), "")?;
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(
+            root.join("src").join("x.npk"),
+            "func:twice = int32() { pass 2i32; };\n",
+        )?;
+        let mut seen = Vec::new();
+        scan_workspace(root, &mut 4_000, &mut |path| seen.push(path.to_path_buf()));
+        assert_eq!(seen, vec![root.join("src").join("x.npk")]);
+        Ok(())
     }
 }
