@@ -894,8 +894,10 @@ name = "npkfmt"
 version = "0.0.8"
 dependencies = [
  "nitpick-fmt",
+ "nitpick-hir",
  "nitpick-proto",
  "similar",
+ "tempfile",
 ]
 
 [[package]]

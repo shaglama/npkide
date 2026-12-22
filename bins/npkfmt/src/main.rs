@@ -4,19 +4,52 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 
 use nitpick_fmt::NitpickFormatter;
+use nitpick_hir::WorkspaceManifestService;
 use nitpick_proto::domain::FormatConfig;
 use similar::TextDiff;
 
 fn print_help() {
     println!("npkfmt {VERSION} — Nitpick lossless formatter");
     println!("USAGE: npkfmt [--check] [--diff] [--stdin] [--max-width N] <file.npk...>");
+    println!(
+        "SETTINGS: [formatter] in the nearest .nitpick/ide.toml at or above each file (above the"
+    );
+    println!("  current folder for --stdin), over your own settings; --max-width wins over both");
     println!("EXIT: 0 clean/formatted, 1 diff needed (--check), 2 error or token-drift refusal");
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The formatter settings the editor uses for a file in `folder`: those of the
+/// nearest folder at or above it that has a `.nitpick/ide.toml`, over the
+/// user's own. A width given on the command line wins over both.
+fn settings_for(folder: &Path, max_width: Option<u32>) -> Result<FormatConfig, String> {
+    let folder = fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let root = folder
+        .ancestors()
+        .find(|dir| dir.join(".nitpick").join("ide.toml").is_file())
+        .unwrap_or(&folder);
+    let mut config = WorkspaceManifestService::new()
+        .config_for_workspace(root)
+        .map_err(|e| format!("{}: {e}", root.display()))?
+        .formatter;
+    if let Some(width) = max_width {
+        config.max_width = width;
+    }
+    Ok(config)
+}
+
+/// The folder a file is in, as its path names it.
+fn folder_of(path: &str) -> &Path {
+    match Path::new(path).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
 
 /// Replaces the content of the file at `path` without ever leaving it empty
 /// or cut short: the new text goes to a temporary file beside it, which gets
@@ -71,7 +104,7 @@ fn main() -> ExitCode {
     let mut check = false;
     let mut show_diff = false;
     let mut use_stdin = false;
-    let mut max_width: u32 = 100;
+    let mut max_width: Option<u32> = None;
     let mut files: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -87,7 +120,7 @@ fn main() -> ExitCode {
                             eprintln!("invalid --max-width value: {val} (must be >= 1)");
                             return ExitCode::from(2);
                         }
-                        max_width = n;
+                        max_width = Some(n);
                         i += 1;
                     } else {
                         eprintln!("invalid --max-width value: {val}");
@@ -111,14 +144,16 @@ fn main() -> ExitCode {
         eprintln!("expected one or more file paths or --stdin");
         return ExitCode::from(2);
     }
-    let cfg = FormatConfig {
-        format_on_save: true,
-        max_width,
-        indent_spaces: 4,
-    };
     let fmt = NitpickFormatter::new();
 
     if use_stdin {
+        let cfg = match settings_for(Path::new("."), max_width) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
         let mut buf = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut buf) {
             eprintln!("failed to read stdin: {err}");
@@ -155,6 +190,13 @@ fn main() -> ExitCode {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("failed to read {path}: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let cfg = match settings_for(folder_of(path), max_width) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("{err}");
                 return ExitCode::from(2);
             }
         };

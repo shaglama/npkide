@@ -13,5 +13,9 @@ workspace = true
 
 [dependencies]
 nitpick-fmt = { path = "../../crates/nitpick-fmt" }
+nitpick-hir = { path = "../../crates/nitpick-hir" }
 nitpick-proto = { workspace = true }
 similar = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

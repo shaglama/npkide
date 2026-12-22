@@ -40,6 +40,10 @@ fn cramped_source() -> String {
 fn npkfmt(path: &Path) -> std::io::Result<std::process::Output> {
     Command::new(env!("CARGO_BIN_EXE_npkfmt"))
         .arg(path)
+        .env(
+            "XDG_CONFIG_HOME",
+            std::env::temp_dir().join("no-such-config"),
+        )
         .output()
 }
 
@@ -56,6 +60,7 @@ fn a_failed_write_leaves_the_file_whole() -> std::io::Result<()> {
         .arg("ulimit -f 1; exec \"$0\" \"$1\"")
         .arg(env!("CARGO_BIN_EXE_npkfmt"))
         .arg(&file)
+        .env("XDG_CONFIG_HOME", scratch.0.join("config"))
         .status()?;
     assert!(
         !status.success(),
