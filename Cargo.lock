@@ -869,6 +869,7 @@ dependencies = [
  "axum",
  "hyper",
  "hyper-util",
+ "nitpick-hir",
  "nitpick-lsp",
  "nitpick-mcp",
  "nitpick-proto",

@@ -41,6 +41,7 @@ fn print_help() {
     println!("USAGE:");
     println!("  nitpickd --version");
     println!("  nitpickd --doctor [--json]");
+    println!("  nitpickd --print-config [--workspace PATH]");
     println!("  nitpickd --lsp");
     println!("  nitpickd --mcp [--port N] [--workspace PATH]");
     println!("  nitpickd --serve-ui [--port N] [--workspace PATH] [--ui-dist PATH]");
@@ -94,6 +95,34 @@ fn http_options(args: &[String]) -> Result<(PathBuf, u16, Option<PathBuf>), Stri
         _ => None,
     };
     Ok((PathBuf::from(workspace.unwrap_or(".")), port, ui))
+}
+
+/// The folder `--print-config` is asked about.
+fn print_config_folder(args: &[String]) -> Result<PathBuf, String> {
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--print-config")
+        .collect();
+    match args.as_slice() {
+        [] => Ok(PathBuf::from(".")),
+        ["--workspace", folder] if !folder.is_empty() && !folder.starts_with("--") => {
+            Ok(PathBuf::from(folder))
+        }
+        _ => Err("--print-config takes only --workspace PATH".to_owned()),
+    }
+}
+
+/// The settings that apply to `folder` as JSON: the profile's defaults, the
+/// user's file and the folder's own `.nitpick/ide.toml`, merged.
+fn merged_config_json(folder: &std::path::Path) -> Result<String, String> {
+    let folder = folder
+        .canonicalize()
+        .map_err(|e| format!("cannot open workspace {}: {e}", folder.display()))?;
+    let config = nitpick_hir::WorkspaceManifestService::new()
+        .config_for_workspace(&folder)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&config).map_err(|e| e.to_string())
 }
 
 /// The UI bundle that belongs to this program, for `--serve-ui` without
@@ -290,6 +319,25 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nitpickd {VERSION}");
         return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--print-config") {
+        let folder = match print_config_folder(&args) {
+            Ok(folder) => folder,
+            Err(error) => {
+                eprintln!("nitpickd: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        return match merged_config_json(&folder) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("nitpickd: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     // The user's own [toolchain] paths, applied before any thread starts.
     for note in nitpick_mcp::apply_user_toolchain() {

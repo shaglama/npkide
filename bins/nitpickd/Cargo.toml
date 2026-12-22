@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 nitpick-proto = { workspace = true }
+nitpick-hir = { path = "../../crates/nitpick-hir" }
 nitpick-lsp = { path = "../../crates/nitpick-lsp" }
 nitpick-mcp = { path = "../../crates/nitpick-mcp" }
 axum = { workspace = true }
