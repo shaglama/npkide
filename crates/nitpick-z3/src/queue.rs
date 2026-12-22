@@ -291,6 +291,7 @@ mod tests {
     {
         let svc = Z3VerifierService::in_memory()?;
         if svc.z3_path.is_none() {
+            nitpick_testkit::skipped("z3");
             return Ok(());
         }
         let dir = tempfile::tempdir()?;

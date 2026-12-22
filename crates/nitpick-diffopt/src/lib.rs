@@ -649,6 +649,7 @@ mod tests {
     async fn real_o0_vs_o2_matches_on_hello() -> ProtoResult<()> {
         let svc = DiffOptRunnerService::new();
         if svc.npkc_path.is_none() || !svc.npkrt_obj.is_file() {
+            nitpick_testkit::skipped("npkc or npkrt.o");
             return Ok(());
         }
         let hello = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -556,6 +556,7 @@ mod tests {
             || !["llc", "ld.lld"].iter().all(|t| on_path(t))
             || discover_lldb().is_none()
         {
+            nitpick_testkit::skipped("npkc, npkrt.o, llc, ld.lld or lldb");
             return Ok(());
         }
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -596,6 +597,7 @@ mod tests {
             || !["llc", "ld.lld"].iter().all(|t| on_path(t))
             || discover_lldb().is_none()
         {
+            nitpick_testkit::skipped("npkc, npkrt.o, llc, ld.lld or lldb");
             return Ok(());
         }
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;

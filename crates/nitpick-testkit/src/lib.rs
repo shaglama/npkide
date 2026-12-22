@@ -40,6 +40,35 @@ pub struct GoldenFixture {
     pub content: String,
 }
 
+/// Says in the test log that the calling test did not run because `missing`
+/// is not on this machine. Call it right before the early return: a test that
+/// returns without it counts as passed and nobody learns that it checked
+/// nothing. With `NITPICK_REQUIRE_TOOLS=1` the test fails instead.
+#[track_caller]
+pub fn skipped(missing: &str) {
+    use std::io::Write;
+    let line = skip_line(missing, std::panic::Location::caller());
+    let required = tools_required(std::env::var_os("NITPICK_REQUIRE_TOOLS").as_deref());
+    assert!(!required, "NITPICK_REQUIRE_TOOLS is set: {line}");
+    // Written to the stream itself, in one piece: the test runner hides what
+    // `eprintln!` prints in a test that passes.
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+fn skip_line(missing: &str, at: &std::panic::Location<'_>) -> String {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("a test");
+    format!(
+        "SKIPPED {test} at {}:{}: no {missing}",
+        at.file(),
+        at.line()
+    )
+}
+
+fn tools_required(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
 pub fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1092,6 +1121,18 @@ impl Default for MockServiceBundle {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn a_skipped_test_is_named_with_what_it_lacks() {
+        let line = skip_line("npkc", std::panic::Location::caller());
+        assert!(line.starts_with("SKIPPED "), "{line}");
+        assert!(line.contains("src/lib.rs:"), "{line}");
+        assert!(line.ends_with(": no npkc"), "{line}");
+        assert!(!tools_required(None));
+        assert!(!tools_required(Some("".as_ref())));
+        assert!(!tools_required(Some("0".as_ref())));
+        assert!(tools_required(Some("1".as_ref())));
+    }
 
     #[test]
     fn loads_all_25_golden_fixtures_under_2s() -> ProtoResult<()> {

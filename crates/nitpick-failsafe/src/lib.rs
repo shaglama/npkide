@@ -833,6 +833,7 @@ mod tests {
     #[tokio::test]
     async fn synthesized_arm_makes_real_npkc_accept_reach_002_fixture() -> ProtoResult<()> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let src_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -953,6 +954,7 @@ mod tests {
     #[tokio::test]
     async fn real_npkc_same_named_errors_from_two_modules_need_two_arms() -> ProtoResult<()> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
@@ -1165,6 +1167,7 @@ mod tests {
     #[tokio::test]
     async fn real_npkc_reads_the_last_pick_in_the_body_as_failsafes() -> ProtoResult<()> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         // The same three programs, put to the compiler: it accepts the two

@@ -17,6 +17,7 @@ nitpick-syntax = { path = "../nitpick-syntax" }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+nitpick-testkit = { workspace = true }
 nitpick-oracle = { path = "../nitpick-oracle" }
 tempfile = { workspace = true }
 tokio = { workspace = true }

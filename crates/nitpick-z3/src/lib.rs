@@ -1021,6 +1021,7 @@ mod tests {
     #[tokio::test]
     async fn real_z3_discharges_unsat_extracts_sat_model_and_hits_cache() -> ProtoResult<()> {
         if discover_z3(None).is_none() {
+            nitpick_testkit::skipped("z3");
             return Ok(());
         }
         let svc = Z3VerifierService::in_memory()?;
@@ -1049,6 +1050,7 @@ mod tests {
     #[tokio::test]
     async fn persistent_sqlite_cache_hits_across_instances_and_batch_model() -> ProtoResult<()> {
         if discover_z3(None).is_none() {
+            nitpick_testkit::skipped("z3");
             return Ok(());
         }
         let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
@@ -1126,6 +1128,7 @@ mod tests {
             .filter(|p| p.is_file())
             .or_else(|| on_path("npkc").then(|| std::path::PathBuf::from("npkc")));
         let Some(npkc_bin) = npkc else {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         };
         let svc = Z3VerifierService::in_memory()?;

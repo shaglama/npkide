@@ -591,6 +591,7 @@ mod tests {
         // With a compiler, the save that arrived during the lost run gets
         // its run: before, it was told one was in flight and then forgotten.
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
@@ -647,7 +648,7 @@ mod tests {
     fn a_queued_run_reads_the_text_of_when_it_starts_and_is_dropped_once_stale(
     ) -> Result<(), Box<dyn std::error::Error>> {
         if discover_npkc(None).is_none() {
-            eprintln!("SKIPPED a_queued_run_reads_the_text_of_when_it_starts_and_is_dropped_once_stale: no npkc found");
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let workspace = SharedWorkspace::default();

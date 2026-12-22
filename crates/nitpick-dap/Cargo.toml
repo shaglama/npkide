@@ -20,3 +20,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+nitpick-testkit = { workspace = true }

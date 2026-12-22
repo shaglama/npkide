@@ -653,6 +653,7 @@ mod tests {
     fn real_npkc_diagnostic_after_a_unicode_comment_in_a_draft(
     ) -> Result<(), Box<dyn std::error::Error>> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let root = tempfile::tempdir()?;
@@ -676,6 +677,7 @@ mod tests {
     #[tokio::test]
     async fn real_npkc_diagnostics_in_a_subfolder_name_the_workspace_path() -> ProtoResult<()> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
@@ -782,6 +784,7 @@ some other line the linker printed
     fn real_npkc_warning_only_refusal_is_reported_not_called_a_crash(
     ) -> Result<(), Box<dyn std::error::Error>> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let root = tempfile::tempdir()?;
@@ -869,6 +872,7 @@ some other line the linker printed
     #[tokio::test]
     async fn real_npkc_runs_cleanly_in_shadow_dir_with_unsaved_overlays() -> ProtoResult<()> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
@@ -965,6 +969,7 @@ some other line the linker printed
     #[tokio::test]
     async fn real_npkc_parses_obligations_rows_and_smt2_lines() -> ProtoResult<()> {
         if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
             return Ok(());
         }
         let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
