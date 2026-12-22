@@ -113,7 +113,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             object(json!({}), &[]),
         ),
         "ide.workbench.read_buffer" => (
-            "Read a workspace file. Returns the text, the same text with line numbers, and the `sha256` a diff proposal must quote. Edits the person has typed in Anvil but not saved are not included, so ask them to save first when it matters.",
+            "Read a file of the open project. Returns its text exactly as stored, the same text with line numbers, the `sha256` a diff proposal must quote, `lineEnding` (`lf`, `crlf`, `mixed` or `none`) and `finalNewline`; keep the file's line endings in a diff. Edits the person has typed in Anvil but not saved are not included, so ask them to save first when it matters.",
             object(
                 json!({
                     "relPath": text(REL_PATH),

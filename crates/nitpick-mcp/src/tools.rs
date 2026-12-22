@@ -494,8 +494,18 @@ pub async fn dispatch_tool_call(
                 .read_buffer(rel, prefer)
                 .map_err(|e| (-32602, e.to_string()))?;
             // The hash is of the whole file whatever range is returned, since
-            // that is what a diff proposal is checked against.
-            let total = content.lines().count();
+            // that is what a diff proposal is checked against. For the same
+            // reason `content` is the file's own bytes, line endings and all.
+            let lines: Vec<&str> = content.split_inclusive('\n').collect();
+            let total = lines.len();
+            let crlf = lines.iter().filter(|l| l.ends_with("\r\n")).count();
+            let lf = lines.iter().filter(|l| l.ends_with('\n')).count() - crlf;
+            let line_ending = match (lf, crlf) {
+                (0, 0) => "none",
+                (_, 0) => "lf",
+                (0, _) => "crlf",
+                _ => "mixed",
+            };
             let line_arg = |key: &str| {
                 args.get(key)
                     .and_then(Value::as_u64)
@@ -505,17 +515,19 @@ pub async fn dispatch_tool_call(
             let end = line_arg("endLine").unwrap_or(total).min(total);
             let width = total.to_string().len();
             let (mut plain, mut numbered) = (String::new(), String::new());
-            for (number, line) in content.lines().enumerate().map(|(i, l)| (i + 1, l)) {
+            for (number, line) in lines.iter().enumerate().map(|(i, l)| (i + 1, l)) {
                 if number >= start && number <= end {
                     plain.push_str(line);
-                    plain.push('\n');
-                    numbered.push_str(&format!("{number:>width$} | {line}\n"));
+                    let shown = line.strip_suffix('\n').unwrap_or(line);
+                    let shown = shown.strip_suffix('\r').unwrap_or(shown);
+                    numbered.push_str(&format!("{number:>width$} | {shown}\n"));
                 }
             }
             json!({
                 "relPath": rel, "isDirty": is_dirty, "sha256": sha, "totalLines": total,
                 "startLine": start, "endLine": end.max(start.saturating_sub(1)),
                 "content": plain, "numberedContent": numbered,
+                "lineEnding": line_ending, "finalNewline": content.ends_with('\n'),
             })
         }
         "ide.workbench.open_location" => {
@@ -682,6 +694,42 @@ pub async fn dispatch_tool_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff proposal is checked byte for byte against the file, so what
+    /// an agent reads must be the file's own bytes: its line endings and
+    /// whether it ends in a newline.
+    #[tokio::test]
+    async fn read_buffer_returns_the_text_byte_for_byte() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::build_with_state(
+            dir.path().into(),
+            "test".into(),
+            None,
+            dir.path().join("state"),
+        )?;
+        let text = "mod:a;\r\nint32:x = 1i32;\r\nint32:y = 2i32;";
+        std::fs::write(dir.path().join("a.npk"), text)?;
+        let read = |args: Value| {
+            let state = &state;
+            async move {
+                let result = dispatch_tool_call(state, "ide.workbench.read_buffer", &args)
+                    .await
+                    .map_err(|(_, why)| why)?;
+                let text = result["content"][0]["text"].as_str().unwrap_or_default();
+                serde_json::from_str::<Value>(text).map_err(|e| e.to_string())
+            }
+        };
+        let whole = read(json!({"relPath": "a.npk"})).await?;
+        assert_eq!(whole["content"], text);
+        assert_eq!(whole["lineEnding"], "crlf");
+        assert_eq!(whole["finalNewline"], false);
+        assert_eq!(whole["totalLines"], 3);
+        let part = read(json!({"relPath": "a.npk", "startLine": 2, "endLine": 2})).await?;
+        assert_eq!(part["content"], "int32:x = 1i32;\r\n");
+        assert_eq!(part["numberedContent"], "2 | int32:x = 1i32;\n");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn invalid_chat_arguments_do_not_post_or_fall_back_to_default(
