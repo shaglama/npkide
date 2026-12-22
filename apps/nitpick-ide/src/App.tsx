@@ -55,6 +55,7 @@ import {
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
 import { editTargetMismatch } from "./editTarget.js";
+import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
@@ -226,9 +227,10 @@ export function App() {
   const [tracing, setTracing] = useState(false);
   const traceRevision = useRef(0);
   const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse | null>(null);
-  // Busy is tracked per action: a long proof run must not lock Format.
-  const [busyAction, setBusyAction] = useState<"analyze" | "format" | "compare" | null>(null);
-  const revision = useRef(0);
+  // Busy and run numbers are kept per action: a long proof run must not
+  // lock Format, and starting Format or Compare must not retire it.
+  const [busy, setBusy] = useState(IDLE_ACTIONS);
+  const [runs] = useState(() => new ActionRuns());
   const proofJob = useRef<string | null>(null);
   const stopProof = useCallback(() => {
     const job = proofJob.current;
@@ -237,7 +239,7 @@ export function App() {
   }, []);
   useEffect(() => stopProof, [stopProof]);
   const invalidate = useCallback(() => {
-    ++revision.current;
+    runs.invalidate();
     ++traceRevision.current;
     setTrap(null);
     setTracing(false);
@@ -245,10 +247,10 @@ export function App() {
     setAnalysis(null);
     analyzedPath.current = null;
     setDiffOpt(null);
-    setBusyAction(null);
+    setBusy(IDLE_ACTIONS);
     publishQuickfixes(null);
     setStatus("Ready");
-  }, [stopProof]);
+  }, [runs, stopProof]);
   const {
     active,
     files,
@@ -555,16 +557,16 @@ export function App() {
     proofJob.current = null;
     setAnalysis((prev) => prev && prev.proofJobId === job
       ? { ...prev, proofJobId: null, proofStatus: null } : prev);
-    const version = revision.current;
+    const seen = runs.latestEvent;
     const stopped = await cancelProof(job);
-    if (version === revision.current) setStatus(stopped ? "Verification cancelled" : "Could not confirm cancellation");
+    if (seen === runs.latestEvent) setStatus(stopped ? "Verification cancelled" : "Could not confirm cancellation");
   }
 
   async function analyze(verify: boolean, tier: 1 | 2 = 1) {
-    if (!active || !isNpk || busyAction === "analyze") return;
-    const id = ++revision.current;
+    if (!active || !isNpk || busy.analyze) return;
+    const run = runs.start("analyze");
     stopProof();
-    setBusyAction("analyze");
+    setBusy((b) => withBusy(b, "analyze", true));
     setAnalysis(null);
     analyzedPath.current = null;
     setStatus(verify ? "Checking proof obligations…" : "Analyzing…");
@@ -574,11 +576,11 @@ export function App() {
     const cursorLine = editor.current?.getPosition()?.lineNumber ?? 1;
     const fnName = enclosingFnNameAtLine(model, cursorLine);
     const result = await analyzeCode(path, model.getValue(), verify, fnName, tier, moduleDrafts());
-    if (revision.current !== id) {
+    if (!runs.isCurrent(run)) {
       if ("proofJobId" in result && result.proofJobId) void cancelProof(result.proofJobId);
       return;
     }
-    setBusyAction((cur) => (cur === "analyze" ? null : cur));
+    setBusy((b) => withBusy(b, "analyze", false));
     if ("error" in result) {
       setStatus(result.error);
       return;
@@ -625,12 +627,12 @@ export function App() {
   }
 
   async function format() {
-    if (!active || !isNpk || busyAction === "format") return;
-    const id = ++revision.current;
-    setBusyAction("format");
+    if (!active || !isNpk || busy.format) return;
+    const run = runs.start("format");
+    setBusy((b) => withBusy(b, "format", true));
     const result = await formatCode(active.model.getValue());
-    if (revision.current !== id) return;
-    setBusyAction((cur) => (cur === "format" ? null : cur));
+    if (!runs.isCurrent(run)) return;
+    setBusy((b) => withBusy(b, "format", false));
     if ("error" in result) return setStatus(`Format refused · ${result.error}`);
     if (result.changed) {
       active.model.pushStackElement();
@@ -662,20 +664,20 @@ export function App() {
   }
 
   async function compare(args: readonly string[] = []) {
-    if (!active || !isNpk || busyAction === "compare") return;
+    if (!active || !isNpk || busy.compare) return;
     if (drafts.some((file) => file.endsWith(".npk")))
       return setStatus("Save or discard all Nitpick drafts before comparing builds on disk.");
     if (
       !window.confirm(`Compile and execute ${path} twice on this computer? Run only trusted code.`)
     )
       return;
-    const id = ++revision.current;
-    setBusyAction("compare");
+    const run = runs.start("compare");
+    setBusy((b) => withBusy(b, "compare", true));
     setDiffOpt(null);
     setStatus("Comparing saved builds…");
     const result = await runDualOpt(path, active.sha256, args);
-    if (revision.current !== id) return;
-    setBusyAction((cur) => (cur === "compare" ? null : cur));
+    if (!runs.isCurrent(run)) return;
+    setBusy((b) => withBusy(b, "compare", false));
     if ("error" in result) return setStatus(result.error);
     setDiffOpt(result);
     const arms = [result.legO0.trappedFailsafeError, result.legO2.trappedFailsafeError].filter(
@@ -699,11 +701,11 @@ export function App() {
     setBusyProposalId(id);
     setProposalError(null);
     try {
-      const start = revision.current;
+      const start = runs.documentRevision;
       const decision = await decideProposal(id, approve, feedback);
       const ok = decision.ok;
       if (!decision.ok) setProposalError(decision.error);
-      const skippedReload = ok && approve && touches(path) && revision.current !== start;
+      const skippedReload = ok && approve && touches(path) && runs.documentRevision !== start;
       if (ok && approve && proposal?.request.hunks.some((h) => h.relPath.endsWith(".npk"))) {
         invalidate();
         const model = editor.current?.getModel();
@@ -761,7 +763,7 @@ export function App() {
   const prompt = (
     <Empty>
       {isNpk ? (
-        <button className="npk-btn" disabled={busyAction === "analyze"} onClick={() => void analyze(false)}>
+        <button className="npk-btn" disabled={busy.analyze} onClick={() => void analyze(false)}>
           Analyze {path}
         </button>
       ) : (
@@ -915,7 +917,7 @@ export function App() {
     ) : (
       <Empty>
         {analysis?.analysisError ?? "Verify the current file to see proof obligations."}
-        <button className="npk-btn" disabled={busyAction === "analyze" || !isNpk} onClick={() => void analyze(true)}>
+        <button className="npk-btn" disabled={busy.analyze || !isNpk} onClick={() => void analyze(true)}>
           Run Z3
         </button>
       </Empty>
@@ -925,7 +927,7 @@ export function App() {
         <DiffOptLocksPane
           diffOpt={diffOpt}
           {...(analysis?.packageGraph ? { packageGraph: analysis.packageGraph } : {})}
-          busy={busyAction === "compare" || !isNpk}
+          busy={busy.compare || !isNpk}
           onRunDualOpt={(args) => void compare(args)}
         />
       ) : (
@@ -933,7 +935,7 @@ export function App() {
           Compare stdout, stderr and exit codes for the saved file.
           <button
             className="npk-btn"
-            disabled={busyAction === "compare" || !isNpk}
+            disabled={busy.compare || !isNpk}
             onClick={() => void compare()}
           >
             Run -O0 and -O2
@@ -1122,18 +1124,18 @@ export function App() {
         <div className="anvil-toolbar-group">
           <button
             className="npk-btn npk-btn-primary"
-            disabled={!isNpk || busyAction === "analyze"}
+            disabled={!isNpk || busy.analyze}
             onClick={() => void analyze(false)}
           >
             Analyze
           </button>
-          <button className="npk-btn" disabled={!isNpk || busyAction === "analyze"} onClick={() => void analyze(true)}>
+          <button className="npk-btn" disabled={!isNpk || busy.analyze} onClick={() => void analyze(true)}>
             Verify Z3
           </button>
-          <button className="npk-btn" disabled={!isNpk || busyAction === "format"} onClick={() => void format()}>
+          <button className="npk-btn" disabled={!isNpk || busy.format} onClick={() => void format()}>
             Format
           </button>
-          <button className="npk-btn" disabled={!isNpk || busyAction === "compare"} onClick={() => void compare()}>
+          <button className="npk-btn" disabled={!isNpk || busy.compare} onClick={() => void compare()}>
             -O0/-O2
           </button>
         </div>
