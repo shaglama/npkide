@@ -2,7 +2,7 @@
   "name": "@nitpick/ui-mocks",
   "version": "0.1.0",
   "description": "Deterministic strongly-typed mock payloads for all 8 Nitpick IDE panes and chat bridge (WP-03)",
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

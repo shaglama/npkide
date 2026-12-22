@@ -4,7 +4,7 @@
   "description": "Nitpick syntax highlighting, semantic tokens, compiler diagnostics, go to definition, references, folding, completions, document symbols, quick fixes, failsafe sync, and formatting with nitpickd",
   "version": "0.1.0",
   "publisher": "alternative-intelligence-cp",
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.90.0"
   },

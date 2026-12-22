@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Anvil, a Nitpick IDE with compiler diagnostics, Z3 verification and editor integrations",
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0",
   "engines": {
     "node": ">=24.0.0",
     "npm": ">=10.0.0"

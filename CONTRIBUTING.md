@@ -3,8 +3,8 @@
 Anvil is a local IDE for the [Nitpick](https://github.com/alternative-intelligence-cp/nitpick)
 programming language: compiler diagnostics, Z3 verification, a language
 server and daemon (`nitpickd`), a workbench, and VS Code and Neovim
-integrations. It is licensed under AGPL-3.0, and contributions are made
-under the same license.
+integrations. It is licensed under the [Apache License, Version
+2.0](LICENSE), and contributions are made under the same license.
 
 This file is the short version. The README's "Build from source" and
 "Verify a checkout" sections are the canonical build and check lists;

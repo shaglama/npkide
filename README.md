@@ -225,4 +225,4 @@ To refresh the bundled reference material, place read-only checkouts of `nitpick
 
 ## License
 
-[GNU Affero General Public License, version 3](LICENSE).
+[Apache License, Version 2.0](LICENSE), from 0.1.0 on. Releases 0.0.1 to 0.0.8 keep the license they were published under.
