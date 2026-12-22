@@ -168,33 +168,32 @@ fn clause_limit_ref(clause: &str) -> Option<String> {
 /// Whether value `v` satisfies one clause. `None` when the clause is not a
 /// form this evaluator understands — callers must not read that as a pass.
 /// `limit<name>` clauses resolve through `clauses_of` with a visited set, so
-/// a rule that (transitively) includes itself cannot loop forever.
+/// a rule that (transitively) includes itself cannot loop forever. Each
+/// rule's answer for `v` is kept in `memo`, so a rule pulled in by many
+/// others is evaluated once rather than once per path to it.
 fn eval_clause_value(
     clause: &str,
     v: i128,
     clauses_of: &BTreeMap<String, Vec<String>>,
     visiting: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, Option<bool>>,
 ) -> Option<bool> {
     let compact: String = clause.split_whitespace().collect();
     let c = compact.as_str();
     if let Some(name) = c.strip_prefix("limit<").and_then(|s| s.strip_suffix('>')) {
+        if let Some(&known) = memo.get(name) {
+            return known;
+        }
         if !visiting.insert(name.to_owned()) {
             return None;
         }
-        let inner = clauses_of.get(name)?;
-        let mut all = true;
-        for sub in inner.clone() {
-            match eval_clause_value(&sub, v, clauses_of, visiting) {
-                Some(true) => {}
-                Some(false) => all = false,
-                None => {
-                    visiting.remove(name);
-                    return None;
-                }
-            }
-        }
+        // A rule's answer does not depend on the path that reached it: a
+        // rule that meets one still being evaluated lies on a cycle, and
+        // answers None from any path.
+        let answer = eval_rule_clauses(name, v, clauses_of, visiting, memo);
         visiting.remove(name);
-        return Some(all);
+        memo.insert(name.to_owned(), answer);
+        return answer;
     }
     if let Some(rest) = c.strip_prefix("$%") {
         let (k, r, negated) = if let Some((k, r)) = rest.split_once("==") {
@@ -292,11 +291,24 @@ fn eval_rule_value(
     rule: &str,
     v: i128,
 ) -> Option<bool> {
-    let clauses = clauses_of.get(rule)?.clone();
     let mut visiting = BTreeSet::from([rule.to_owned()]);
+    eval_rule_clauses(rule, v, clauses_of, &mut visiting, &mut BTreeMap::new())
+}
+
+/// Whether `v` satisfies every clause of `rule`, with `rule` already in
+/// `visiting`; `None` when the rule is unknown or a clause cannot be
+/// evaluated.
+fn eval_rule_clauses(
+    rule: &str,
+    v: i128,
+    clauses_of: &BTreeMap<String, Vec<String>>,
+    visiting: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, Option<bool>>,
+) -> Option<bool> {
+    let clauses = clauses_of.get(rule)?;
     let mut all = true;
-    for clause in &clauses {
-        match eval_clause_value(clause, v, clauses_of, &mut visiting) {
+    for clause in clauses {
+        match eval_clause_value(clause, v, clauses_of, visiting, memo) {
             Some(true) => {}
             Some(false) => all = false,
             None => return None,
@@ -1641,6 +1653,41 @@ func:main = int32() {
             "{missing:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_rule_pulled_in_twice_is_evaluated_once() {
+        // Each rule pulls in the one before it twice, so a walk that
+        // evaluates every reference again makes 2^40 visits to `r0`.
+        let mut src = String::from("Rules<int32>:r0 = { $ >= 0i32, $ <= 1000i32, $ != 7i32 };\n");
+        for i in 1..=40 {
+            let prev = i - 1;
+            src.push_str(&format!(
+                "Rules<int32>:r{i} = {{ limit<r{prev}>, limit<r{prev}> }};\n"
+            ));
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let analyzer = LimitRuleAnalyzer::from_source(&src);
+            let report = analyzer
+                .analyze_rules_sync(&SyntaxEngine::new().parse_cst(&src), &empty_bundle())
+                .map(|rep| rep.rules.len());
+            let samples = analyzer.evaluate_samples("r40", &["5".to_owned(), "7".to_owned()]);
+            let _ = done.send((report, samples));
+        });
+        let outcome = finished.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(
+            outcome.is_ok(),
+            "analysis of 41 chained rules did not finish in 20 s"
+        );
+        let Ok((report, samples)) = outcome else {
+            return;
+        };
+        assert_eq!(report.ok(), Some(41));
+        assert_eq!(
+            samples,
+            vec![("5".to_owned(), true), ("7".to_owned(), false)]
+        );
     }
 
     #[tokio::test]
