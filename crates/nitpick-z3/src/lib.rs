@@ -19,7 +19,7 @@ use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::Z3VerifierPort;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 pub fn discover_z3(configured: Option<&Path>) -> Option<PathBuf> {
@@ -192,6 +192,38 @@ fn refused_a_parameter(output: &std::process::Output) -> bool {
     said(&output.stderr) || said(&output.stdout)
 }
 
+/// How one Z3 run ended.
+enum Z3Run {
+    Finished(std::process::Output),
+    /// The wall-clock budget ran out. `stdout` holds what Z3 had printed
+    /// by then: in a batch, the verdicts of the checks it finished.
+    TimedOut {
+        stdout: Vec<u8>,
+    },
+}
+
+impl Z3Run {
+    fn finished(self) -> Option<std::process::Output> {
+        match self {
+            Self::Finished(output) => Some(output),
+            Self::TimedOut { .. } => None,
+        }
+    }
+}
+
+/// Reads a pipe to its end into `buf` a piece at a time, so that whatever
+/// has arrived is in `buf` even if this is cut short.
+async fn read_pipe(pipe: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
 impl std::fmt::Debug for Z3VerifierService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Z3VerifierService")
@@ -239,16 +271,16 @@ impl Z3VerifierService {
         })
     }
 
-    /// Runs one script through Z3. `None` means the wall-clock budget ran out.
-    /// A Z3 too old to know `lp.dio` is run again without it, once, and that is
-    /// remembered for the rest of the session.
+    /// Runs one script through Z3, until it exits or the wall-clock budget
+    /// runs out. A Z3 too old to know `lp.dio` is run again without it, once,
+    /// and that is remembered for the rest of the session.
     async fn run_z3(
         &self,
         z3: &Path,
         script: &str,
         rlimit: u64,
         timeout_ms: u64,
-    ) -> ProtoResult<Option<std::process::Output>> {
+    ) -> ProtoResult<Z3Run> {
         let error = |detail: String| NitpickProtoError::OracleExecFailed { detail };
         loop {
             let omit_lp_dio = self.omit_lp_dio.load(Ordering::Relaxed);
@@ -270,26 +302,50 @@ impl Z3VerifierService {
                 .stdin
                 .take()
                 .ok_or_else(|| error("no Z3 stdin".into()))?;
+            let mut stdout_pipe = child
+                .stdout
+                .take()
+                .ok_or_else(|| error("no Z3 stdout".into()))?;
+            let mut stderr_pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| error("no Z3 stderr".into()))?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
             // Drain the pipes while writing so large inputs cannot deadlock. A
             // Z3 that exits early closes its stdin; that is not the error to report.
+            // The output is kept outside this future, so what Z3 printed
+            // before the budget ran out survives it.
             let solve = async {
                 let send = async {
                     let _ = stdin.write_all(script.as_bytes()).await;
                     drop(stdin);
                 };
-                let (_, output) = tokio::join!(send, child.wait_with_output());
-                output
+                let (_, out, err, status) = tokio::join!(
+                    send,
+                    read_pipe(&mut stdout_pipe, &mut stdout),
+                    read_pipe(&mut stderr_pipe, &mut stderr),
+                    child.wait()
+                );
+                out?;
+                err?;
+                status
             };
             let Ok(result) = tokio::time::timeout(Duration::from_millis(timeout_ms), solve).await
             else {
-                return Ok(None);
+                return Ok(Z3Run::TimedOut { stdout });
             };
-            let output = result.map_err(|e| error(format!("Z3 I/O error: {e}")))?;
+            let status = result.map_err(|e| error(format!("Z3 I/O error: {e}")))?;
+            let output = std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
             if !omit_lp_dio && refused_a_parameter(&output) {
                 self.omit_lp_dio.store(true, Ordering::Relaxed);
                 continue;
             }
-            return Ok(Some(output));
+            return Ok(Z3Run::Finished(output));
         }
     }
 
@@ -395,7 +451,8 @@ impl Z3VerifierService {
         let output = self
             .run_z3(z3, &targeted, rlimit, timeout_ms.min(2_500))
             .await
-            .ok()??;
+            .ok()?
+            .finished()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let model = parse_simple_model(&stdout);
         (!model.is_empty()).then_some(model)
@@ -436,27 +493,28 @@ impl Z3VerifierService {
             .as_ref()
             .ok_or_else(|| error("Z3 not found. Set Z3 or add z3 to PATH.".into()))?;
         let started = Instant::now();
-        let Some(output) = self.run_z3(z3, script, rlimit, timeout_ms).await? else {
-            let wall = u64::try_from(started.elapsed().as_millis()).unwrap_or(timeout_ms);
-            return Ok(vec![
-                BatchRowUpdate {
-                    state: ProofState::Budget,
-                    wall_ms: Some(wall),
-                    counterexample: None,
-                };
-                count
-            ]);
+        let run = self.run_z3(z3, script, rlimit, timeout_ms).await?;
+        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(timeout_ms);
+        // When the budget runs out, the checks Z3 had already answered keep
+        // their verdicts and only the rest are Budget.
+        let (text, timed_out) = match run {
+            Z3Run::Finished(output) => {
+                if !output.status.success() {
+                    return Err(error(format!(
+                        "Z3 failed: {}{}",
+                        String::from_utf8_lossy(&output.stderr),
+                        String::from_utf8_lossy(&output.stdout)
+                    )));
+                }
+                (String::from_utf8_lossy(&output.stdout).into_owned(), false)
+            }
+            Z3Run::TimedOut { stdout } => (String::from_utf8_lossy(&stdout).into_owned(), true),
         };
-        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-        if !output.status.success() {
-            return Err(error(format!(
-                "Z3 failed: {}{}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&output.stdout)
-            )));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let states = parse_batch(&text, count)?;
+        let states = if timed_out {
+            parse_partial_batch(&text, count)
+        } else {
+            parse_batch(&text, count)?
+        };
 
         // For any Open (`sat`) obligation, extract a concrete counterexample
         // model (capped at 8 targeted queries per batch to bound latency).
@@ -474,7 +532,7 @@ impl Z3VerifierService {
             }
         }
 
-        if !states.contains(&ProofState::Budget) {
+        if !timed_out && !states.contains(&ProofState::Budget) {
             let model_json = serde_json::to_string(&models).unwrap_or_default();
             if let Ok(db) = self.cache.lock() {
                 let _ = db.execute(
@@ -493,7 +551,12 @@ impl Z3VerifierService {
             .enumerate()
             .map(|(i, state)| BatchRowUpdate {
                 state,
-                wall_ms: per_row_ms,
+                // A check the budget cut off took the whole run's time.
+                wall_ms: if timed_out && state == ProofState::Budget {
+                    Some(wall_ms)
+                } else {
+                    per_row_ms
+                },
                 counterexample: models.remove(&i),
             })
             .collect())
@@ -566,6 +629,7 @@ impl Z3VerifierService {
         let output = self
             .run_z3(z3, &script, rlimit, timeout_ms)
             .await?
+            .finished()
             .ok_or_else(|| NitpickProtoError::OracleExecFailed {
                 detail: format!("z3 timed out after {timeout_ms}ms"),
             })?;
@@ -633,6 +697,30 @@ fn parse_batch(output: &str, count: usize) -> ProtoResult<Vec<ProofState>> {
         });
     }
     Ok(states)
+}
+
+/// The verdicts a batch printed before its budget ran out, one per line in
+/// check order, with every check it did not reach marked Budget. Output
+/// that is not one verdict per line cannot be matched to the checks, and
+/// then every check is Budget.
+fn parse_partial_batch(output: &str, count: usize) -> Vec<ProofState> {
+    let all_budget = vec![ProofState::Budget; count];
+    // A last line without its newline may still have been in progress.
+    let complete = output.rfind('\n').map_or("", |end| &output[..=end]);
+    let mut states = Vec::with_capacity(count);
+    for line in complete.lines() {
+        states.push(match line.trim() {
+            "unsat" => ProofState::Discharged,
+            "sat" => ProofState::Open,
+            "unknown" => ProofState::Budget,
+            _ => return all_budget,
+        });
+    }
+    if states.len() > count {
+        return all_budget;
+    }
+    states.resize(count, ProofState::Budget);
+    states
 }
 
 fn proof_row(r: &SmtRowRecord, tier: u8) -> ProofObligationRow {
@@ -883,6 +971,49 @@ mod tests {
             .check_batch("(check-sat)\n; batch\n", 1, 1_000, 5_000)
             .await?;
         assert_eq!(batch, vec![ProofState::Discharged]);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A stand-in for a Z3 that answers two checks and then runs out of
+    /// time on the third.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_batch_that_runs_out_of_time_keeps_the_verdicts_it_printed() -> ProtoResult<()> {
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = std::env::temp_dir().join(format!("nitpick-z3-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let fake = dir.join("z3");
+        write_script(
+            &fake,
+            "#!/bin/sh\ncat >/dev/null\necho unsat\necho sat\nexec sleep 30\n",
+        )
+        .map_err(io)?;
+
+        let mut svc = Z3VerifierService::in_memory()?;
+        svc.z3_path = Some(fake);
+        let script = "(check-sat)\n(check-sat)\n(check-sat)\n";
+        let started = Instant::now();
+        let batch = svc.check_batch(script, 3, 1_000, 1_500).await?;
+        assert_eq!(
+            batch,
+            vec![ProofState::Discharged, ProofState::Open, ProofState::Budget]
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // A batch cut short is never cached: the next run asks Z3 again.
+        let cached: i64 = svc
+            .cache
+            .lock()
+            .map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?
+            .query_row("SELECT COUNT(*) FROM smt_cache", [], |r| r.get(0))
+            .map_err(|e| NitpickProtoError::StorageOrIo {
+                detail: e.to_string(),
+            })?;
+        assert_eq!(cached, 0);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
