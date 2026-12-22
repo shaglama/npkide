@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Nitpick language and compiler issues
+    url: https://github.com/alternative-intelligence-cp/nitpick/issues
+    about: Defects and proposals for the Nitpick language or the npkc compiler itself belong in the compiler repository, not here.

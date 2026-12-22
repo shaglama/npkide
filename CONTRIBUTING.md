@@ -1,0 +1,99 @@
+# Contributing to Anvil
+
+Anvil is a local IDE for the [Nitpick](https://github.com/alternative-intelligence-cp/nitpick)
+programming language: compiler diagnostics, Z3 verification, a language
+server and daemon (`nitpickd`), a workbench, and VS Code and Neovim
+integrations. It is licensed under AGPL-3.0, and contributions are made
+under the same license.
+
+This file is the short version. The README's "Build from source" and
+"Verify a checkout" sections are the canonical build and check lists;
+when the two disagree, the README wins and this file wants a fix.
+
+## Before you start
+
+- For anything larger than a small fix, open an issue first and say
+  what you mean to change. It is cheaper to settle the shape of a
+  change before the code exists.
+- If the change you want is to the Nitpick language or the compiler
+  itself, it belongs in the
+  [nitpick repository](https://github.com/alternative-intelligence-cp/nitpick),
+  not here. Where Anvil is blocked on compiler behaviour, the pattern
+  in this repo is a written handoff under `docs/compiler-handoffs/`.
+
+## Prerequisites
+
+A recent stable Rust toolchain (the repo's `rust-toolchain.toml` pins
+the channel and components), a C compiler, Node.js 24 or newer,
+npm 10 or newer, and Python 3.11 or newer, on Linux. The full build:
+
+```sh
+cargo build --locked --workspace
+npm ci
+npm run build
+```
+
+## Verify your change
+
+Run the checks before opening a pull request; CI runs the same list.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+npm run typecheck
+npm test
+npm run verify:contracts
+python3 tests/e2e/run_e2e.py
+python3 tests/e2e/stdio.py
+```
+
+The e2e and browser suites skip the legs whose tools (the compiler,
+Z3, lldb, Chrome) are not installed, and say so in their output; a
+skip is not a pass. `nitpickd --doctor` reports what it can find.
+
+If your change touches the lexer, the formatter, highlighting, or
+anything else that stands on `crates/nitpick-syntax`, also run the
+lexer parity check. It holds the editor's lexer to the compiler's own,
+token by token, and needs a checkout of the compiler repository
+alongside this one (or passed with `--nitpick`), with `npkc` built:
+
+```sh
+cargo build --locked -p nitpick-syntax --example lexdump
+python3 scripts/check_lexer_parity.py --formatter
+```
+
+## House rules
+
+- **A defect fix starts from a reproduction.** Show the wrong
+  behaviour first (a failing test is the usual form), then fix it,
+  then show the test passing. A fix without a reproduction is a guess.
+- **Tests land with the change.** New behaviour comes with tests for
+  it; a behaviour change updates the tests that pinned the old one.
+- **Format and lint are not optional.** `cargo fmt --check` and
+  clippy with `-D warnings` are clean on main and stay that way.
+- **Record the change in `meta/unreleased.md`.** Do not bump version
+  numbers: versions are taken when a release is cut, and the notes
+  accumulate in `meta/unreleased.md` until then.
+- **Docs move with behaviour.** If a change alters something the
+  README or `docs/` describes, update the description in the same
+  change.
+- **Credit whoever did the work.** This repository's history credits
+  its authors and co-authors — human and AI alike — in commit
+  trailers, and contributions are expected to keep that up: say who
+  did the work, including the model and tooling when an AI did some
+  or all of it.
+
+## Pull requests
+
+Keep a pull request to one change. Say what the change does and why,
+and list the verification you actually ran (the pull request template
+has the checklist). If a check could not run, say which and why,
+rather than leaving it out.
+
+## Reporting bugs
+
+Use the bug report template. The details that make a report fixable:
+the Anvil version or commit, the component (workbench, `nitpickd`,
+an analyzer, an editor integration, `npkfmt`, `npkdb`), the operating
+system, and the smallest `.npk` file or steps that reproduce it.
