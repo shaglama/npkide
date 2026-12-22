@@ -114,6 +114,48 @@ fn type_literal_suffix(target_type: &str) -> &'static str {
     }
 }
 
+/// The values a `Rules<T>` rule can hold, as far as an `i128` reaches:
+/// `uint8` is [0, 255] and `int8` is [-128, 127]. A side a wider type
+/// passes is left open, and so is an unknown type.
+fn type_range(target_type: &str) -> IntInterval {
+    let open = IntInterval {
+        min: None,
+        max: None,
+    };
+    let t = target_type.trim();
+    let (unsigned, bits) = match t.strip_prefix("uint") {
+        Some(bits) => (true, bits),
+        None => match t.strip_prefix("int") {
+            Some(bits) => (false, bits),
+            None => return open,
+        },
+    };
+    let Ok(bits) = bits.parse::<u32>() else {
+        return open;
+    };
+    if ![8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096].contains(&bits) {
+        return open;
+    }
+    if unsigned {
+        IntInterval {
+            min: Some(0),
+            max: (bits < 128).then(|| (1i128 << bits) - 1),
+        }
+    } else if bits < 128 {
+        IntInterval {
+            min: Some(-(1i128 << (bits - 1))),
+            max: Some((1i128 << (bits - 1)) - 1),
+        }
+    } else if bits == 128 {
+        IntInterval {
+            min: Some(i128::MIN),
+            max: Some(i128::MAX),
+        }
+    } else {
+        open
+    }
+}
+
 /// The rule a `limit<name>` clause pulls in, if this clause is one.
 fn clause_limit_ref(clause: &str) -> Option<String> {
     let compact: String = clause.split_whitespace().collect();
@@ -1083,6 +1125,16 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 detail: format!("unknown rule: {super_rule}"),
             });
         };
+        // `sub_rule` holds only values of its type, so its hull stops at
+        // the type's range and a counterexample is always one of them.
+        let sub_type = self.known_target_types.get(sub_rule).map_or(
+            IntInterval {
+                min: None,
+                max: None,
+            },
+            |t| type_range(t),
+        );
+        let sub = sub.intersect(sub_type);
         // Vacuously empty interval subsumes everything.
         if let (Some(lo), Some(hi)) = (sub.min, sub.max) {
             if lo > hi {
@@ -1105,6 +1157,9 @@ impl LimitRulePort for LimitRuleAnalyzer {
         // Some(false) for a value that is not one, and None when a clause
         // could not be evaluated there: then the value proves nothing.
         let classify = |v: i128| -> Option<bool> {
+            if !sub_type.contains(v) {
+                return Some(false);
+            }
             let in_super = eval_rule_value(&self.known_clauses, super_rule, v);
             if in_super == Some(true) {
                 return Some(false);
@@ -1584,6 +1639,37 @@ func:main = int32() {
         assert!(
             matches!(&missing, Err(e) if e.to_string().contains("r_missing")),
             "{missing:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subsumption_counterexamples_stay_inside_the_rules_type() -> ProtoResult<()> {
+        // A `uint8` holds no negative value, so `$ <= 100u8` is [0, 100]
+        // and is subsumed by [0, 100]: `-1u8` is no counterexample.
+        let src = "Rules<uint8>:r_sub = { $ <= 100u8 };\nRules<uint8>:r_sup = { $ >= 0u8, $ <= 100u8 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        assert_eq!(
+            analyzer.check_rule_subsumption("r_sub", "r_sup").await?,
+            None
+        );
+        // An `int8` stops at 127, so `128i8` is no counterexample either.
+        let src =
+            "Rules<int8>:r_sub = { $ >= 0i8 };\nRules<int8>:r_sup = { $ >= 0i8, $ <= 127i8 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        assert_eq!(
+            analyzer.check_rule_subsumption("r_sub", "r_sup").await?,
+            None
+        );
+        // A real counterexample is still found, inside the type.
+        let src = "Rules<uint8>:r_sub = { $ <= 200u8 };\nRules<uint8>:r_sup = { $ >= 0u8, $ <= 100u8 };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        assert_eq!(
+            analyzer
+                .check_rule_subsumption("r_sub", "r_sup")
+                .await?
+                .as_deref(),
+            Some("101u8")
         );
         Ok(())
     }
