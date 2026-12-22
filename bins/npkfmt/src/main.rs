@@ -18,6 +18,45 @@ fn print_help() {
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Replaces the content of the file at `path` without ever leaving it empty
+/// or cut short: the new text goes to a temporary file beside it, which gets
+/// the file's mode, is synced, and is then renamed over it. A link stays a
+/// link; the file it points to is replaced.
+fn write_in_place(path: &str, content: &str) -> io::Result<()> {
+    use std::io::Write;
+    let target = fs::canonicalize(path)?;
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(io::Error::other("not a file"));
+    };
+    let permissions = fs::metadata(&target)?.permissions();
+    for attempt in 0..100u32 {
+        let temp = dir.join(format!(
+            ".{}.npkfmt-{}-{attempt}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.set_permissions(permissions.clone()))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temp, &target));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        return written;
+    }
+    Err(io::Error::other("could not create a temporary file"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -132,7 +171,7 @@ fn main() -> ExitCode {
                         );
                     }
                     if !check && !show_diff {
-                        if let Err(err) = fs::write(path, &out.formatted_text) {
+                        if let Err(err) = write_in_place(path, &out.formatted_text) {
                             eprintln!("failed to write {path}: {err}");
                             return ExitCode::from(2);
                         }
