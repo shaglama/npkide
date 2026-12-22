@@ -11,7 +11,7 @@ import {
 } from "@nitpick/ui-mocks";
 import { messageTime } from "./InvertedChatDock.js";
 import { literalRows } from "./DebugTrapPane.js";
-import { evalClause, parseSimpleLiteral } from "./LimitStudioPane.js";
+import { evalClause, parseSimpleLiteral, SubsumptionResult, type SubsumptionOutcome } from "./LimitStudioPane.js";
 import { literalIn, parseNitpickInt, parseSignedNitpickInt } from "./literals.js";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -221,6 +221,23 @@ describe("Limit scratchpad", () => {
     );
     expect(html).toContain("Rule Subsumption Check");
     expect(html).toContain("Check subsumption");
+  });
+});
+
+describe("the result of a subsumption check", () => {
+  const show = (outcome: SubsumptionOutcome) =>
+    renderToStaticMarkup(<SubsumptionResult subRule="r_a" superRule="r_b" outcome={outcome} />);
+
+  it("shows the reason when the check cannot decide", () => {
+    const html = show({ undecided: "a clause could not be evaluated" });
+    expect(html).toContain("NO ANSWER");
+    expect(html).toContain("a clause could not be evaluated");
+    expect(html).not.toContain("SUBSUMED");
+  });
+
+  it("shows a proof and a counterexample", () => {
+    expect(show({ subsumed: true, counterexample: null })).toContain("every value in r_a satisfies r_b");
+    expect(show({ subsumed: false, counterexample: "7i32" })).toContain("7i32");
   });
 });
 

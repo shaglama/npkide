@@ -873,7 +873,8 @@ export function App() {
         onCheckSubsumption={async (subRule, superRule) => {
           if (!active) return null;
           const res = await evalLimitSamples(active.model.getValue(), { subRule, superRule });
-          return res?.subsumption
+          if ("error" in res) return { undecided: res.error };
+          return res.subsumption
             ? {
                 subsumed: res.subsumption.subsumed,
                 counterexample: res.subsumption.counterexample,

@@ -1,6 +1,6 @@
 export { FailsafePane, type FailsafePaneProps } from "./FailsafePane.js";
 export { BorrowSwimlanePane, type BorrowSwimlanePaneProps } from "./BorrowSwimlanePane.js";
-export { LimitStudioPane, type LimitStudioPaneProps } from "./LimitStudioPane.js";
+export { LimitStudioPane, SubsumptionResult, type LimitStudioPaneProps, type SubsumptionOutcome } from "./LimitStudioPane.js";
 export { Z3CockpitPane, type Z3CockpitPaneProps } from "./Z3CockpitPane.js";
 export { DiffOptLocksPane, type DiffOptLocksPaneProps } from "./DiffOptLocksPane.js";
 export { DebugTrapPane, type DebugTrapPaneProps } from "./DebugTrapPane.js";

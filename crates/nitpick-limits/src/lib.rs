@@ -778,6 +778,33 @@ impl LimitRuleAnalyzer {
         }
     }
 
+    /// Whether `rule` is made of nothing but bounds, excluded points
+    /// (`$ != k`) and rules that are so themselves. Such a rule holds every
+    /// value of its hull except those points.
+    fn only_bounds_and_points(&self, rule: &str, seen: &mut BTreeMap<String, bool>) -> bool {
+        // A rule already looked at is not walked again. One still open here
+        // pulls itself in and is never evaluated to an answer.
+        if let Some(&only) = seen.get(rule) {
+            return only;
+        }
+        seen.insert(rule.to_owned(), false);
+        let only = self.known_clauses.get(rule).is_some_and(|clauses| {
+            clauses.iter().all(|clause| {
+                if let Some(other) = clause_limit_ref(clause) {
+                    return self.only_bounds_and_points(&other, seen);
+                }
+                let compact: String = clause.split_whitespace().collect();
+                is_interval_clause(clause)
+                    || compact
+                        .strip_prefix("$!=")
+                        .or_else(|| compact.strip_suffix("!=$"))
+                        .is_some_and(|k| parse_nitpick_int(k).is_some())
+            })
+        });
+        seen.insert(rule.to_owned(), only);
+        only
+    }
+
     /// Synchronous rule/loop/limit analysis shared with `nitpick-lsp`.
     pub fn analyze_rules_sync(
         &self,
@@ -1288,8 +1315,11 @@ impl LimitRulePort for LimitRuleAnalyzer {
         }
         // Otherwise its other clauses (`$ != k`, `$ % m == r`, transitive
         // `limit<...>`) are checked on the candidates. Finding no
-        // counterexample proves subsumption only when the hull of
-        // `sub_rule` was searched whole and every clause could be evaluated.
+        // counterexample proves subsumption only when every clause could be
+        // evaluated and either the hull of `sub_rule` was searched whole or
+        // `super_rule` leaves out nothing of its own hull but single points,
+        // which are all among the candidates.
+        let points_only = self.only_bounds_and_points(super_rule, &mut BTreeMap::new());
         let mut unknown = false;
         for v in candidates {
             match classify(v) {
@@ -1298,7 +1328,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 None => unknown = true,
             }
         }
-        if hull_decided && !unknown {
+        if (hull_decided || points_only) && !unknown {
             return proven();
         }
         Err(cannot_decide(if unknown {
@@ -1783,5 +1813,58 @@ func:main = int32() {
             .check_rule_subsumption("r_sub", "r_sup")
             .await;
         assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+    }
+
+    /// A rule made of bounds and excluded points is decided by its hull and
+    /// those points, however many values there are.
+    #[tokio::test]
+    async fn bounds_and_excluded_points_are_decided_at_any_width() -> ProtoResult<()> {
+        for (sub, sup, answer) in [
+            ("$ != 0i32", "$ != 0i32", None),
+            ("$ > 0i32", "$ != 0i32", None),
+            ("$ >= 10i32", "$ >= 0i32, $ != 5i32", None),
+            (
+                "$ >= 0i32, $ <= 1000000i32, $ != 5i32",
+                "$ >= 0i32, $ <= 1000000i32, 5i32 != $",
+                None,
+            ),
+            ("$ >= 10i32", "limit<r_base>", None),
+            ("$ >= 0i32", "$ >= 0i32, $ != 700000i32", Some("700000i32")),
+            ("$ >= 0i32", "limit<r_base>", Some("5i32")),
+        ] {
+            let src = format!("Rules<int32>:r_base = {{ $ >= 0i32, $ != 5i32 }};\nRules<int32>:r_sub = {{ {sub} }};\nRules<int32>:r_sup = {{ {sup} }};\n");
+            let got = LimitRuleAnalyzer::from_source(&src)
+                .check_rule_subsumption("r_sub", "r_sup")
+                .await?;
+            assert_eq!(got.as_deref(), answer, "{src}");
+        }
+        // Each rule pulls in the one before it twice: walked every time, that
+        // would be 2^40 visits.
+        let mut src = String::from("Rules<int32>:r0 = { $ >= 0i32, $ != 5i32 };\n");
+        for i in 1..=40 {
+            let prev = i - 1;
+            src.push_str(&format!(
+                "Rules<int32>:r{i} = {{ limit<r{prev}>, limit<r{prev}> }};\n"
+            ));
+        }
+        src.push_str("Rules<int32>:r_sub = { $ >= 10i32 };\n");
+        let chained = LimitRuleAnalyzer::from_source(&src)
+            .check_rule_subsumption("r_sub", "r40")
+            .await?;
+        assert_eq!(chained, None);
+        // Another kind of clause, a rule that is not there and a rule that
+        // pulls itself in still prove nothing.
+        for sup in [
+            "$ >= 0i32, $ % 500000i32 != 250000i32",
+            "limit<r_missing>",
+            "limit<r_sup>",
+        ] {
+            let src = format!("Rules<int32>:r_sub = {{ $ >= 0i32, $ <= 1000000i32 }};\nRules<int32>:r_sup = {{ {sup} }};\n");
+            let got = LimitRuleAnalyzer::from_source(&src)
+                .check_rule_subsumption("r_sub", "r_sup")
+                .await;
+            assert!(!matches!(got, Ok(None)), "{src}{got:?}");
+        }
+        Ok(())
     }
 }

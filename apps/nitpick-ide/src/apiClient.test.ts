@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { adoptUiToken, formatCode, saveFile } from "./apiClient.js";
+import { adoptUiToken, evalLimitSamples, formatCode, saveFile } from "./apiClient.js";
 
 /** A tab's sessionStorage, address and history, as far as the client uses them. */
 function stubTab(href: string): { replaced: string[]; stored: Map<string, string> } {
@@ -96,5 +96,19 @@ describe("the workbench token comes from the address, not the page", () => {
     adoptUiToken();
     expect(tab.stored.get("nitpick-ui-token")).toBe("new");
     expect(tab.replaced).toEqual(["/#pane=z3"]);
+  });
+});
+
+describe("a subsumption check that has no answer", () => {
+  it("passes on the reason the daemon gives", async () => {
+    const why = "cannot decide whether a is subsumed by b: a clause could not be evaluated";
+    answerWith(400, JSON.stringify({ error: why }), "application/json");
+    expect(await evalLimitSamples("x", { subRule: "a", superRule: "b" })).toEqual({ error: why });
+  });
+
+  it("says so when the daemon cannot be reached", async () => {
+    stubTab("http://127.0.0.1:4000/");
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
+    expect(await evalLimitSamples("x", {})).toHaveProperty("error");
   });
 });

@@ -2,9 +2,38 @@ import type { LimitInferenceResponse } from "@nitpick/protocol";
 import { useState } from "react";
 import { parseSignedNitpickInt } from "./literals.js";
 
-export interface SubsumptionOutcome {
-  readonly subsumed: boolean;
-  readonly counterexample: string | null;
+/** A proof, a counterexample, or the reason there is neither. */
+export type SubsumptionOutcome =
+  | { readonly subsumed: boolean; readonly counterexample: string | null }
+  | { readonly undecided: string };
+
+export function SubsumptionResult({
+  subRule,
+  superRule,
+  outcome,
+}: {
+  readonly subRule: string;
+  readonly superRule: string;
+  readonly outcome: SubsumptionOutcome;
+}) {
+  return (
+    <div className="npk-sub" role="status">
+      {"undecided" in outcome ? (
+        <>
+          <strong>NO ANSWER</strong> · {outcome.undecided}
+        </>
+      ) : outcome.subsumed ? (
+        <strong className="npk-text-ok">
+          SUBSUMED · every value in {subRule} satisfies {superRule}
+        </strong>
+      ) : (
+        <strong className="npk-text-err">
+          NOT SUBSUMED · counterexample{" "}
+          <code className="npk-code">{outcome.counterexample ?? "unknown"}</code>
+        </strong>
+      )}
+    </div>
+  );
 }
 
 export interface LimitStudioPaneProps {
@@ -190,18 +219,7 @@ export function LimitStudioPane({
             </button>
           </div>
           {subsumption ? (
-            <div className="npk-sub">
-              {subsumption.subsumed ? (
-                <strong className="npk-text-ok">
-                  SUBSUMED · every value in {effectiveSub} satisfies {effectiveSuper}
-                </strong>
-              ) : (
-                <strong className="npk-text-err">
-                  NOT SUBSUMED · counterexample{" "}
-                  <code className="npk-code">{subsumption.counterexample ?? "unknown"}</code>
-                </strong>
-              )}
-            </div>
+            <SubsumptionResult subRule={effectiveSub} superRule={effectiveSuper} outcome={subsumption} />
           ) : null}
         </div>
       ) : null}

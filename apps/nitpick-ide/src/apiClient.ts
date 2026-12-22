@@ -130,17 +130,17 @@ export async function evalLimitSamples(
     subsumed: boolean;
     counterexample: string | null;
   } | null;
-} | null> {
+} | { error: string }> {
   try {
     const res = await apiFetch("/api/workbench/limits/eval", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content, ...opts }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { error: await refusal(res, "Could not check the rules") };
     return await res.json();
   } catch {
-    return null;
+    return { error: "Could not check the rules. Check your connection to nitpickd." };
   }
 }
 
