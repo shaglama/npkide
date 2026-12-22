@@ -419,6 +419,13 @@ def main() -> int:
     if args.formatter:
         summary += f"; formatter checked on {formatted}"
     print(summary)
+    if compared == 0:
+        # Agreeing on nothing proves nothing: say so and fail.
+        print("check_lexer_parity: nothing was compared, so parity is not shown", file=sys.stderr)
+        return 1
+    if args.formatter and formatted == 0:
+        print("check_lexer_parity: --formatter checked no file", file=sys.stderr)
+        return 1
     return 1 if differing else 0
 
 
