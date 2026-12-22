@@ -216,13 +216,13 @@ try {
   const session = JSON.parse(await readFile(join(root, ".nitpick", "mcp-endpoint.json"), "utf8"));
   const bearer = (await readFile(session.bearerTokenFile, "utf8")).trim();
   let requestId = 0;
-  async function chatTool(name, args) {
+  async function agentTool(name, args) {
     const response = await fetch(`${url}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
       body: JSON.stringify({
         jsonrpc: "2.0", id: ++requestId, method: "tools/call",
-        params: { name: `ide.chat.${name}`, arguments: args },
+        params: { name, arguments: args },
       }),
     });
     assert.equal(response.status, 200);
@@ -230,6 +230,7 @@ try {
     assert.ok(body.result, JSON.stringify(body.error));
     return body.result.structuredContent;
   }
+  const chatTool = (name, args) => agentTool(`ide.chat.${name}`, args);
   const draft = page.getByLabel("Message connected agents");
   const thread = page.getByLabel("Chat thread");
   await draft.fill("default draft");
@@ -296,6 +297,22 @@ try {
     await page.waitForTimeout(50);
   }
   assert.equal(await docsSearch.inputValue(), "NITPICK-LEX-003");
+  // A jump to another file keeps the analysis on screen. Its fixes are for
+  // the file that was analyzed and must leave the other one alone.
+  const point = (relPath) => agentTool("ide.workbench.open_location", { relPath, line: 1, col: 1 });
+  const opened = (relPath) => page.waitForFunction(
+    (want) => document.querySelector('select[aria-label="Workspace file"]')?.value === want, relPath,
+  );
+  await point("divz_literal.npk");
+  await opened("divz_literal.npk");
+  const editorText = () => page.locator(".monaco-editor .view-lines").innerText();
+  const untouched = await editorText();
+  await page.locator(".quickfix").first().click();
+  await status.filter({ hasText: "These edits are for src/new_mod.npk" }).waitFor();
+  assert.equal(await editorText(), untouched);
+  await point("src/new_mod.npk");
+  await opened("src/new_mod.npk");
+  await waitForText("0xFF");
   await page.locator(".quickfix").first().click();
   await waitForText("0FFhexu8");
   await page.keyboard.press("Control+z");
