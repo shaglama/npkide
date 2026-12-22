@@ -142,16 +142,21 @@ def main() -> None:
         try:
             assert proc.stdout is not None
             base_url = None
+            link = None
             t_end = time.time() + 10
-            while time.time() < t_end:
+            while time.time() < t_end and link is None:
                 line = proc.stdout.readline()
                 if not line:
                     break
-                m = re.search(r"(http://127\.0\.0\.1:\d+)", line)
+                m = re.search(r"listening on (http://127\.0\.0\.1:\d+)", line)
                 if m:
                     base_url = m.group(1)
-                    break
+                # The workbench token comes only in this address's fragment.
+                m = re.search(r"Open Anvil\s*:\s*(http://127\.0\.0\.1:\d+)/#token=([0-9a-f]{64})$", line.strip())
+                if m:
+                    link = m
             assert base_url is not None, "nitpickd did not print listening URL"
+            assert link is not None and link.group(1) == base_url, "nitpickd did not print the Open Anvil link"
 
             session = json.loads((ws / ".nitpick" / "mcp-endpoint.json").read_text(encoding="utf-8"))
             token = Path(session["bearerTokenFile"]).read_text(encoding="utf-8").strip()
@@ -161,12 +166,12 @@ def main() -> None:
                 st, _ = http_req(f"{base_url}/api/workbench/files", headers={"Origin": origin})
                 assert st == 403, origin
 
-            # 1. Static UI served, carrying the workbench token
+            # 1. Static UI served. Anything that reaches the port can fetch
+            # the page, so it must not carry the workbench token.
+            UI_TOKEN = link.group(2)
             st, html = http_req(f"{base_url}/")
             assert st == 200 and "<title>Anvil — Nitpick IDE</title>" in html
-            token_match = re.search(r'name="nitpick-ui-token" content="([0-9a-f]{64})"', html)
-            assert token_match, "served page carries no workbench token"
-            UI_TOKEN = token_match.group(1)
+            assert UI_TOKEN not in html and "nitpick-ui-token" not in html, "served page carries the token"
             assert UI_TOKEN != token, "workbench token must differ from the MCP bearer"
 
             # The API refuses callers without the token — including a caller

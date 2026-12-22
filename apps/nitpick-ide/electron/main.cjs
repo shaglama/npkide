@@ -59,8 +59,10 @@ function startDaemonAndOpen() {
   });
   rl = createInterface({ input: daemon.stdout });
   rl.on("line", (line) => {
-    const url = line.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
-    if (!url || window) return;
+    // The page holds no token; it comes in this address's fragment.
+    const link = line.match(/Open Anvil\s*:\s*(http:\/\/127\.0\.0\.1:\d+\/#token=\S+)/)?.[1];
+    if (!link || window) return;
+    const url = new URL(link).origin;
     window = new BrowserWindow({
       width: 1440,
       height: 900,
@@ -89,7 +91,7 @@ function startDaemonAndOpen() {
     window.webContents.on("will-navigate", (event, target) => {
       if (new URL(target).origin !== url) event.preventDefault();
     });
-    void window.loadURL(url);
+    void window.loadURL(link);
   });
 }
 

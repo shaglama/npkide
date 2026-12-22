@@ -1,7 +1,6 @@
 // Run against the production assets and the real local daemon.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, writeFile, rm, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,11 +31,20 @@ const daemon = spawn(
 );
 let browser, page;
 try {
-  const [line] = await once(createInterface({ input: daemon.stdout }), "line", {
-    signal: AbortSignal.timeout(15000),
+  // The workbench token comes only in the fragment of the address nitpickd
+  // prints; the page served at / holds none.
+  const link = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("No Open Anvil link")), 15000);
+    createInterface({ input: daemon.stdout }).on("line", (line) => {
+      const found = line.match(/Open Anvil\s*:\s*(http:\/\/127\.0\.0\.1:\d+\/#token=[0-9a-f]{64})$/);
+      if (found) {
+        clearTimeout(timer);
+        resolve(found[1]);
+      }
+    });
   });
-  const url = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
-  assert.ok(url, "No workbench URL");
+  const url = new URL(link).origin;
+  const token = new URL(link).hash.slice("#token=".length);
   browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome",
   });
@@ -54,7 +62,17 @@ try {
     if (msg.type() === "error" && !(expectConflict && msg.text().includes("409 (Conflict)")))
       errors.push(msg.text());
   });
-  await page.goto(url);
+  // Opened without the link, the page asks for it and shows no workbench.
+  const bare = await browser.newPage();
+  await bare.goto(url);
+  await bare.getByRole("alert").getByText("Open Anvil from its link").waitFor();
+  assert.equal(await bare.getByLabel("Workspace file").count(), 0);
+  assert.ok(!(await bare.content()).includes(token));
+  await bare.close();
+  // Opened with it, the page keeps the token for the tab and clears the address.
+  await page.goto(link);
+  await page.waitForFunction(() => location.hash === "");
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("nitpick-ui-token")), token);
   const file = page.getByLabel("Workspace file");
   const button = (name) => page.getByRole("button", { name, exact: true });
   const status = page.getByRole("status").filter({ visible: true });
@@ -113,7 +131,7 @@ try {
   await button("Trace first trap").click();
   assert.ok(await button("Trace first trap").isEnabled());
   const doctor = await page.evaluate(async () => {
-    const token = document.querySelector('meta[name="nitpick-ui-token"]').content;
+    const token = sessionStorage.getItem("nitpick-ui-token");
     return (await fetch("/api/workbench/doctor", { headers: { "x-nitpick-ui-token": token } })).json();
   });
   if (["lldb", "npkrt.o", "llc", "ld_lld"].every((tool) => doctor[tool].ok)) {

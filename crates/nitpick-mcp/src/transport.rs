@@ -183,6 +183,21 @@ fn mcp_routes() -> Router<AppState> {
     Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405))
 }
 
+/// The address to open the workbench at. The token rides in the fragment,
+/// which a browser keeps to itself, so the page served at `/` holds no
+/// secret. The page keeps the token for its tab and clears the address bar.
+pub fn workbench_link(endpoint: &str, ui_token: &str) -> String {
+    let mut encoded = String::with_capacity(ui_token.len());
+    for byte in ui_token.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("{endpoint}/#token={encoded}")
+}
+
 /// The largest request body a route that carries source text accepts.
 pub const SOURCE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -1471,21 +1486,6 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-fn escape_html_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn is_asset_request(rel: &str) -> bool {
     rel.starts_with("assets/")
         || matches!(
@@ -1543,27 +1543,13 @@ async fn handle_static_ui(State(state): State<AppState>, uri: Uri) -> Response {
         Ok(bytes) => {
             let ct = content_type_for(&resolved);
             if resolved.file_name().is_some_and(|n| n == "index.html") {
-                // The workbench token rides in a meta tag; the page must not
-                // be cached, or a restarted daemon's token would never reach
-                // an already-open browser.
-                let html = String::from_utf8_lossy(&bytes);
-                let meta = format!(
-                    "<meta name=\"nitpick-ui-token\" content=\"{}\">",
-                    escape_html_attr(&state.ui_token)
-                );
-                let served = if let Some(at) = html.find("<head>") {
-                    let mut out = String::with_capacity(html.len() + meta.len());
-                    out.push_str(&html[..at + "<head>".len()]);
-                    out.push_str(&meta);
-                    out.push_str(&html[at + "<head>".len()..]);
-                    out
-                } else {
-                    format!("{meta}{html}")
-                };
+                // The page holds no token (it comes in the address's
+                // fragment; see `workbench_link`). It is still not cached,
+                // so a rebuilt UI is never mixed with an old page.
                 return (
                     StatusCode::OK,
                     [("content-type", ct), ("cache-control", "no-store")],
-                    served,
+                    bytes,
                 )
                     .into_response();
             }

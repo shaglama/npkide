@@ -669,3 +669,10 @@ body,
 .anvil-shell dialog strong {
   font-size: 16px;
 }
+
+.npk-needs-link {
+  max-width: 40rem;
+  margin: 4rem auto;
+  padding: 0 1.5rem;
+  line-height: 1.5;
+}

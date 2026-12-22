@@ -20,16 +20,48 @@ import type {
 } from "@nitpick/ui-views";
 
 /**
- * The daemon injects a per-start workbench token into the served page.
- * Every `/api/workbench/*` call must present it; the MCP bearer token is a
- * different secret, so a connected agent cannot act as the UI.
+ * Every `/api/workbench/*` call must present the daemon's per-start
+ * workbench token; the MCP bearer token is a different secret. The page
+ * nitpickd serves holds no token: anything that can reach the port can
+ * fetch it. The token comes in the address nitpickd prints when it starts
+ * (`/#token=...`), and a browser never sends that part to a server.
  */
-function uiToken(): string {
-  return (
-    document
-      .querySelector<HTMLMetaElement>('meta[name="nitpick-ui-token"]')
-      ?.content?.trim() ?? ""
+const UI_TOKEN_KEY = "nitpick-ui-token";
+
+/** Take the token from the address, keep it for this tab (a reload keeps
+ *  working), and clear it from the address bar and the history entry. */
+export function adoptUiToken(): void {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const token = params.get("token");
+  if (token === null) return;
+  sessionStorage.setItem(UI_TOKEN_KEY, token);
+  params.delete("token");
+  const rest = params.toString();
+  history.replaceState(
+    history.state,
+    "",
+    `${location.pathname}${location.search}${rest ? `#${rest}` : ""}`,
   );
+}
+
+function uiToken(): string {
+  try {
+    return sessionStorage.getItem(UI_TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** True when this tab has no token and the daemon refuses it: the page was
+ *  opened without the address nitpickd printed. (The development server
+ *  adds the token itself, so there a missing one is fine.) */
+export async function needsWorkbenchLink(): Promise<boolean> {
+  if (uiToken()) return false;
+  try {
+    return (await apiFetch("/api/workbench/doctor")).status === 401;
+  } catch {
+    return false;
+  }
 }
 
 /** `fetch` with the workbench token and a deadline, so one hung request

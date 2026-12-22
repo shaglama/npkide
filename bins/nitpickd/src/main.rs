@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use nitpick_mcp::doctor::{probe_tools, ToolProbe};
 use nitpick_mcp::{
     build_router, generate_ephemeral_token_hex, remove_session_and_token_files,
-    validate_loopback_bind, write_session_and_token_files, AppState,
+    validate_loopback_bind, workbench_link, write_session_and_token_files, AppState,
 };
 use serde::Serialize;
 
@@ -185,6 +185,11 @@ async fn run_http_server(
     };
     if let Some(url) = endpoint {
         println!("nitpickd {VERSION} listening on {url}");
+        if serve_ui {
+            // The one address that opens the workbench: it carries the
+            // token, which the page served at `/` does not.
+            println!("  Open Anvil   : {}", workbench_link(&url, &state.ui_token));
+        }
     }
     if let Some((path, session, _)) = &session {
         println!("nitpickd {VERSION} listening on {}", path.display());

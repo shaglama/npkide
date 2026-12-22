@@ -11,7 +11,7 @@ pub use crate::auth::{
     generate_ephemeral_token_hex, remove_session_and_token_files, validate_loopback_bind,
     write_session_and_token_files,
 };
-pub use crate::transport::{build_router, AppState, UI_TOKEN_HEADER};
+pub use crate::transport::{build_router, workbench_link, AppState, UI_TOKEN_HEADER};
 pub use nitpick_hir::apply_user_toolchain;
 
 #[cfg(test)]
@@ -340,7 +340,9 @@ mod tests {
         );
         assert_eq!(answers[6], Value::Null, "the template's own text");
 
-        // The served page carries the token the API then accepts.
+        // Anyone who can reach the port can fetch the page, so it holds no
+        // token. The token reaches the page in the address's fragment,
+        // which a browser never sends.
         let page = app
             .oneshot(
                 Request::builder()
@@ -350,13 +352,18 @@ mod tests {
             )
             .await?;
         assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.headers()["cache-control"], "no-store");
         let bytes = axum::body::to_bytes(page.into_body(), usize::MAX).await?;
         let html = String::from_utf8_lossy(&bytes);
-        assert!(
-            html.contains(&format!(
-                "<meta name=\"nitpick-ui-token\" content=\"{ui_token}\">"
-            )),
-            "{html}"
+        assert!(!html.contains(&ui_token), "{html}");
+        assert!(!html.contains("nitpick-ui-token"), "{html}");
+        assert_eq!(
+            transport::workbench_link("http://127.0.0.1:4000", &ui_token),
+            format!("http://127.0.0.1:4000/#token={ui_token}")
+        );
+        assert_eq!(
+            transport::workbench_link("http://127.0.0.1:4000", "a b&c#"),
+            "http://127.0.0.1:4000/#token=a%20b%26c%23"
         );
         Ok(())
     }
