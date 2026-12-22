@@ -605,8 +605,16 @@ impl WorkbenchStateStore {
         }
         let mut writes = Vec::new();
         for hunk in &prop.request.hunks {
+            // A file that is gone or unreadable cannot become the base again
+            // by retrying, so the proposal is closed, not left pending.
             let target = self.resolve(&hunk.rel_path)?;
-            let current = fs::read_to_string(&target).map_err(storage)?;
+            let current = match fs::read_to_string(&target) {
+                Ok(current) => current,
+                Err(why) => {
+                    prop.status = DiffProposalStatus::Conflict;
+                    return Err(storage(format!("{}: cannot read it: {why}", hunk.rel_path)));
+                }
+            };
             let actual = sha256_hex(&current);
             if actual != hunk.expected_base_sha256 {
                 prop.status = DiffProposalStatus::Conflict;
@@ -733,12 +741,14 @@ impl WorkbenchBridgePort for WorkbenchStateStore {
             // When the file still is the base the agent read, a hunk that
             // does not sit where its header says can be refused now, while
             // the agent is there to correct it, and not at approval time.
+            // A proposal edits a file that exists: approving one for a
+            // missing file could never succeed.
             let target = self.resolve(&hunk.rel_path)?;
-            if let Ok(current) = fs::read_to_string(&target) {
-                if sha256_hex(&current) == hunk.expected_base_sha256 {
-                    apply_at_stated_lines(&current, &hunk.unified_diff)
-                        .map_err(|why| storage(format!("{}: {why}", hunk.rel_path)))?;
-                }
+            let current = fs::read_to_string(&target)
+                .map_err(|e| storage(format!("{}: cannot read it: {e}", hunk.rel_path)))?;
+            if sha256_hex(&current) == hunk.expected_base_sha256 {
+                apply_at_stated_lines(&current, &hunk.unified_diff)
+                    .map_err(|why| storage(format!("{}: {why}", hunk.rel_path)))?;
             }
         }
         let id = new_proposal_id(self.next_id.fetch_add(1, Ordering::SeqCst));
@@ -1053,6 +1063,33 @@ mod tests {
                 unified_diff: diff.to_owned(),
             }],
         }
+    }
+
+    /// A proposal edits files that exist. One for a missing file used to be
+    /// accepted and then failed at approval while staying pending, holding
+    /// one of the limited pending slots for good.
+    #[tokio::test]
+    async fn a_proposal_for_a_missing_file_is_refused_or_closed() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        let base = "mod:a;\nint32:x = 1i32;\n";
+        let diff = "@@ -2,1 +2,1 @@\n-int32:x = 1i32;\n+int32:x = 2i32;\n";
+        let refused = store
+            .propose_diff(&one_line_proposal("missing.npk", base, diff))
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+
+        // A file that goes away after the proposal closes it at approval.
+        let a = dir.path().join("a.npk");
+        fs::write(&a, base).map_err(storage)?;
+        let id = store
+            .propose_diff(&one_line_proposal("a.npk", base, diff))
+            .await?;
+        fs::remove_file(&a).map_err(storage)?;
+        assert!(store.approve_and_apply_diff(&id).is_err());
+        let status = store.get_proposal(&id).map(|p| p.status);
+        assert_eq!(status, Some(DiffProposalStatus::Conflict));
+        Ok(())
     }
 
     #[tokio::test]
