@@ -1,14 +1,15 @@
 //! Which `failsafe` arm a program's exit status belongs to, read from source.
 //!
 //! A trap reaches the program's own `failsafe`, whose `pick (e)` arms usually
-//! end in `exit <literal>`. When the status a run ended with is written by one
-//! arm and by nothing else in the program, the run ended in that arm. This is
-//! a reading of the source, like the other source views: it names an arm only
-//! when no other `exit` could have produced the same status. The `exit`
-//! that closes `failsafe` after its pick usually writes the `(*)` arm's status
-//! again. That status still means the catch-all when every named arm ends in
-//! an `exit` of its own, since no named arm then reaches the closing one.
-//! When a named arm might run off its end, the status names nothing.
+//! end in `exit <literal>`, or in `pass <literal>`, which ends the run just the
+//! same. When the status a run ended with is written by one arm and by nothing
+//! else in the program, the run ended in that arm. This is a reading of the
+//! source, like the other source views: it names an arm only when nothing else
+//! could have produced the same status. The `exit` that closes `failsafe` after
+//! its pick usually writes the `(*)` arm's status again. That status still
+//! means the catch-all when every named arm ends in an `exit` or `pass` of its
+//! own, since no named arm then reaches the closing one. When a named arm might
+//! run off its end, the status names nothing.
 
 use std::collections::BTreeSet;
 
@@ -22,11 +23,12 @@ pub struct FailsafeArm {
     /// The errors the arm names, such as `lesson_01.EBadInput`; empty for `(*)`.
     pub names: Vec<String>,
     pub wildcard: bool,
-    /// The statuses the arm's `exit` statements write, as the process reports them.
+    /// The statuses the arm's `exit` and `pass` statements write, as the
+    /// process reports them.
     pub exit_statuses: BTreeSet<u8>,
-    /// Whether one of its `exit` statements takes a computed value.
+    /// Whether one of those statements takes a computed value.
     pub computed_exit: bool,
-    /// Whether its last statement is a plain `exit`, so that a run which took
+    /// Whether its last statement is a plain `exit` or `pass`, so that a run which took
     /// it never reaches the lines after the pick. Any other ending counts as
     /// one that might, even an `if` whose branches both exit.
     pub ends_in_exit: bool,
@@ -37,7 +39,8 @@ pub struct FailsafeArm {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExitMap {
     pub arms: Vec<FailsafeArm>,
-    /// Statuses written by `exit` outside the arms, or by `pass` in `main`.
+    /// Statuses written by `exit` outside the arms, or by `pass` in `main` and
+    /// in `failsafe`.
     other_statuses: BTreeSet<u8>,
     /// Whether such an exit takes a computed value, which could be any status.
     other_computed: bool,
@@ -66,8 +69,19 @@ fn int_literal_value(text: &str) -> Option<i128> {
     nitpick_syntax::int_literal(text).map(|literal| i128::from(literal.value))
 }
 
-/// Reads the value after an `exit` or `pass` keyword at `code[at]`.
-fn exit_value(code: &[&LexToken<'_>], at: usize) -> ExitValue {
+/// The status for a value `failsafe` ends with. The runtime does not report
+/// success after a fault: it turns a value that is not positive into 70.
+fn failsafe_status(value: i128) -> u8 {
+    if value > 0 {
+        status_of(value)
+    } else {
+        70
+    }
+}
+
+/// Reads the value after an `exit` or `pass` keyword at `code[at]`, with
+/// `status` turning it into what the process reports.
+fn exit_value(code: &[&LexToken<'_>], at: usize, status: fn(i128) -> u8) -> ExitValue {
     let mut idx = at + 1;
     let mut parens = 0usize;
     while code.get(idx).is_some_and(|t| t.kind == SyntaxKind::LParen) {
@@ -97,7 +111,7 @@ fn exit_value(code: &[&LexToken<'_>], at: usize) -> ExitValue {
         })
         .and_then(|t| int_literal_value(t.text));
     match literal {
-        Some(value) => ExitValue::Literal(status_of(if negative { -value } else { value })),
+        Some(value) => ExitValue::Literal(status(if negative { -value } else { value })),
         None => ExitValue::Computed,
     }
 }
@@ -156,7 +170,9 @@ impl ExitMap {
         for (idx, tok) in code.iter().enumerate() {
             let at = usize::try_from(tok.start).unwrap_or(usize::MAX);
             let ends_process = tok.kind == SyntaxKind::Keyword
-                && (tok.text == "exit" || (tok.text == "pass" && within(&main_range, at)));
+                && (tok.text == "exit"
+                    || (tok.text == "pass"
+                        && (within(&main_range, at) || within(&failsafe_range, at))));
             if !ends_process {
                 continue;
             }
@@ -165,17 +181,22 @@ impl ExitMap {
                 continue;
             }
             let after_pick = within(&failsafe_range, at) && pick_end.is_some_and(|end| at >= end);
-            if let (true, ExitValue::Literal(status)) = (after_pick, exit_value(&code, idx)) {
+            let value = if within(&failsafe_range, at) {
+                exit_value(&code, idx, failsafe_status)
+            } else {
+                exit_value(&code, idx, status_of)
+            };
+            if let (true, ExitValue::Literal(status)) = (after_pick, &value) {
                 // The lines after the pick run when the arm taken did not
                 // exit. See `arm_for_status` for what that says of an arm.
-                map.after_pick_statuses.insert(status);
+                map.after_pick_statuses.insert(*status);
                 continue;
             }
             // Everything else can end a run whatever the error was: `main`,
             // a library function, and in `failsafe` itself an `exit` in
             // front of the pick, in a `pick` that is not the error's, or
             // one after the pick whose value is computed.
-            match exit_value(&code, idx) {
+            match value {
                 ExitValue::Literal(status) => {
                     map.other_statuses.insert(status);
                 }
@@ -270,7 +291,15 @@ pub(crate) fn error_pick_arms(func: &SyntaxNode) -> Vec<SyntaxNode> {
     })
 }
 
-/// Whether an arm's `{ ... }` has a plain `exit <value>;` as its last statement.
+/// Whether a statement in `failsafe` that begins with `tok` ends the process.
+/// `failsafe` returns to the runtime's trap handler, which exits with the value
+/// returned, so a `pass` ends the run just as an `exit` does.
+fn ends_the_run(tok: &LexToken<'_>) -> bool {
+    tok.kind == SyntaxKind::Keyword && (tok.text == "exit" || tok.text == "pass")
+}
+
+/// Whether an arm's `{ ... }` has a plain `exit <value>;`, or a `pass`, as its
+/// last statement.
 fn ends_in_exit(body: &[&LexToken<'_>]) -> bool {
     if body.first().is_none_or(|t| t.kind != SyntaxKind::LBrace) {
         return false;
@@ -298,7 +327,7 @@ fn ends_in_exit(body: &[&LexToken<'_>]) -> bool {
             SyntaxKind::Semi => starts_statement = depth == 1,
             _ => {
                 if depth == 1 && starts_statement {
-                    last_is_exit = tok.kind == SyntaxKind::Keyword && tok.text == "exit";
+                    last_is_exit = ends_the_run(tok);
                 }
                 starts_statement = false;
             }
@@ -340,8 +369,8 @@ pub(crate) fn read_arm(text: &str, line: u32) -> FailsafeArm {
     let body_start = close.map_or(0, |close| close + 1);
     arm.ends_in_exit = ends_in_exit(&code[body_start..]);
     for idx in body_start..code.len() {
-        if code[idx].kind == SyntaxKind::Keyword && code[idx].text == "exit" {
-            match exit_value(&code, idx) {
+        if ends_the_run(code[idx]) {
+            match exit_value(&code, idx, failsafe_status) {
                 ExitValue::Literal(status) => {
                     arm.exit_statuses.insert(status);
                 }

@@ -1292,6 +1292,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_in_failsafe_ends_the_run_with_its_value() {
+        // The first lesson, with one arm ending in `pass` instead of `exit`.
+        let lesson = |arm: &str, closing: &str| {
+            let source = include_str!("../../../packaging/onboarding/lesson_01.npk")
+                .replace("{ exit 66i32; }", arm)
+                .replace("    exit 1i32;\n};", closing);
+            assert!(source.contains(arm) && source.contains(closing));
+            exits::ExitMap::read(&source)
+        };
+        let error = Some("lesson_01.EBadInput");
+        // The arm writes the catch-all's status, so 1 tells neither apart.
+        let shared = lesson("{ pass 1i32; }", "    exit 3i32;\n};");
+        assert_eq!(shared.arm_for_status(1), None);
+        // A status of its own names it, and is taken for whoever picks a new one.
+        let own = lesson("{ pass 66i32; }", "    exit 1i32;\n};");
+        assert_eq!(own.arm_for_status(66).as_deref(), error);
+        assert!(own.writes_status(66));
+        // Its `pass` ends the run, so only the catch-all reaches the closing line.
+        assert_eq!(own.arm_for_status(1).as_deref(), Some("*"));
+        // The closing line can be a `pass` too.
+        let closing = lesson("{ note(); }", "    pass 65i32;\n};");
+        assert_eq!(closing.arm_for_status(65), None);
+        assert!(closing.writes_status(65));
+        // The runtime reports 70 for a value that is not positive.
+        let zero = lesson("{ pass 0i32; }", "    exit 1i32;\n};");
+        assert_eq!(zero.arm_for_status(70), None);
+        // A computed value could be any status.
+        let computed = lesson("{ pass code; }", "    exit 1i32;\n};");
+        assert_eq!(computed.arm_for_status(65), None);
+        let computed_closing = lesson("{ note(); }", "    pass code;\n};");
+        assert_eq!(computed_closing.arm_for_status(65), None);
+    }
+
+    #[test]
     fn detects_defer_hazard_with_trap() {
         let src = "func:run = int32() {\n    defer { close_fd(); }\n    int32:x = read_it() ?! E9;\n    pass x;\n};\n";
         let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/run.npk", src);
