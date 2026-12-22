@@ -91,3 +91,39 @@ fn rewriting_keeps_the_mode_and_the_link() -> std::io::Result<()> {
     assert_eq!(names.len(), 2, "{names:?}");
     Ok(())
 }
+
+/// A write stopped partway leaves the temporary file behind, which shows the
+/// mode it had while it was filled: a private file's text must not be
+/// readable by other users there.
+#[test]
+fn a_private_files_text_is_never_readable_by_others() -> std::io::Result<()> {
+    let scratch = Scratch::new("private")?;
+    let file = scratch.0.join("secret.npk");
+    fs::write(&file, cramped_source())?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("umask 022; ulimit -f 1; exec \"$0\" \"$1\"")
+        .arg(env!("CARGO_BIN_EXE_npkfmt"))
+        .arg(&file)
+        .env("XDG_CONFIG_HOME", scratch.0.join("config"))
+        .status()?;
+    assert!(
+        !status.success(),
+        "the write was expected to fail: {status}"
+    );
+    let mut left = 0;
+    for entry in fs::read_dir(&scratch.0)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().contains(".npkfmt-") {
+            left += 1;
+            let mode = entry.metadata()?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+    }
+    assert_eq!(
+        left, 1,
+        "the stopped write left no temporary file to look at"
+    );
+    Ok(())
+}
