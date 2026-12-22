@@ -71,6 +71,19 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
   });
 });
 
+describe("Settings", () => {
+  it("names the keys that are read but change nothing yet", () => {
+    const html = renderToStaticMarkup(<SettingsPane config={MOCK_IDE_CONFIG} />);
+    for (const key of [
+      "verify.trigger",
+      "toolchain.shadow_debounce_ms",
+      "formatter.format_on_save",
+    ]) {
+      expect(html).toContain(key);
+    }
+  });
+});
+
 describe("Chat message times", () => {
   it("reads ISO and legacy epoch stamps and ignores anything else", () => {
     expect(messageTime(undefined)).toBe("");

@@ -419,10 +419,10 @@ pub struct ToolchainEnv {
 
 /// Works out the environment that makes `[toolchain]` paths take effect.
 ///
-/// `npkc_path` becomes `NPKC` and `z3_path` becomes `Z3`, unless that variable
-/// is already set: the environment wins over the file. `llvm_bin_dir` and
-/// `nikos_bin_dir` go to the front of `PATH`. A path that does not exist is
-/// skipped and reported.
+/// `npkc_path` becomes `NPKC`, `npkg_path` becomes `NPKG` and `z3_path` becomes
+/// `Z3`, unless that variable is already set: the environment wins over the
+/// file. `llvm_bin_dir` and `nikos_bin_dir` go to the front of `PATH`. A path
+/// that does not exist is skipped and reported.
 pub fn toolchain_env(
     toolchain: &ToolchainConfig,
     current: impl Fn(&str) -> Option<OsString>,
@@ -430,6 +430,7 @@ pub fn toolchain_env(
     let mut plan = ToolchainEnv::default();
     for (key, variable, value) in [
         ("npkc_path", "NPKC", &toolchain.npkc_path),
+        ("npkg_path", "NPKG", &toolchain.npkg_path),
         ("z3_path", "Z3", &toolchain.z3_path),
     ] {
         let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
@@ -813,6 +814,23 @@ mod tests {
         });
         assert!(plan.set.is_empty(), "{:?}", plan.set);
         assert!(plan.skipped.iter().any(|s| s.contains("NPKC is set")));
+        Ok(())
+    }
+
+    #[test]
+    fn the_package_builder_path_takes_effect() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let npkg = dir.path().join("npkg");
+        fs::write(&npkg, "")?;
+        let mut toolchain = profile_defaults(IdeProfile::Standard).toolchain;
+        toolchain.npkg_path = Some(npkg.display().to_string());
+        let plan = toolchain_env(&toolchain, |_| None);
+        assert_eq!(plan.set, [("NPKG", npkg.into_os_string())]);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        toolchain.npkg_path = Some("bin/npkg".to_owned());
+        let plan = toolchain_env(&toolchain, |_| None);
+        assert!(plan.set.is_empty(), "{:?}", plan.set);
+        assert!(plan.skipped[0].contains("npkg_path"), "{:?}", plan.skipped);
         Ok(())
     }
 

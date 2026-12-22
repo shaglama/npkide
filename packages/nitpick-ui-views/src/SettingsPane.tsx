@@ -250,6 +250,12 @@ export function SettingsPane({
               <th scope="row">MCP diff approval</th>
               <td>{config.mcp_server.require_diff_approval ? "Required" : "Not required"}</td>
             </tr>
+            <tr>
+              <th scope="row">Read but not used yet</th>
+              <td className="npk-mono npk-sub">
+                verify.trigger, toolchain.shadow_debounce_ms, formatter.format_on_save
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>
