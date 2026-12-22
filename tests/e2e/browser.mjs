@@ -271,8 +271,13 @@ try {
   await page.keyboard.insertText("int32:bad = 0xFF;");
   await button("Analyze").click();
   await button("Search docs for NITPICK-LEX-003").first().click();
-  await page.getByLabel("Search offline documentation").waitFor();
-  assert.equal(await page.getByLabel("Search offline documentation").inputValue(), "NITPICK-LEX-003");
+  const docsSearch = page.getByLabel("Search offline documentation");
+  await docsSearch.waitFor();
+  // The pane takes a new query in an effect after it renders: wait for it.
+  for (let i = 0; i < 100 && (await docsSearch.inputValue()) !== "NITPICK-LEX-003"; i++) {
+    await page.waitForTimeout(50);
+  }
+  assert.equal(await docsSearch.inputValue(), "NITPICK-LEX-003");
   await page.locator(".quickfix").first().click();
   await waitForText("0FFhexu8");
   await page.keyboard.press("Control+z");
