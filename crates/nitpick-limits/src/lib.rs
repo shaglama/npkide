@@ -263,6 +263,21 @@ fn eval_rule_value(
     Some(all)
 }
 
+/// Whether `clause` is a bound that [`eval_clauses_interval`] reads whole:
+/// `$ >= k`, `$ > k`, `$ <= k`, `$ < k`, `$ == k` or one of these reversed.
+fn is_interval_clause(clause: &str) -> bool {
+    let compact: String = clause.split_whitespace().collect();
+    ["$>=", "$<=", "$==", "$>", "$<"].iter().any(|op| {
+        compact
+            .strip_prefix(op)
+            .is_some_and(|k| parse_nitpick_int(k).is_some())
+    }) || ["<=$", ">=$", "==$", "<$", ">$"].iter().any(|op| {
+        compact
+            .strip_suffix(op)
+            .is_some_and(|k| parse_nitpick_int(k).is_some())
+    })
+}
+
 pub fn eval_clauses_interval(clauses: &[String]) -> IntInterval {
     let mut lo: Option<i128> = None;
     let mut hi: Option<i128> = None;
@@ -1085,9 +1100,23 @@ impl LimitRulePort for LimitRuleAnalyzer {
         // `sub` (`$ != k`, `$ % m == r`) may exclude the hull witness, and
         // reporting it anyway would accuse `super_rule` with a value that
         // is not in `sub_rule` at all.
-        let verified = |v: i128| {
-            eval_rule_value(&self.known_clauses, sub_rule, v) == Some(true)
-                && eval_rule_value(&self.known_clauses, super_rule, v) == Some(false)
+        //
+        // `classify` answers Some(true) for such a verified counterexample,
+        // Some(false) for a value that is not one, and None when a clause
+        // could not be evaluated there: then the value proves nothing.
+        let classify = |v: i128| -> Option<bool> {
+            let in_super = eval_rule_value(&self.known_clauses, super_rule, v);
+            if in_super == Some(true) {
+                return Some(false);
+            }
+            match (eval_rule_value(&self.known_clauses, sub_rule, v), in_super) {
+                (Some(false), _) => Some(false),
+                (Some(true), Some(false)) => Some(true),
+                _ => None,
+            }
+        };
+        let cannot_decide = |why: &str| NitpickProtoError::StorageOrIo {
+            detail: format!("cannot decide whether {sub_rule} is subsumed by {super_rule}: {why}"),
         };
         let mut candidates: Vec<i128> = vec![0, -1, 1];
         for bound in [sub.min, sub.max, sup.min, sup.max].into_iter().flatten() {
@@ -1119,7 +1148,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
             // nearby values, then the shared candidates. When the hull was
             // searched whole, finding nothing proves subsumption; when it
             // was not, the honest answer is that it cannot be decided.
-            if verified(cex) {
+            if classify(cex) == Some(true) {
                 return Ok(Some(format!("{cex}{sfx}")));
             }
             self.collect_excluded_points(sub_rule, &mut BTreeSet::new(), &mut candidates);
@@ -1136,30 +1165,53 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 }
                 candidates.extend(cex.saturating_sub(8192)..=cex.saturating_add(8192));
             }
+            let mut unknown = false;
             for v in candidates {
-                if verified(v) {
-                    return Ok(Some(format!("{v}{sfx}")));
+                match classify(v) {
+                    Some(true) => return Ok(Some(format!("{v}{sfx}"))),
+                    Some(false) => {}
+                    None => unknown = true,
                 }
             }
-            if hull_decided {
+            if hull_decided && !unknown {
                 return Ok(None);
             }
-            return Err(NitpickProtoError::StorageOrIo {
-                detail: format!(
-                    "cannot decide whether {sub_rule} is subsumed by {super_rule}: no verified counterexample in the searched values"
-                ),
-            });
+            return Err(cannot_decide(if unknown {
+                "a clause could not be evaluated"
+            } else {
+                "no verified counterexample in the searched values"
+            }));
         }
 
-        // Interval hull is subsumed; verify non-interval clauses
-        // (`$ != k`, `$ % m == r`, transitive `limit<...>`) on the
-        // candidate test points.
+        // The hulls nest. When `super_rule` is nothing but bounds, its
+        // hull is exactly its set of values, and that proves subsumption.
+        if self
+            .known_clauses
+            .get(super_rule)
+            .is_some_and(|clauses| clauses.iter().all(|c| is_interval_clause(c)))
+        {
+            return Ok(None);
+        }
+        // Otherwise its other clauses (`$ != k`, `$ % m == r`, transitive
+        // `limit<...>`) are checked on the candidates. Finding no
+        // counterexample proves subsumption only when the hull of
+        // `sub_rule` was searched whole and every clause could be evaluated.
+        let mut unknown = false;
         for v in candidates {
-            if verified(v) {
-                return Ok(Some(format!("{v}{sfx}")));
+            match classify(v) {
+                Some(true) => return Ok(Some(format!("{v}{sfx}"))),
+                Some(false) => {}
+                None => unknown = true,
             }
         }
-        Ok(None)
+        if hull_decided && !unknown {
+            return Ok(None);
+        }
+        Err(cannot_decide(if unknown {
+            "a clause could not be evaluated"
+        } else {
+            "the values are too many to search and no counterexample was found"
+        }))
     }
 }
 
@@ -1468,6 +1520,31 @@ func:main = int32() {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn subsumption_is_never_claimed_without_proof() -> ProtoResult<()> {
+        let check = |src: &str| {
+            let analyzer = LimitRuleAnalyzer::from_source(src);
+            async move { analyzer.check_rule_subsumption("r_sub", "r_sup").await }
+        };
+        // A clause the checker cannot evaluate proves nothing: 50 to 100
+        // break `$ * 2i32 < 100i32`, so the answer is not SUBSUMED.
+        let unevaluable = check("Rules<int32>:r_sub = { $ >= 0i32, $ <= 100i32 };\nRules<int32>:r_sup = { $ >= 0i32, $ <= 100i32, $ * 2i32 < 100i32 };\n").await;
+        assert!(!matches!(unevaluable, Ok(None)), "{unevaluable:?}");
+        // A hull too wide to search whole, against a rule with a point
+        // clause: 250000 is in `sub` and not in `sup`.
+        let sparse = check("Rules<int32>:r_sub = { $ >= 0i32, $ <= 1000000i32 };\nRules<int32>:r_sup = { $ >= 0i32, $ <= 1000000i32, $ % 500000i32 != 250000i32 };\n").await;
+        assert!(
+            sparse.is_err() || matches!(&sparse, Ok(Some(v)) if v == "250000i32"),
+            "{sparse:?}"
+        );
+        // Interval rules still decide by their hulls, however wide.
+        let wide = check("Rules<int32>:r_sub = { $ >= 0i32, $ <= 1000000i32 };\nRules<int32>:r_sup = { $ >= -5i32, $ <= 2000000i32 };\n").await;
+        assert!(matches!(wide, Ok(None)), "{wide:?}");
+        let narrowed = check("Rules<int32>:r_sub = { $ >= 0i32, $ <= 1000000i32, $ % 2i32 == 0i32 };\nRules<int32>:r_sup = { $ >= 0i32, $ <= 1000000i32 };\n").await;
+        assert!(matches!(narrowed, Ok(None)), "{narrowed:?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn subsumption_reports_only_verified_counterexamples() -> ProtoResult<()> {
         // `sub` is exactly {5}: it is subsumed by [0, 5], and the hull
