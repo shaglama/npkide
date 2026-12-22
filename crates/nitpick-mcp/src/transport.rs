@@ -598,6 +598,18 @@ async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -
         }
     };
     if let Some(width) = req.max_width {
+        let range = nitpick_hir::FORMATTER_MAX_WIDTH;
+        if !range.contains(&width) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!(
+                    "maxWidth must be in {}..={}",
+                    range.start(),
+                    range.end()
+                )})),
+            )
+                .into_response();
+        }
         cfg.max_width = width;
     }
     match state.formatter.format_source(&req.content, &cfg) {

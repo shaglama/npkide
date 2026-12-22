@@ -225,6 +225,10 @@ pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     }
 }
 
+/// The formatter widths the settings accept. A width given with one format
+/// request is held to the same range.
+pub const FORMATTER_MAX_WIDTH: std::ops::RangeInclusive<u32> = 60..=200;
+
 fn config_error(detail: impl std::fmt::Display) -> NitpickProtoError {
     NitpickProtoError::StorageOrIo {
         detail: format!("invalid IDE settings: {detail}"),
@@ -314,8 +318,8 @@ fn layered_config(
             (
                 "formatter.max_width",
                 u64::from(next.formatter.max_width),
-                60,
-                200,
+                u64::from(*FORMATTER_MAX_WIDTH.start()),
+                u64::from(*FORMATTER_MAX_WIDTH.end()),
             ),
             (
                 "verify.tier1_rlimit",

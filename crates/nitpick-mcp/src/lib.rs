@@ -360,4 +360,72 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A served workbench (project folder, page folder, router, UI token).
+    fn served_workbench() -> Result<
+        (tempfile::TempDir, tempfile::TempDir, axum::Router, String),
+        Box<dyn std::error::Error>,
+    > {
+        let dir = tempfile::tempdir()?;
+        let dist = tempfile::tempdir()?;
+        std::fs::write(dist.path().join("index.html"), "<html></html>")?;
+        let state = AppState::build_with_state(
+            dir.path().to_path_buf(),
+            "cafebabe".repeat(8),
+            Some(dist.path().to_path_buf()),
+            dir.path().join("state"),
+        )?;
+        let ui_token = state.ui_token.clone();
+        Ok((dir, dist, build_router(state), ui_token))
+    }
+
+    async fn post_json(
+        app: &axum::Router,
+        token: &str,
+        uri: &str,
+        body: String,
+    ) -> Result<(StatusCode, Value), Box<dyn std::error::Error>> {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(UI_TOKEN_HEADER, token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))?,
+            )
+            .await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    }
+
+    /// The format route takes the same widths as the settings do.
+    #[tokio::test]
+    async fn format_refuses_a_width_the_settings_refuse() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_dir, _dist, app, token) = served_workbench()?;
+        let source = "mod:a;\nint32:x = 1i32;\n";
+        for (width, expect) in [
+            (5, StatusCode::BAD_REQUEST),
+            (59, StatusCode::BAD_REQUEST),
+            (201, StatusCode::BAD_REQUEST),
+            (4_000_000_000_u32, StatusCode::BAD_REQUEST),
+            (60, StatusCode::OK),
+            (200, StatusCode::OK),
+        ] {
+            let body = json!({"content": source, "maxWidth": width}).to_string();
+            let (status, answer) = post_json(&app, &token, "/api/workbench/format", body).await?;
+            assert_eq!(status, expect, "maxWidth {width}: {answer}");
+            if expect == StatusCode::BAD_REQUEST {
+                let why = answer["error"].as_str().unwrap_or_default();
+                assert!(why.contains("60") && why.contains("200"), "{answer}");
+            }
+        }
+        Ok(())
+    }
 }
