@@ -373,9 +373,20 @@ fn merge_toml_edit_table(target: &mut toml_edit::Table, patch: &toml_edit::Table
 }
 
 fn user_global_config_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    config_path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// `$XDG_CONFIG_HOME`, else `~/.config`. An empty or relative value is
+/// ignored, as the XDG base directory specification says: it would find the
+/// user's file relative to the current folder, which may be a checkout.
+fn config_path_from(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |value: OsString| Some(PathBuf::from(value)).filter(|p| p.is_absolute());
+    xdg_config_home
+        .and_then(absolute)
+        .or_else(|| home.and_then(absolute).map(|h| h.join(".config")))
         .map(|base| base.join("nitpick-ide").join("config.toml"))
 }
 
@@ -424,6 +435,9 @@ pub fn toolchain_env(
             plan.skipped.push(format!(
                 "toolchain.{key} is ignored because {variable} is set"
             ));
+        } else if !Path::new(value).is_absolute() {
+            plan.skipped
+                .push(format!("toolchain.{key} = {value} is not an absolute path"));
         } else if Path::new(value).is_file() {
             plan.set.push((variable, OsString::from(value)));
         } else {
@@ -443,7 +457,10 @@ pub fn toolchain_env(
             continue;
         };
         let dir = PathBuf::from(value);
-        if !dir.is_dir() {
+        if !dir.is_absolute() {
+            plan.skipped
+                .push(format!("toolchain.{key} = {value} is not an absolute path"));
+        } else if !dir.is_dir() {
             plan.skipped
                 .push(format!("toolchain.{key} = {value} is not a folder"));
         } else if !existing.contains(&dir) && !front.contains(&dir) {
@@ -711,6 +728,53 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's file is the one place trusted to name programs to run, so
+    /// it must never be found relative to the current folder, which may be a
+    /// checkout. The XDG specification says to ignore relative values.
+    #[test]
+    fn user_config_path_is_never_relative() {
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            config_path_from(os("/x/cfg"), os("/h")),
+            Some(PathBuf::from("/x/cfg/nitpick-ide/config.toml"))
+        );
+        for odd in ["", "cfg", "./cfg"] {
+            assert_eq!(
+                config_path_from(os(odd), os("/h")),
+                Some(PathBuf::from("/h/.config/nitpick-ide/config.toml")),
+                "XDG_CONFIG_HOME={odd:?}"
+            );
+        }
+        assert_eq!(config_path_from(None, os("relative")), None);
+        assert_eq!(config_path_from(None, None), None);
+    }
+
+    /// A relative tool path in the user's file would resolve against the
+    /// current folder, so a checkout could supply the program.
+    #[test]
+    fn relative_toolchain_paths_are_skipped() {
+        // Cargo runs tests in the crate's folder, which has this file.
+        let mut toolchain = profile_defaults(IdeProfile::Standard).toolchain;
+        toolchain.npkc_path = Some("Cargo.toml".to_owned());
+        toolchain.llvm_bin_dir = Some("src".to_owned());
+        let plan = toolchain_env(&toolchain, |_| None);
+        assert!(plan.set.is_empty(), "{:?}", plan.set);
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("npkc_path") && s.contains("absolute")),
+            "{:?}",
+            plan.skipped
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("llvm_bin_dir") && s.contains("absolute")),
+            "{:?}",
+            plan.skipped
+        );
+    }
 
     #[test]
     fn toolchain_paths_become_environment_settings() -> Result<(), Box<dyn std::error::Error>> {
