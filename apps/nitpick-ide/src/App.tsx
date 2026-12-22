@@ -54,6 +54,7 @@ import {
 } from "./apiClient.js";
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
+import { editTargetMismatch } from "./editTarget.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
@@ -219,6 +220,8 @@ export function App() {
   );
   const [status, setStatus] = useState("Connecting…");
   const [analysis, setAnalysis] = useState<AnalyzePayload | null>(null);
+  // The file the current analysis is of: its edits apply to that file only.
+  const analyzedPath = useRef<string | null>(null);
   const [trap, setTrap] = useState<TrapReport | { error: string } | null>(null);
   const [tracing, setTracing] = useState(false);
   const traceRevision = useRef(0);
@@ -240,6 +243,7 @@ export function App() {
     setTracing(false);
     stopProof();
     setAnalysis(null);
+    analyzedPath.current = null;
     setDiffOpt(null);
     setBusyAction(null);
     publishQuickfixes(null);
@@ -525,6 +529,11 @@ export function App() {
 
   function apply(edits: readonly TextEditHunk[]) {
     if (!active || !edits.length) return;
+    const mismatch = editTargetMismatch(analyzedPath.current, active.path);
+    if (mismatch) {
+      setStatus(mismatch);
+      return;
+    }
     const model = active.model;
     model.pushStackElement();
     model.pushEditOperations(
@@ -557,6 +566,7 @@ export function App() {
     stopProof();
     setBusyAction("analyze");
     setAnalysis(null);
+    analyzedPath.current = null;
     setStatus(verify ? "Checking proof obligations…" : "Analyzing…");
     const { model } = active;
     monaco.editor.setModelMarkers(model, "nitpickd", []);
@@ -574,6 +584,7 @@ export function App() {
       return;
     }
     setAnalysis(result);
+    analyzedPath.current = path;
     publishQuickfixes(model, result.quickfixes, result.armEdits);
     setStatus(
       result.analysisError ??
