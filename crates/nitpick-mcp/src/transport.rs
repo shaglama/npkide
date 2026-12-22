@@ -183,6 +183,9 @@ fn mcp_routes() -> Router<AppState> {
     Router::new().route("/mcp", post(handle_mcp_post).get(handle_mcp_get_405))
 }
 
+/// The largest request body a route that carries source text accepts.
+pub const SOURCE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
 /// Only MCP is available over the private Unix socket. The UI and its
 /// credential must stay on the separate workbench listener.
 pub fn socket_router(state: AppState) -> Router {
@@ -225,28 +228,45 @@ pub fn build_router(state: AppState) -> Router {
         )
     };
     if state.ui_dist.is_some() {
+        // Routes that carry a file's text (analysis carries every unsaved
+        // module too) take bodies up to SOURCE_BODY_LIMIT, so a file that
+        // can be analyzed can also be saved and formatted. The other routes
+        // keep the ordinary per-request limit.
+        let source_limit = || axum::extract::DefaultBodyLimit::max(SOURCE_BODY_LIMIT);
         let api = Router::new()
             .route("/api/workbench/doctor", get(api_doctor))
             .route("/api/workbench/files", get(api_list_files))
             .route(
                 "/api/workbench/file",
-                get(api_read_file).post(api_write_file),
+                get(api_read_file)
+                    .post(api_write_file)
+                    .layer(source_limit()),
             )
-            .route("/api/workbench/format", post(api_format))
-            .route("/api/workbench/hover", post(api_hover))
-            // Analysis includes the active file and all unsaved modules.
-            // Keep the ordinary per-request limit on the other routes.
+            .route(
+                "/api/workbench/format",
+                post(api_format).layer(source_limit()),
+            )
+            .route(
+                "/api/workbench/hover",
+                post(api_hover).layer(source_limit()),
+            )
             .route(
                 "/api/workbench/analyze",
-                post(api_analyze).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+                post(api_analyze).layer(source_limit()),
             )
             .route(
                 "/api/workbench/proof/:job",
                 get(api_proof).delete(cancel_proof),
             )
             .route("/api/workbench/proof/repro", post(api_proof_repro))
-            .route("/api/workbench/borrows", post(api_borrows))
-            .route("/api/workbench/limits/eval", post(api_limits_eval))
+            .route(
+                "/api/workbench/borrows",
+                post(api_borrows).layer(source_limit()),
+            )
+            .route(
+                "/api/workbench/limits/eval",
+                post(api_limits_eval).layer(source_limit()),
+            )
             .route("/api/workbench/docs", get(api_docs_search))
             .route("/api/workbench/docs/example", get(api_docs_example))
             .route("/api/workbench/docs/section", get(api_docs_section))

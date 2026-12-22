@@ -168,6 +168,21 @@ export async function fetchFile(
   }
 }
 
+/** The error a refused call states. When the body is not the daemon's
+ *  JSON (a body over its size limit is refused in plain text), name the
+ *  HTTP status: the daemon did answer, so this is not a lost connection. */
+async function refusal(res: Response, what: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { error?: unknown };
+    if (typeof body.error === "string" && body.error) return body.error;
+  } catch {
+    // Not JSON; describe it by its status below.
+  }
+  return res.status === 413
+    ? `${what}: the file is too large for nitpickd (HTTP 413).`
+    : `${what} (HTTP ${res.status}).`;
+}
+
 export async function saveFile(
   relPath: string,
   content: string,
@@ -179,7 +194,7 @@ export async function saveFile(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
     });
-    if (!res.ok) return { error: (await res.json()).error ?? "Save failed" };
+    if (!res.ok) return { error: await refusal(res, "Save failed") };
     return await res.json();
   } catch {
     return { error: "Save failed. Check your connection to nitpickd." };
@@ -195,10 +210,7 @@ export async function formatCode(
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content }),
     });
-    if (!res.ok) {
-      const err = (await res.json()) as { error?: string };
-      return { error: err.error ?? "format failed" };
-    }
+    if (!res.ok) return { error: await refusal(res, "Format failed") };
     return (await res.json()) as { formattedText: string; changed: boolean };
   } catch {
     return { error: "nitpickd backend unreachable" };

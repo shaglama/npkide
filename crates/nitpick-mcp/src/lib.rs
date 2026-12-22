@@ -404,6 +404,31 @@ mod tests {
         ))
     }
 
+    /// A file over 2 MB can be saved, formatted and hovered, as it can be
+    /// analyzed. A body over the stated limit is still refused.
+    #[tokio::test]
+    async fn a_file_over_two_megabytes_can_be_saved_and_formatted(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let big = format!("mod:big;\n// {}\n", "x".repeat(3 * 1024 * 1024));
+        let body = json!({"relPath": "big.npk", "content": big, "saveToDisk": true,
+                          "expectedBaseSha256": ""});
+        let (status, answer) =
+            post_json(&app, &token, "/api/workbench/file", body.to_string()).await?;
+        assert_eq!(status, StatusCode::OK, "save: {answer}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("big.npk"))?, big);
+        let body = json!({"content": big}).to_string();
+        let (status, answer) = post_json(&app, &token, "/api/workbench/format", body).await?;
+        assert_eq!(status, StatusCode::OK, "format: {answer}");
+        let body = json!({"content": big, "line": 1, "col": 1}).to_string();
+        let (status, _) = post_json(&app, &token, "/api/workbench/hover", body).await?;
+        assert_eq!(status, StatusCode::OK, "hover");
+        let huge = json!({"content": "x".repeat(transport::SOURCE_BODY_LIMIT + 1)}).to_string();
+        let (status, _) = post_json(&app, &token, "/api/workbench/format", huge).await?;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
+
     /// The format route takes the same widths as the settings do.
     #[tokio::test]
     async fn format_refuses_a_width_the_settings_refuse() -> Result<(), Box<dyn std::error::Error>>
