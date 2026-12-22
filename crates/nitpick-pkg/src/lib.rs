@@ -22,17 +22,22 @@ fn is_valid_sha1_hex(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Collects the package's `.npk` files. A package past either limit is an
+/// error: a partial scan would give a blast radius and tree hash that
+/// depend on the order the folders happen to list their entries.
 fn scan_directory_npk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> ProtoResult<()> {
-    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
-        return Ok(());
+    if depth > MAX_SCAN_DEPTH {
+        return Err(NitpickProtoError::StorageOrIo {
+            detail: format!(
+                "{} is more than {MAX_SCAN_DEPTH} folders deep in the package; it was not scanned",
+                dir.display()
+            ),
+        });
     }
     let entries = fs::read_dir(dir).map_err(|e| NitpickProtoError::StorageOrIo {
         detail: format!("failed to read {}: {e}", dir.display()),
     })?;
     for entry in entries {
-        if out.len() >= MAX_SCAN_FILES {
-            break;
-        }
         let entry = entry.map_err(|e| NitpickProtoError::StorageOrIo {
             detail: e.to_string(),
         })?;
@@ -49,6 +54,13 @@ fn scan_directory_npk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) ->
                 scan_directory_npk_files(&path, depth + 1, out)?;
             }
         } else if path.extension().and_then(|s| s.to_str()) == Some("npk") {
+            if out.len() >= MAX_SCAN_FILES {
+                return Err(NitpickProtoError::StorageOrIo {
+                    detail: format!(
+                        "the package has more than {MAX_SCAN_FILES} .npk files; it was not scanned"
+                    ),
+                });
+            }
             out.push(path);
         }
     }
@@ -453,6 +465,38 @@ impl PackageResolverPort for PackageResolverService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package too large or too deep to scan whole is an error, not a
+    /// blast radius and tree hash made from whichever files came first.
+    #[test]
+    fn a_package_past_the_scan_limits_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let many = tempfile::tempdir()?;
+        for n in 0..MAX_SCAN_FILES {
+            fs::write(many.path().join(format!("m{n}.npk")), "mod:m;\n")?;
+        }
+        analyze_package_dir(many.path())?;
+        fs::write(many.path().join("one_more.npk"), "mod:m;\n")?;
+        let err = analyze_package_dir(many.path())
+            .err()
+            .ok_or("accepted 4,001 files")?;
+        assert!(err.to_string().contains("4000"), "{err}");
+
+        let deep = tempfile::tempdir()?;
+        let mut dir = deep.path().to_path_buf();
+        for n in 0..MAX_SCAN_DEPTH {
+            dir.push(format!("d{n}"));
+        }
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("ok.npk"), "mod:ok;\n")?;
+        analyze_package_dir(deep.path())?;
+        fs::create_dir_all(dir.join("deeper"))?;
+        fs::write(dir.join("deeper/lost.npk"), "mod:lost;\n")?;
+        let err = analyze_package_dir(deep.path())
+            .err()
+            .ok_or("accepted 25 levels")?;
+        assert!(err.to_string().contains("24"), "{err}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn resolves_path_dep_and_stubs_registry_and_roundtrips_lock() -> ProtoResult<()> {
