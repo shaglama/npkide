@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: fmt, clippy, tests, contracts, e2e
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # The Rust suites exercise lldb (npkdb's trap test) and shell out
+      # to a z3 binary (nitpick-z3); both must be on PATH or the legs
+      # that need them fail or silently skip. The runner's Python is
+      # 3.12, which satisfies the 3.11+ the scripts ask for, and its
+      # lldb links that same Python.
+      - name: Install system tools the suites exercise
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lldb z3
+
+      # rust-toolchain.toml pins the stable channel with rustfmt and
+      # clippy; the runner image's rustup honours it.
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --locked --workspace
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: JS tests
+        run: npm test
+
+      - name: Contract check (Rust / TypeScript / JSON Schema)
+        run: npm run verify:contracts
+
+      # The API and stdio suites skip the legs whose tools are missing;
+      # with the build above and z3/lldb installed they run in full,
+      # except the compiler legs, which need npkc (see the parity job
+      # for the compiler build).
+      - name: E2E suites (API and stdio)
+        run: |
+          python3 tests/e2e/run_e2e.py
+          python3 tests/e2e/stdio.py
+
+  lexer-parity:
+    name: lexer parity against the compiler
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the Nitpick compiler
+        uses: actions/checkout@v4
+        with:
+          repository: alternative-intelligence-cp/nitpick
+          path: nitpick
+
+      # The compiler pins LLVM 20.1.8 (its INSTALL.md); the parity
+      # check needs that toolchain's llc and ld.lld.
+      - name: Install LLVM 20.1.8
+        run: |
+          curl -sL https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-Linux-X64.tar.xz -o /tmp/llvm.tar.xz
+          mkdir -p "$HOME/llvm"
+          tar -xJf /tmp/llvm.tar.xz -C "$HOME/llvm" --strip-components=1
+          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Install z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+
+      - name: Build the compiler (its INSTALL.md, section 3)
+        working-directory: nitpick
+        run: |
+          mkdir -p build
+          llc -O0 -filetype=obj -relocation-model=static runtime/npkrt.ll -o build/npkrt.o
+          llc -O0 -filetype=obj -relocation-model=static bootstrap/seed/stage1.ll -o build/builder.o
+          ld.lld -static -o build/builder build/builder.o build/npkrt.o
+          ./build/builder src/npkc.npk -o build/npkc.ll
+          llc -O0 -filetype=obj -relocation-model=static build/npkc.ll -o build/npkc.o
+          ld.lld -static -o build/npkc build/npkc.o build/npkrt.o
+
+      - name: Build the workspace and the parity dumper
+        run: |
+          cargo build --locked --workspace
+          cargo build --locked -p nitpick-syntax --example lexdump
+
+      # npkc and npkrt.o sit together in nitpick/build; the script
+      # finds npkrt.o beside npkc. The --formatter leg also formats
+      # every file and checks the compiler reads the same tokens back.
+      # Expect this step to take several minutes: it compares every
+      # .npk file in both repositories.
+      - name: Lexer parity, with the formatter check
+        run: |
+          export PATH="$PWD/nitpick/build:$PATH"
+          python3 scripts/check_lexer_parity.py --nitpick "$PWD/nitpick" --formatter
