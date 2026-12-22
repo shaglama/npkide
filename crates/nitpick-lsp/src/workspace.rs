@@ -182,6 +182,9 @@ impl Drop for CompilePermit {
 pub struct SharedWorkspace {
     state: Arc<Mutex<Published>>,
     permits: Arc<CompilePermitPool>,
+    /// The unsaved text each compiler run was handed, in order (tests only).
+    #[cfg(test)]
+    compiled: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
 }
 
 impl Default for SharedWorkspace {
@@ -189,6 +192,8 @@ impl Default for SharedWorkspace {
         Self {
             state: Arc::new(Mutex::new(Published::default())),
             permits: Arc::new(CompilePermitPool::new(2)),
+            #[cfg(test)]
+            compiled: Arc::default(),
         }
     }
 }
@@ -350,7 +355,8 @@ impl SharedWorkspace {
 
     /// Compiles `uri` as the entry file in a private copy of the workspace, on
     /// its own thread, and publishes what the compiler says when it is done.
-    /// Unsaved text of every open document is used in place of what is on disk.
+    /// Unsaved text of every open document, as it is when the run gets its
+    /// turn, is used in place of what is on disk.
     pub fn compile_in_background(&self, out: &ClientSink, root: &Path, uri: &str) {
         let Some(entry_rel) = file_uri_to_path(uri).and_then(|p| rel_path(root, &p)) else {
             return;
@@ -358,19 +364,8 @@ impl SharedWorkspace {
         if discover_npkc(None).is_none() {
             return;
         }
-        let (run, unsaved) = {
-            let mut state = self.lock();
-            let Some(run) = state.begin_run(uri) else {
-                return;
-            };
-            let unsaved: BTreeMap<String, String> = state
-                .texts
-                .iter()
-                .filter_map(|(u, text)| {
-                    Some((rel_path(root, &file_uri_to_path(u)?)?, text.clone()))
-                })
-                .collect();
-            (run, unsaved)
+        let Some(run) = self.lock().begin_run(uri) else {
+            return;
         };
         // Should the compiler run panic, or its thread never start, the file
         // must not stay marked as compiling, or it would never be compiled
@@ -388,13 +383,13 @@ impl SharedWorkspace {
         // panic on; the closure, and the guard in it, is dropped either way.
         let _ = std::thread::Builder::new()
             .name("npkc-run".to_owned())
-            .spawn(move || guard.compile(run, &entry_rel, unsaved));
+            .spawn(move || guard.compile(run, &entry_rel));
     }
 }
 
 impl RunGuard {
     /// Runs the compiler on the entry file and publishes what it says.
-    fn compile(mut self, run: u64, entry_rel: &str, unsaved: BTreeMap<String, String>) {
+    fn compile(mut self, run: u64, entry_rel: &str) {
         let (shared, out, root, uri) = (
             self.shared.clone(),
             self.out.clone(),
@@ -402,6 +397,35 @@ impl RunGuard {
             self.uri.clone(),
         );
         let _permit = shared.permits.acquire();
+        // A run can wait a long time for its permit. If its file was edited,
+        // closed or saved again meanwhile, what it found would be thrown
+        // away, so it ends here without running the compiler; a save made
+        // meanwhile gets its run now. Otherwise the open documents' text is
+        // read now, not as it was when the run was queued.
+        let unsaved: BTreeMap<String, String> = {
+            let mut state = shared.lock();
+            if state.newest_run.get(&uri) != Some(&run) {
+                self.ended = true;
+                if state.finish_run(&uri) {
+                    drop(state);
+                    shared.compile_in_background(&out, &root, &uri);
+                }
+                return;
+            }
+            state
+                .texts
+                .iter()
+                .filter_map(|(u, text)| {
+                    Some((rel_path(&root, &file_uri_to_path(u)?)?, text.clone()))
+                })
+                .collect()
+        };
+        #[cfg(test)]
+        shared
+            .compiled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(unsaved.clone());
         let outcome = super::workspace_config(&root).and_then(|cfg| {
             let snapshot = ShadowWorkspaceSnapshot {
                 workspace_root: root.display().to_string(),
@@ -616,6 +640,77 @@ mod tests {
         assert!(!state.finish_run(uri));
         assert!(!state.newest_run.contains_key(uri));
         assert!(!state.reports.contains_key(uri));
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_run_reads_the_text_of_when_it_starts_and_is_dropped_once_stale(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if discover_npkc(None).is_none() {
+            eprintln!("SKIPPED a_queued_run_reads_the_text_of_when_it_starts_and_is_dropped_once_stale: no npkc found");
+            return Ok(());
+        }
+        let workspace = SharedWorkspace::default();
+        let client = ClientSink::new(|_| Ok(()));
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let main = root.join("main.npk");
+        let program = "mod:main;\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit 0i32;\n};\n\nfunc:failsafe = int32(Error:e) {\n    exit 99i32;\n};\n";
+        std::fs::write(&main, program)?;
+        std::fs::write(root.join("lib.npk"), "mod:lib;\n")?;
+        let (main_uri, lib_uri) = (
+            path_to_file_uri(&main),
+            path_to_file_uri(&root.join("lib.npk")),
+        );
+        workspace.document_changed(&client, &main_uri, Some(program), Some(json!(1)))?;
+        workspace.document_changed(&client, &lib_uri, Some("mod:lib; // v1\n"), Some(json!(1)))?;
+        let wait_until = |done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(60),
+                    "the queued run never ended"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let idle = || !workspace.lock().running.contains(&main_uri);
+
+        // Every permit is taken, so the run waits in the queue while the
+        // other open file is edited. It must compile that edit, not the
+        // text of when it was queued.
+        let held = (workspace.permits.acquire(), workspace.permits.acquire());
+        workspace.compile_in_background(&client, &root, &main_uri);
+        workspace.document_changed(&client, &lib_uri, Some("mod:lib; // v2\n"), Some(json!(2)))?;
+        drop(held);
+        wait_until(&idle);
+        {
+            let compiled = workspace
+                .compiled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(compiled.len(), 1);
+            assert_eq!(
+                compiled[0].get("lib.npk").map(String::as_str),
+                Some("mod:lib; // v2\n")
+            );
+        }
+
+        // A run whose own file is edited while it waits would only be
+        // thrown away: it never reaches the compiler.
+        let held = (workspace.permits.acquire(), workspace.permits.acquire());
+        workspace.compile_in_background(&client, &root, &main_uri);
+        workspace.document_changed(&client, &main_uri, Some(program), Some(json!(2)))?;
+        drop(held);
+        wait_until(&idle);
+        assert_eq!(
+            workspace
+                .compiled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1
+        );
         Ok(())
     }
 
