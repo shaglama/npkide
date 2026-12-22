@@ -196,6 +196,8 @@ async fn run_http_server(
         .as_ref()
         .filter(|_| http_mcp)
         .map(|url| format!("{url}/mcp"));
+    // Caught from here on, before there is a file to leave behind.
+    let stop = stop_requested().map_err(|e| format!("cannot catch stop signals: {e}"))?;
     // Bind all requested transports before publishing the session. A private
     // per-start directory also makes cleanup safe across overlapping starts.
     let socket = if enabled {
@@ -241,7 +243,7 @@ async fn run_http_server(
         serve_socket(listener, nitpick_mcp::transport::socket_router(state)).await
     };
     let served = tokio::select! {
-        () = stop_requested() => Ok(()),
+        () = stop => Ok(()),
         result = http => result,
         result = unix => result,
     };
@@ -279,35 +281,22 @@ async fn serve_socket(
     }
 }
 
-/// Resolves on Ctrl-C, a terminate signal, or a hangup (the terminal
-/// running nitpickd was closed), so each of them removes the endpoint,
-/// session and token files.
-async fn stop_requested() {
-    let interrupt = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let on = |kind: tokio::signal::unix::SignalKind| async move {
-        match tokio::signal::unix::signal(kind) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+/// Catches Ctrl-C, a terminate signal, and a hangup (the terminal running
+/// nitpickd was closed) from the moment it returns. The future it gives
+/// resolves on the first of them, one that has already come included, so
+/// each of them removes the endpoint, session and token files.
+fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
         }
-    };
-    #[cfg(unix)]
-    let terminate = on(tokio::signal::unix::SignalKind::terminate());
-    #[cfg(unix)]
-    let hangup = on(tokio::signal::unix::SignalKind::hangup());
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    #[cfg(not(unix))]
-    let hangup = std::future::pending::<()>();
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
-        () = hangup => {}
-    }
+    })
 }
 
 fn main() -> ExitCode {
