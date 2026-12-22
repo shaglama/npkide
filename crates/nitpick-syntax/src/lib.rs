@@ -93,10 +93,12 @@ fn convert_prefixed_literal(text: &str) -> Option<String> {
             format!("u{}", bits.next_power_of_two())
         }
     };
-    Some(format!(
+    let converted = format!(
         "{prefix}{}{suffix}{width_suffix}",
         digits.to_ascii_uppercase(),
-    ))
+    );
+    // A value past the compiler's 64-bit envelope has no literal to offer.
+    int_literal(&converted).is_some().then_some(converted)
 }
 
 /// Non-trivia tokens in source order; quickfixes reason about these only, so
@@ -761,6 +763,32 @@ mod tests {
         let (_, diagnostics) = lex("0BADhexu16 0binu8 0octu32 0xFF");
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].message.contains("0xFF"));
+    }
+
+    #[test]
+    fn a_prefixed_literal_fix_is_offered_only_when_the_lexer_accepts_it() {
+        let engine = SyntaxEngine::new();
+        for (literal, want) in [
+            ("0x7FFFFFFFFFFFFFFF", Some("7FFFFFFFFFFFFFFFhexu64")),
+            ("0xFFFF_FFFF", Some("0FFFFFFFFhexu32")),
+            // Past the 64-bit envelope, whatever the type.
+            ("0x8000000000000000", None),
+            ("0xFFFFFFFFFFFFFFFF", None),
+            ("0xFFFFFFFFFFFFFFFFu128", None),
+            ("0x10000000000000000", None),
+        ] {
+            let source = format!("uint64:v = {literal};");
+            let fixes = engine.syntax_quickfixes(&engine.parse_cst(&source));
+            let offered: Vec<&str> = fixes
+                .iter()
+                .filter(|f| f.code == "NITPICK-LEX-003")
+                .map(|f| f.edits[0].new_text.as_str())
+                .collect();
+            assert_eq!(offered, want.into_iter().collect::<Vec<_>>(), "{literal}");
+            for text in offered {
+                assert!(lex(text).1.is_empty(), "{text} is refused by the lexer");
+            }
+        }
     }
 
     #[test]
