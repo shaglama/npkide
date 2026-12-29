@@ -274,7 +274,31 @@ def main() -> None:
                 body={"relPath": "hello.npk", "content": hello_text, "fnName": "main"},
             )
             bor_json = json.loads(bor_txt)
-            assert st == 200 and bor_json["borrows"]["fnName"] == "main" and "main" in bor_json["functions"]
+            assert st == 200 and bor_json["borrows"]["fnName"] == "main"
+            assert "main" in [f["name"] for f in bor_json["functions"]]
+
+            # The function around a line, in an `impl` too. What the compiler
+            # said of the same text replaces the reports read from it.
+            impl_src = (
+                "mod:claims;\nstruct:Box = { int32:v; };\n"
+                "impl:Box = {\n    func:get = int32(Self->:self) never fails {\n"
+                "        int32:x = 1i32;\n        int32->:w = $$m x;\n"
+                "        x = 2i32;\n        pass <-w;\n    };\n};\n"
+            )
+            impl_req = {"relPath": "claims.npk", "content": impl_src, "line": 7}
+            st, est_txt = http_req(
+                f"{base_url}/api/workbench/borrows", method="POST", body=impl_req
+            )
+            est_json = json.loads(est_txt)
+            assert st == 200 and est_json["borrows"]["fnName"] == "Box.get"
+            assert est_json["functions"] == [{"name": "Box.get", "startLine": 4, "endLine": 9}]
+            assert [v["code"] for v in est_json["borrows"]["escapeViolations"]] == ["NITPICK-BORROW-013"]
+            st, clean_txt = http_req(
+                f"{base_url}/api/workbench/borrows",
+                method="POST",
+                body={**impl_req, "cleanExit": True, "diagnostics": []},
+            )
+            assert st == 200 and json.loads(clean_txt)["borrows"]["escapeViolations"] == []
 
             rules_src = (
                 "Rules<int32>:r_sub = { $ >= 1i32, $ <= 10i32 };\n"

@@ -195,17 +195,6 @@ function EditorPanel({
   return <div ref={host} className="anvil-monaco-host" />;
 }
 
-function enclosingFnNameAtLine(model: monaco.editor.ITextModel, cursorLine: number): string | undefined {
-  for (let line = Math.min(cursorLine, model.getLineCount()); line >= 1; line--) {
-    const m =
-      /^(?:pub\s+|async\s+|inline\s+|noinline\s+|pure\s+|fixed\s+|comptime\s+|thread\s+)*func:([A-Za-z_]\w*)/.exec(
-        model.getLineContent(line).trim(),
-      );
-    if (m?.[1]) return m[1];
-  }
-  return undefined;
-}
-
 function Empty({ children }: { children: ReactNode }) {
   return <div className="npk-pane anvil-empty">{children}</div>;
 }
@@ -463,25 +452,26 @@ export function App() {
     async (fnName: string) => {
       if (!active || !active.path.endsWith(".npk") || active.model.isDisposed()) return;
       const seq = ++borrowSeq.current;
-      const res = await fetchBorrows(active.path, active.model.getValue(), fnName);
+      const res = await fetchBorrows(active.path, active.model.getValue(), fnName, analysis);
       if (seq !== borrowSeq.current || !res) return;
       setAnalysis((prev) =>
         prev ? { ...prev, borrows: res.borrows, functions: res.functions } : prev,
       );
     },
-    [active],
+    [active, analysis],
   );
   const handleCursorLine = useCallback(
     (line: number) => {
       if (!active || !active.path.endsWith(".npk") || !analysis?.borrows) return;
-      const fn = enclosingFnNameAtLine(active.model, line);
+      // An edit drops the analysis, so its line numbers are the text's.
+      const fn = analysis.functions?.find((f) => f.startLine <= line && line <= f.endLine)?.name;
       if (!fn || fn === analysis.borrows.fnName) return;
       if (borrowTimer.current !== null) window.clearTimeout(borrowTimer.current);
       borrowTimer.current = window.setTimeout(() => {
         void refreshBorrowsFor(fn);
       }, 200);
     },
-    [active, analysis?.borrows, refreshBorrowsFor],
+    [active, analysis?.borrows, analysis?.functions, refreshBorrowsFor],
   );
   useEffect(
     () => () => {
@@ -575,8 +565,14 @@ export function App() {
     monaco.editor.setModelMarkers(model, "nitpickd", []);
     // Borrows are per-function: analyze the one around the cursor.
     const cursorLine = editor.current?.getPosition()?.lineNumber ?? 1;
-    const fnName = enclosingFnNameAtLine(model, cursorLine);
-    const result = await analyzeCode(path, model.getValue(), verify, fnName, tier, moduleDrafts());
+    const result = await analyzeCode(
+      path,
+      model.getValue(),
+      verify,
+      cursorLine,
+      tier,
+      moduleDrafts(),
+    );
     if (!runs.isCurrent(run)) {
       if ("proofJobId" in result && result.proofJobId) void cancelProof(result.proofJobId);
       return;
@@ -854,7 +850,7 @@ export function App() {
     ),
     failsafe: analysis?.failsafe ? (
       <FailsafePane
-        data={analysis.failsafe}
+        data={markProven(analysis.failsafe, analysis.proofStatus, path)}
         onJumpToLine={jump}
         onJumpToFile={(f, l) => goTo(f, l, 1)}
         {...(analysis.armEdits.length
@@ -869,7 +865,7 @@ export function App() {
     borrows: analysis?.borrows ? (
       <BorrowSwimlanePane
         data={analysis.borrows}
-        {...(analysis.functions ? { functions: analysis.functions } : {})}
+        {...(analysis.functions ? { functions: analysis.functions.map((f) => f.name) } : {})}
         onSelectFunction={(fn) => void refreshBorrowsFor(fn)}
         onJumpToLine={jump}
       />

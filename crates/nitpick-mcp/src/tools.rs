@@ -610,25 +610,26 @@ pub async fn dispatch_tool_call(
                 .get("relPath")
                 .and_then(Value::as_str)
                 .unwrap_or("src/main.npk");
-            let fn_name = args.get("fnName").and_then(Value::as_str).unwrap_or("main");
+            let asked = args.get("fnName").and_then(Value::as_str);
             let src = state
                 .wb
                 .read_buffer(rel, true)
                 .map(|(c, _, _)| c)
                 .map_err(|e| (-32602, e.to_string()))?;
-            let model = BorrowAnalyzer::with_source(src)
-                .compute_borrow_swimlanes(
-                    &nitpick_proto::domain::NpkcAnalysisBundle {
-                        clean_exit: true,
-                        diagnostics: Vec::new(),
-                        reach_arms: Vec::new(),
-                        raw_escape_refs: String::new(),
-                        smt_rows: Vec::new(),
-                        emitted_ll_path: None,
-                    },
-                    rel,
-                    fn_name,
-                )
+            let analyzer = BorrowAnalyzer::with_source(src);
+            let fn_name = analyzer.choose_function(asked, None);
+            let names: Vec<String> = analyzer.functions().into_iter().map(|f| f.name).collect();
+            if asked.is_some() && !names.contains(&fn_name) {
+                return Err((
+                    -32602,
+                    format!(
+                        "{rel} has no function `{fn_name}`. It has: {}",
+                        names.join(", ")
+                    ),
+                ));
+            }
+            let model = analyzer
+                .compute_borrow_swimlanes(&Default::default(), rel, &fn_name)
                 .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(model).unwrap_or_default()
         }
@@ -644,17 +645,7 @@ pub async fn dispatch_tool_call(
                 .map_err(|e| (-32602, e.to_string()))?;
             let cst = state.syntax.parse_cst(&src);
             let report = LimitRuleAnalyzer::new()
-                .analyze_rules(
-                    &cst,
-                    &nitpick_proto::domain::NpkcAnalysisBundle {
-                        clean_exit: true,
-                        diagnostics: Vec::new(),
-                        reach_arms: Vec::new(),
-                        raw_escape_refs: String::new(),
-                        smt_rows: Vec::new(),
-                        emitted_ll_path: None,
-                    },
-                )
+                .analyze_rules(&cst, &Default::default())
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             serde_json::to_value(report).unwrap_or_default()

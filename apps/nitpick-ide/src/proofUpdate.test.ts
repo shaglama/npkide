@@ -28,7 +28,10 @@ const started: AnalyzePayload = {
   diagnostics: [],
   quickfixes: [],
   borrows: borrowsOf("main"),
-  functions: ["main", "helper"],
+  functions: [
+    { name: "main", startLine: 1, endLine: 3 },
+    { name: "helper", startLine: 4, endLine: 6 },
+  ],
   proofStatus: proofOf(0),
   proofJobId: "job-1",
 };

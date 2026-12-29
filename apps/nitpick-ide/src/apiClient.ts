@@ -90,26 +90,41 @@ export interface AnalyzePayload {
   }[];
   readonly failsafe?: FailsafePathsResponse | null;
   readonly borrows?: BorrowRangesResponse | null;
-  readonly functions?: readonly string[];
+  readonly functions?: readonly FunctionLines[];
   readonly limits?: LimitInferenceResponse | null;
   readonly proofStatus?: ProofStatusResponse | null;
   readonly proofJobId?: string | null;
   readonly packageGraph?: PackageGraphResponse | null;
 }
 
+/** A function of the analyzed file and the lines it is declared on. */
+export interface FunctionLines {
+  readonly name: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+/** The borrows of one function, with what `analysis` says of the same text. */
 export async function fetchBorrows(
   relPath: string,
   content: string,
-  fnName?: string,
-): Promise<{ borrows: BorrowRangesResponse; functions: string[] } | null> {
+  fnName: string,
+  analysis: AnalyzePayload | null,
+): Promise<{ borrows: BorrowRangesResponse; functions: FunctionLines[] } | null> {
   try {
     const res = await apiFetch("/api/workbench/borrows", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, ...(fnName ? { fnName } : {}) }),
+      body: JSON.stringify({
+        relPath,
+        content,
+        fnName,
+        cleanExit: analysis?.cleanExit ?? false,
+        diagnostics: analysis?.diagnostics ?? [],
+      }),
     });
     if (!res.ok) return null;
-    return (await res.json()) as { borrows: BorrowRangesResponse; functions: string[] };
+    return (await res.json()) as { borrows: BorrowRangesResponse; functions: FunctionLines[] };
   } catch {
     return null;
   }
@@ -314,8 +329,9 @@ export async function cancelProof(job: string): Promise<boolean> {
 export async function analyzeCode(
   relPath: string,
   content: string,
-  runObligations = false,
-  fnName?: string,
+  runObligations: boolean,
+  /** The cursor's line: the borrows are those of the function around it. */
+  line: number,
   proofTier: 1 | 2 = 1,
   moduleDrafts: Readonly<Record<string, string>> = {},
 ): Promise<AnalyzePayload | { error: string }> {
@@ -332,7 +348,7 @@ export async function analyzeCode(
           moduleDrafts,
           ...(runObligations ? { proofTier } : {}),
           includeSemanticTokens: false,
-          ...(fnName ? { fnName } : {}),
+          line,
         }),
       },
       // Compiler runs cap at 120s server-side; Z3 batches add their own.

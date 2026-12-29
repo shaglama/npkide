@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod functions;
 pub mod keywords;
 pub mod lexer;
 pub mod line_index;
@@ -13,6 +14,7 @@ use nitpick_proto::domain::{
 use nitpick_proto::ports::SyntaxEnginePort;
 use sha2::{Digest, Sha256};
 
+pub use crate::functions::{functions, Function};
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
 pub use crate::lexer::{
     int_literal, lex, token_holding, token_under_pointer, IntLiteral, LexToken, NumBase, TokenAt,

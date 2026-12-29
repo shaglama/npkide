@@ -31,16 +31,12 @@ use nitpick_proto::constants::{
     LSP_LIMIT_INFERENCE, LSP_NIKOS_REPORT, LSP_PACKAGE_GRAPH, LSP_PROOF_STATUS,
     LSP_SYNC_FAILSAFE_ARMS, LSP_VERIFY_ACTION,
 };
-use nitpick_proto::domain::{
-    FormatConfig, LayeredIdeConfig, LineColRange, NpkcAnalysisBundle, SystemFailsafeError,
-};
+use nitpick_proto::domain::{FormatConfig, LayeredIdeConfig, LineColRange, SystemFailsafeError};
 use nitpick_proto::ports::{
     BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, PackageResolverPort,
     SyntaxEnginePort, WorkspaceManifestPort,
 };
-use nitpick_syntax::{
-    declared_func_name, lex, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind, KEYWORDS,
-};
+use nitpick_syntax::{lex, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind, KEYWORDS};
 use serde_json::{json, Value};
 
 use crate::index::{Symbol, WorkspaceIndex};
@@ -119,17 +115,6 @@ fn server_capabilities() -> ServerCapabilities {
     }
 }
 
-fn empty_bundle() -> NpkcAnalysisBundle {
-    NpkcAnalysisBundle {
-        clean_exit: true,
-        diagnostics: Vec::new(),
-        reach_arms: Vec::new(),
-        raw_escape_refs: String::new(),
-        smt_rows: Vec::new(),
-        emitted_ll_path: None,
-    }
-}
-
 fn position_at(text: &str, offset: usize) -> Position {
     position_in(&LineIndex::new(text), offset)
 }
@@ -167,24 +152,6 @@ fn offset_at(text: &str, params: &Value) -> usize {
         start += l.len();
     }
     text.len()
-}
-
-/// The function whose declaration contains the request's position, if the
-/// request carries one and it falls inside a function.
-fn enclosing_fn_name(text: &str, params: &Value) -> Option<String> {
-    params.pointer("/position/line")?;
-    let offset = offset_at(text, params);
-    let root = parse_syntax_tree(text);
-    for node in root.children() {
-        if node.kind() != SyntaxKind::FuncDecl {
-            continue;
-        }
-        let range = node.text_range();
-        if usize::from(range.start()) <= offset && offset <= usize::from(range.end()) {
-            return declared_func_name(&node.text().to_string());
-        }
-    }
-    None
 }
 
 fn uri_of(params: &Value) -> &str {
@@ -968,23 +935,21 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            let range_pos = req
-                .params
-                .pointer("/fnRange/start")
-                .map(|start| json!({ "position": start }));
             let analyzer = BorrowAnalyzer::with_source(text);
-            let functions = analyzer.function_names();
-            let fn_name = req
-                .params
-                .get("fnName")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| enclosing_fn_name(text, &req.params))
-                .or_else(|| range_pos.as_ref().and_then(|p| enclosing_fn_name(text, p)))
-                .or_else(|| functions.iter().find(|n| n.as_str() == "main").cloned())
-                .or_else(|| functions.first().cloned())
-                .unwrap_or_else(|| "main".to_owned());
-            match analyzer.compute_borrow_swimlanes(&empty_bundle(), uri, &fn_name) {
+            let line = ["/position/line", "/fnRange/start/line"]
+                .iter()
+                .find_map(|at| req.params.pointer(at)?.as_u64())
+                .and_then(|line| u32::try_from(line).ok()?.checked_add(1));
+            let asked = req.params.get("fnName").and_then(Value::as_str);
+            let fn_name = analyzer.choose_function(asked, line);
+            // With results for this very text, the compiler's own reports.
+            let bundle = state.workspace.bundle_for(uri).unwrap_or_default();
+            let rel = state
+                .root
+                .as_deref()
+                .and_then(|root| workspace::rel_path(root, &file_uri_to_path(uri)?))
+                .unwrap_or_else(|| uri.to_owned());
+            match analyzer.compute_borrow_swimlanes(&bundle, &rel, &fn_name) {
                 Ok(model) => Ok(serde_json::to_value(model).unwrap_or_default()),
                 Err(e) => Err((-32000, e.to_string())),
             }
@@ -998,7 +963,8 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
             let rule_filter = req.params.get("ruleName").and_then(Value::as_str);
             let cst = syntax.parse_cst(text);
-            match LimitRuleAnalyzer::from_source(text).analyze_rules_sync(&cst, &empty_bundle()) {
+            match LimitRuleAnalyzer::from_source(text).analyze_rules_sync(&cst, &Default::default())
+            {
                 Ok(mut rep) => {
                     if let Some(name) = rule_filter {
                         rep.rules.retain(|r| r.rule_name == name);

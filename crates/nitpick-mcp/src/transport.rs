@@ -21,7 +21,7 @@ use nitpick_pkg::PackageResolverService;
 use nitpick_proto::constants::{
     MCP_ERR_UNSUPPORTED_VERSION, MCP_VERSION_2025_11_25, MCP_VERSION_2026_07_28,
 };
-use nitpick_proto::domain::{NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
+use nitpick_proto::domain::{CompilerDiagnostic, NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
 use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
     BorrowModelPort, DiffOptRunnerPort, DocsIndexPort, FailsafeGraphPort, LimitRulePort,
@@ -730,8 +730,9 @@ struct AnalyzeReq {
     module_drafts: std::collections::BTreeMap<String, String>,
     /// Opt into background verification. Old API consumers still get a final report.
     proof_tier: Option<u8>,
-    #[serde(default)]
+    /// The function whose borrows to show, or the line it is around.
     fn_name: Option<String>,
+    line: Option<u32>,
     #[serde(default = "yes")]
     include_semantic_tokens: bool,
 }
@@ -876,20 +877,9 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         .and_then(|dag| analyzer.synthesize_failsafe_arms(dag, 65).ok())
         .unwrap_or_default();
     let borrow_analyzer = BorrowAnalyzer::with_source(&req.content);
-    let functions = borrow_analyzer.function_names();
-    let target_fn = req
-        .fn_name
-        .as_deref()
-        .filter(|n| !n.trim().is_empty())
-        .or_else(|| {
-            functions
-                .iter()
-                .find(|n| n.as_str() == "main")
-                .map(String::as_str)
-        })
-        .or_else(|| functions.first().map(String::as_str))
-        .unwrap_or("main");
-    let borrows = match borrow_analyzer.compute_borrow_swimlanes(&bundle, &req.rel_path, target_fn)
+    let functions = borrow_analyzer.functions();
+    let target_fn = borrow_analyzer.choose_function(req.fn_name.as_deref(), req.line);
+    let borrows = match borrow_analyzer.compute_borrow_swimlanes(&bundle, &req.rel_path, &target_fn)
     {
         Ok(m) => Some(m),
         Err(e) => {
@@ -1099,32 +1089,25 @@ struct BorrowsReq {
     rel_path: String,
     content: String,
     fn_name: Option<String>,
+    line: Option<u32>,
+    /// What the compiler said about this content, when it was asked: its
+    /// reports then replace the ones estimated from the text.
+    #[serde(default)]
+    clean_exit: bool,
+    #[serde(default)]
+    diagnostics: Vec<CompilerDiagnostic>,
 }
 
 async fn api_borrows(Json(req): Json<BorrowsReq>) -> Response {
     let analyzer = BorrowAnalyzer::with_source(&req.content);
-    let functions = analyzer.function_names();
-    let target = req
-        .fn_name
-        .as_deref()
-        .filter(|n| !n.trim().is_empty())
-        .or_else(|| {
-            functions
-                .iter()
-                .find(|n| n.as_str() == "main")
-                .map(String::as_str)
-        })
-        .or_else(|| functions.first().map(String::as_str))
-        .unwrap_or("main");
-    let empty = NpkcAnalysisBundle {
-        clean_exit: true,
-        diagnostics: Vec::new(),
-        reach_arms: Vec::new(),
-        raw_escape_refs: String::new(),
-        smt_rows: Vec::new(),
-        emitted_ll_path: None,
+    let functions = analyzer.functions();
+    let target = analyzer.choose_function(req.fn_name.as_deref(), req.line);
+    let bundle = NpkcAnalysisBundle {
+        clean_exit: req.clean_exit,
+        diagnostics: req.diagnostics,
+        ..NpkcAnalysisBundle::default()
     };
-    match analyzer.compute_borrow_swimlanes(&empty, &req.rel_path, target) {
+    match analyzer.compute_borrow_swimlanes(&bundle, &req.rel_path, &target) {
         Ok(borrows) => Json(json!({ "borrows": borrows, "functions": functions })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

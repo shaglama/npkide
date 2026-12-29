@@ -10,7 +10,7 @@ use nitpick_proto::domain::{
 use nitpick_proto::error::ProtoResult;
 use nitpick_proto::ports::BorrowModelPort;
 use nitpick_syntax::{
-    declared_func_name, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind, SyntaxNode,
+    functions, int_literal, lex, parse_syntax_tree, LexToken, LineIndex, SyntaxKind, SyntaxNode,
 };
 
 fn is_owning_type(ty: &str) -> bool {
@@ -215,6 +215,152 @@ fn inside_call_args(stmt: &[LexToken<'_>], idx: usize) -> bool {
     false
 }
 
+/// What a statement does with a place in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Read,
+    /// Assigns to it, or takes its address with `@`.
+    Write,
+    /// `$$i`
+    Shared,
+    /// `$$m`
+    Exclusive,
+}
+
+/// A place a statement names: `pr.a` is `["pr", "a"]`, `t[1]` is `["t", "[1]"]`.
+#[derive(Debug)]
+struct Access {
+    path: Vec<String>,
+    how: Use,
+    /// Index of the first token, the `@`, `$$i` or `$$m` if there is one.
+    first: usize,
+    /// Index of the last token.
+    last: usize,
+}
+
+impl Access {
+    fn shown(&self) -> String {
+        shown_path(&self.path)
+    }
+}
+
+fn shown_path(path: &[String]) -> String {
+    let mut out = String::new();
+    for (i, part) in path.iter().enumerate() {
+        if i > 0 && !part.starts_with('[') {
+            out.push('.');
+        }
+        out.push_str(if part.starts_with("[?") {
+            "[…]"
+        } else {
+            part
+        });
+    }
+    out
+}
+
+/// Whether two places share memory: the same place, or one inside the other.
+fn overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// The place named from token `at` on, and the index of the token after it.
+/// Elements with constant indices are places of their own. An index the text
+/// does not give is like no other, which is how the compiler reads it.
+fn read_place(stmt: &[LexToken<'_>], at: usize) -> (Vec<String>, usize) {
+    let mut path = vec![stmt[at].text.to_owned()];
+    let mut next = at + 1;
+    loop {
+        match stmt.get(next).map(|t| t.kind) {
+            Some(SyntaxKind::Dot) => match stmt.get(next + 1) {
+                Some(name) if matches!(name.kind, SyntaxKind::Ident | SyntaxKind::Keyword) => {
+                    // `x.name(…)` calls a method on `x`.
+                    if stmt.get(next + 2).map(|t| t.kind) == Some(SyntaxKind::LParen) {
+                        break;
+                    }
+                    path.push(name.text.to_owned());
+                    next += 2;
+                }
+                _ => break,
+            },
+            Some(SyntaxKind::LBracket) => {
+                let mut depth = 0usize;
+                let Some(len) = stmt[next..].iter().position(|t| {
+                    match t.kind {
+                        SyntaxKind::LBracket => depth += 1,
+                        SyntaxKind::RBracket => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                }) else {
+                    break;
+                };
+                let constant = match &stmt[next + 1..next + len] {
+                    [index] => int_literal(index.text).map(|lit| lit.value),
+                    _ => None,
+                };
+                path.push(match constant {
+                    Some(value) => format!("[{value}]"),
+                    None => format!("[?{}]", stmt[next].start),
+                });
+                next += len + 1;
+            }
+            _ => break,
+        }
+    }
+    (path, next)
+}
+
+/// The places a statement uses, except the name it declares.
+fn accesses(stmt: &[LexToken<'_>], declared: Option<u32>) -> Vec<Access> {
+    let kind = |i: usize| stmt.get(i).map(|t| t.kind);
+    let mut out = Vec::new();
+    for (at, token) in stmt.iter().enumerate() {
+        if token.kind != SyntaxKind::Ident
+            || declared == Some(token.start)
+            // A field of what comes before it, a label or type, a call.
+            || at.checked_sub(1).and_then(kind) == Some(SyntaxKind::Dot)
+            || matches!(kind(at + 1), Some(SyntaxKind::Colon | SyntaxKind::LParen))
+        {
+            continue;
+        }
+        let (path, next) = read_place(stmt, at);
+        let mut first = at;
+        while first > 0 && kind(first - 1) == Some(SyntaxKind::LParen) {
+            first -= 1;
+        }
+        let sigil = first.checked_sub(1).and_then(|i| match kind(i)? {
+            SyntaxKind::BorrowMut => Some((i, Use::Exclusive)),
+            SyntaxKind::BorrowImm => Some((i, Use::Shared)),
+            SyntaxKind::At => Some((i, Use::Write)),
+            _ => None,
+        });
+        let (first, how) = match sigil {
+            Some(found) => found,
+            None if at == 0 && kind(next).is_some_and(is_assign_op) => (at, Use::Write),
+            None => (at, Use::Read),
+        };
+        out.push(Access {
+            path,
+            how,
+            first,
+            last: next - 1,
+        });
+    }
+    out
+}
+
+/// A `$$i`, `$$m` or `@` a local holds. An `@` claims nothing.
+struct Held {
+    path: Vec<String>,
+    how: Use,
+    line: u32,
+    /// Its place in the list of claims shown.
+    claim: usize,
+    /// Depth of the block that declares the holder. The claim ends with it.
+    depth: usize,
+}
+
 /// Extracts parameter bindings from a `ParamList` CST child.
 fn extract_params(
     param_node: &SyntaxNode,
@@ -281,15 +427,36 @@ fn extract_params(
     }
 }
 
+/// Whether a `{` after `before` opens a struct value (`Pair { a: 1i32 }`) and
+/// not a block.
+fn opens_a_value(before: &[LexToken<'_>]) -> bool {
+    const BLOCK: &[&str] = &[
+        "if", "else", "while", "when", "for", "loop", "till", "pick", "defer", "func",
+    ];
+    before
+        .last()
+        .is_some_and(|t| matches!(t.kind, SyntaxKind::Ident | SyntaxKind::RAngle))
+        && !before.iter().any(|t| BLOCK.contains(&t.text))
+}
+
 /// Splits the function body tokens (starting from its opening `{`) into logical
 /// statement chunks ending on top-level `;`, `{`, or `}`.
 fn split_body_statements<'a>(body_tokens: &[LexToken<'a>]) -> Vec<Vec<LexToken<'a>>> {
     let mut out = Vec::new();
-    let mut cur = Vec::new();
+    let mut cur: Vec<LexToken<'a>> = Vec::new();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut value_depth = 0usize;
     for &tok in body_tokens {
         match tok.kind {
+            SyntaxKind::LBrace if value_depth > 0 || opens_a_value(&cur) => {
+                value_depth += 1;
+                cur.push(tok);
+            }
+            SyntaxKind::RBrace if value_depth > 0 => {
+                value_depth -= 1;
+                cur.push(tok);
+            }
             SyntaxKind::LParen => {
                 paren_depth += 1;
                 cur.push(tok);
@@ -324,6 +491,15 @@ fn split_body_statements<'a>(body_tokens: &[LexToken<'a>]) -> Vec<Vec<LexToken<'
     out
 }
 
+/// A function and the lines it is declared on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FunctionLines {
+    pub name: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct BorrowAnalyzer {
     source_text: String,
@@ -342,39 +518,97 @@ impl BorrowAnalyzer {
 
     /// Declared functions in source order, with `failsafe` moved to the end
     /// when other functions exist.
-    pub fn function_names(&self) -> Vec<String> {
-        let root = parse_syntax_tree(&self.source_text);
-        let mut names = Vec::new();
-        let mut has_failsafe = false;
-        for node in root.children() {
-            if node.kind() != SyntaxKind::FuncDecl {
-                continue;
-            }
-            if let Some(name) = declared_func_name(&node.text().to_string()) {
-                if name == "failsafe" {
-                    has_failsafe = true;
-                } else if !names.contains(&name) {
-                    names.push(name);
-                }
+    pub fn functions(&self) -> Vec<FunctionLines> {
+        let lines = LineIndex::new(&self.source_text);
+        let mut found: Vec<FunctionLines> = Vec::new();
+        for function in functions(&parse_syntax_tree(&self.source_text)) {
+            if found.iter().all(|f| f.name != function.name) {
+                let range = function.node.text_range();
+                found.push(FunctionLines {
+                    name: function.name,
+                    start_line: lines.line(usize::from(range.start())),
+                    end_line: lines.line(usize::from(range.end())),
+                });
             }
         }
-        if has_failsafe {
-            names.push("failsafe".to_owned());
+        found.sort_by_key(|f| f.name == "failsafe");
+        found
+    }
+
+    /// The function to show: the one asked for, else the one around `line`,
+    /// else `main`, else the first.
+    pub fn choose_function(&self, asked: Option<&str>, line: Option<u32>) -> String {
+        let all = self.functions();
+        let around = |line| {
+            all.iter()
+                .filter(|f| (f.start_line..=f.end_line).contains(&line))
+                .max_by_key(|f| f.start_line)
+        };
+        match asked.filter(|name| !name.trim().is_empty()) {
+            Some(name) => name.to_owned(),
+            None => line
+                .and_then(around)
+                .or_else(|| all.iter().find(|f| f.name == "main"))
+                .or_else(|| all.first())
+                .map_or_else(|| "main".to_owned(), |f| f.name.clone()),
         }
-        names
     }
 
     fn find_function_node(&self, fn_name: &str) -> Option<SyntaxNode> {
-        let root = parse_syntax_tree(&self.source_text);
-        for node in root.children() {
-            if node.kind() != SyntaxKind::FuncDecl {
-                continue;
-            }
-            if declared_func_name(&node.text().to_string()).as_deref() == Some(fn_name) {
-                return Some(node);
+        functions(&parse_syntax_tree(&self.source_text))
+            .into_iter()
+            .find(|function| function.name == fn_name)
+            .map(|function| function.node)
+    }
+}
+
+/// Puts the compiler's reports on this function in place of the estimate read
+/// from its text. The compiler checks borrows only in a program whose names
+/// and types are right, so an earlier error leaves the estimate.
+fn take_compiler_reports(
+    model: &mut BorrowSwimlaneModel,
+    bundle: &NpkcAnalysisBundle,
+    rel_path: &str,
+    function: std::ops::RangeInclusive<u32>,
+) {
+    const SAME_STAGE: [&str; 4] = [
+        "NITPICK-BORROW-",
+        "NITPICK-WILDX-",
+        "NITPICK-FLOW-",
+        "NITPICK-REACH-",
+    ];
+    let checked = bundle.clean_exit
+        || bundle
+            .diagnostics
+            .iter()
+            .any(|d| SAME_STAGE.iter().any(|stage| d.code.starts_with(stage)));
+    if !checked {
+        return;
+    }
+    let reports = |stage: &str| -> Vec<CompilerDiagnostic> {
+        let here = bundle.diagnostics.iter().filter(|d| {
+            d.code.starts_with(stage)
+                && d.rel_path == rel_path
+                && function.contains(&d.range.start_line)
+        });
+        here.cloned().collect()
+    };
+    model.escape_violations = reports("NITPICK-BORROW-");
+    model.wildx_violations = reports("NITPICK-WILDX-");
+    for claim in &mut model.claims {
+        claim.conflicts_with.clear();
+        for report in &model.escape_violations {
+            // "… conflicts with the exclusive claim `$$m x` at 4:17, live …"
+            let held_at = report
+                .message
+                .split_once("` at ")
+                .and_then(|(_, place)| place.split(':').next()?.parse::<u32>().ok());
+            if held_at == Some(claim.decl_line) && claim.sigil != "@" {
+                claim
+                    .conflicts_with
+                    .push(format!("line:{}", report.range.start_line));
             }
         }
-        None
     }
 }
 
@@ -388,13 +622,15 @@ impl BorrowModelPort for BorrowAnalyzer {
         let mut claims: Vec<BorrowClaim> = Vec::new();
         let mut bindings_map: BTreeMap<String, BindingLifecycle> = BTreeMap::new();
         let mut nodrop_bindings: BTreeSet<String> = BTreeSet::new();
-        let mut borrow_locals: BTreeSet<String> = BTreeSet::new();
+        // Locals that hold the address of something in this function's frame.
+        let mut frame_pointers: BTreeSet<String> = BTreeSet::new();
+        let mut declared_depth: BTreeMap<String, usize> = BTreeMap::new();
         let mut escape_violations: Vec<CompilerDiagnostic> = Vec::new();
         let mut wild_outstanding: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut wildx_states: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut wildx_violations: Vec<CompilerDiagnostic> = Vec::new();
 
-        let _has_dump_refs = !bundle.raw_escape_refs.is_empty();
+        let mut function_lines = 0..=0;
         let file_lines = LineIndex::new(&self.source_text);
 
         if let Some(fn_node) = self.find_function_node(fn_name) {
@@ -408,6 +644,7 @@ impl BorrowModelPort for BorrowAnalyzer {
             let fn_base = usize::from(fn_node.text_range().start());
             let fn_end = usize::from(fn_node.text_range().end());
             let mut block_end_line = file_lines.line(fn_end.saturating_sub(1));
+            function_lines = file_lines.line(fn_base)..=block_end_line;
             let fn_text = fn_node.text().to_string();
             let (all_tokens, _) = lex(&fn_text);
             let nt_all: Vec<_> = all_tokens
@@ -421,9 +658,7 @@ impl BorrowModelPort for BorrowAnalyzer {
             let stmts = split_body_statements(body_tokens);
 
             let mut brace_depth: usize = 0;
-            let mut open_mut_claims: BTreeMap<String, (usize, u32)> = BTreeMap::new();
-            let mut open_claims: Vec<(usize, usize)> = Vec::new();
-            let mut claim_counter: u32 = 1;
+            let mut held: Vec<Held> = Vec::new();
 
             for stmt in &stmts {
                 if stmt.is_empty() {
@@ -441,25 +676,23 @@ impl BorrowModelPort for BorrowAnalyzer {
                     if brace_depth == 0 {
                         block_end_line = stmt_line;
                     }
-                    let mut still_open = Vec::new();
-                    for (claim_idx, claim_depth) in open_claims.drain(..) {
-                        if claim_depth > brace_depth {
-                            if let Some(claim) = claims.get_mut(claim_idx) {
-                                claim.lexical_end_line = stmt_line;
-                            }
-                            open_mut_claims.retain(|_, (idx, _)| *idx != claim_idx);
-                        } else {
-                            still_open.push((claim_idx, claim_depth));
+                    held.retain(|h| {
+                        let ends = h.depth > brace_depth;
+                        if ends {
+                            claims[h.claim].lexical_end_line = stmt_line;
                         }
-                    }
-                    open_claims = still_open;
+                        !ends
+                    });
                     continue;
                 }
 
                 // Track local declarations & fixed/owning/nodrop metadata.
                 let mut declared_name: Option<&str> = None;
+                let mut declared_at: Option<u32> = None;
                 if let Some(parsed) = declared_binding(stmt, false) {
                     declared_name = Some(parsed.name);
+                    declared_at = Some(parsed.name_offset);
+                    declared_depth.insert(parsed.name.to_owned(), brace_depth);
                     if parsed.is_nodrop {
                         nodrop_bindings.insert(parsed.name.to_owned());
                     }
@@ -493,140 +726,170 @@ impl BorrowModelPort for BorrowAnalyzer {
                     .first()
                     .is_some_and(|t| matches!(t.text, "pass" | "return"));
 
-                // Track lexical borrows: `$$m x`, `$$i x`, `@x`.
-                let mut stmt_assigned_borrow = false;
-                for i in 0..stmt.len() {
-                    let sigil = match stmt[i].kind {
-                        SyntaxKind::BorrowMut => Some("$$m"),
-                        SyntaxKind::BorrowImm => Some("$$i"),
-                        SyntaxKind::At => Some("@"),
-                        _ => None,
-                    };
-                    if let (Some(sig), Some(target)) = (sigil, stmt.get(i + 1)) {
-                        if target.kind == SyntaxKind::Ident {
-                            let id = format!("c{claim_counter}");
-                            claim_counter += 1;
-                            let in_call = inside_call_args(stmt, i);
-                            let claim_line = file_lines.line(fn_base + stmt[i].start as usize);
-                            let end_line = if in_call {
-                                stmt_end_line
-                            } else {
-                                block_end_line
-                            };
-                            if sig == "$$m" && !in_call {
-                                open_mut_claims
-                                    .insert(target.text.to_owned(), (claims.len(), claim_line));
-                            }
-                            if !in_call {
-                                open_claims.push((claims.len(), brace_depth));
-                                stmt_assigned_borrow = true;
-                            }
-                            claims.push(BorrowClaim {
-                                claim_id: id,
-                                binding: target.text.to_owned(),
-                                sigil: sig.to_owned(),
-                                decl_line: claim_line,
-                                lexical_end_line: end_line,
-                                conflicts_with: Vec::new(),
-                            });
-                            // BORROW-011: only direct top-level borrow return, never a call arg.
-                            if is_return_stmt && !in_call {
-                                escape_violations.push(CompilerDiagnostic {
-                                    code: "BORROW-011".to_owned(),
-                                    severity: "error".to_owned(),
-                                    message: format!(
-                                        "second-class borrow `{sig} {}` cannot escape `{fn_name}` via return/pass",
-                                        target.text
-                                    ),
-                                    rel_path: rel_path.to_owned(),
-                                    range: token_span(
-                                        &file_lines,
-                                        fn_base,
-                                        stmt[i].start,
-                                        target.end,
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-
-                // Track locals holding a second-class borrow (`int32->:w = $$m buf;`).
-                if stmt_assigned_borrow {
-                    if let Some(lhs) = declared_name.or_else(|| assigned_name(stmt)) {
-                        borrow_locals.insert(lhs.to_owned());
-                    }
-                }
-
-                // BORROW-011: returning a local that holds a borrow (`pass w;` or `pass (w);`),
-                // excluding dereferences (`pass (<-w);`) and function calls (`pass sum(w);`).
-                if is_return_stmt && !borrow_locals.is_empty() {
-                    let expr_tokens: Vec<_> = stmt[1..]
-                        .iter()
-                        .take_while(|t| t.kind != SyntaxKind::Semi)
-                        .filter(|t| !matches!(t.kind, SyntaxKind::LParen | SyntaxKind::RParen))
-                        .copied()
-                        .collect();
-                    if expr_tokens.len() == 1
-                        && expr_tokens[0].kind == SyntaxKind::Ident
-                        && borrow_locals.contains(expr_tokens[0].text)
-                    {
-                        escape_violations.push(CompilerDiagnostic {
-                            code: "BORROW-011".to_owned(),
-                            severity: "error".to_owned(),
-                            message: format!(
-                                "second-class borrow binding `{}` cannot escape `{fn_name}` via return/pass",
-                                expr_tokens[0].text
-                            ),
-                            rel_path: rel_path.to_owned(),
-                            range: token_span(
-                                &file_lines,
-                                fn_base,
-                                expr_tokens[0].start,
-                                expr_tokens[0].end,
-                            ),
-                        });
-                    }
-                }
-
-                // BORROW-013: direct read or write of a binding while an exclusive `$$m`
-                // claim on it is still open. Skip `.field` member accesses and `field:` labels.
-                for (borrowed, (claim_idx, open_line)) in &open_mut_claims {
-                    if stmt_line <= *open_line {
-                        continue;
-                    }
-                    let conflict_tok = stmt.iter().enumerate().find_map(|(k, t)| {
-                        if t.kind != SyntaxKind::Ident || t.text != borrowed.as_str() {
-                            return None;
-                        }
-                        if k > 0 && stmt[k - 1].kind == SyntaxKind::Dot {
-                            return None;
-                        }
-                        if stmt
-                            .get(k + 1)
-                            .is_some_and(|next| next.kind == SyntaxKind::Colon)
-                        {
-                            return None;
-                        }
-                        Some(*t)
+                let used = accesses(stmt, declared_at);
+                let span = |access: &Access| {
+                    let (from, to) = (stmt[access.first].start, stmt[access.last].end);
+                    token_span(&file_lines, fn_base, from, to)
+                };
+                let mut report = |code: &str, message: String, range: LineColRange| {
+                    escape_violations.push(CompilerDiagnostic {
+                        code: code.to_owned(),
+                        severity: "error".to_owned(),
+                        message,
+                        rel_path: rel_path.to_owned(),
+                        range,
                     });
-                    if let Some(tok) = conflict_tok {
-                        let conflict_line = file_lines.line(fn_base + tok.start as usize);
-                        if let Some(c) = claims.get_mut(*claim_idx) {
-                            let conflict_tag = format!("line:{conflict_line}");
-                            if !c.conflicts_with.contains(&conflict_tag) {
-                                c.conflicts_with.push(conflict_tag);
-                            }
+                };
+
+                // BORROW-013: while a local holds `$$m x`, nothing else may use
+                // `x`; while one holds `$$i x`, nothing may write it.
+                let mut conflicts: BTreeMap<usize, u32> = BTreeMap::new();
+                for access in &used {
+                    let writes = matches!(access.how, Use::Write | Use::Exclusive);
+                    let Some(h) = held.iter().find(|h| {
+                        (h.how == Use::Exclusive || h.how == Use::Shared && writes)
+                            && overlap(&h.path, &access.path)
+                    }) else {
+                        continue;
+                    };
+                    let range = span(access);
+                    let tag = format!("line:{}", range.start_line);
+                    if !claims[h.claim].conflicts_with.contains(&tag) {
+                        claims[h.claim].conflicts_with.push(tag);
+                    }
+                    conflicts.insert(access.first, h.line);
+                    let what = match access.how {
+                        Use::Read => "this read",
+                        Use::Write => "this write-capable access",
+                        Use::Shared => "this shared claim (`$$i`)",
+                        Use::Exclusive => "this exclusive claim (`$$m`)",
+                    };
+                    let claim = if h.how == Use::Exclusive {
+                        "exclusive claim `$$m"
+                    } else {
+                        "shared claim `$$i"
+                    };
+                    report(
+                        "NITPICK-BORROW-013",
+                        format!(
+                            "{what} of `{}` conflicts with the {claim} {}` from line {}, which lasts until its holder's block ends",
+                            access.shown(),
+                            shown_path(&h.path),
+                            h.line
+                        ),
+                        range,
+                    );
+                }
+
+                // The address of a parameter or local lives in this call's
+                // frame. What a pointer leads to does not.
+                let in_frame = |path: &[String]| {
+                    bindings_map
+                        .get(&path[0])
+                        .is_some_and(|b| path.len() == 1 || !b.type_name.ends_with("->"))
+                };
+                let holder = declared_name.or_else(|| assigned_name(stmt));
+                for access in &used {
+                    let sigil = match access.how {
+                        Use::Read => continue,
+                        Use::Write if stmt[access.first].kind != SyntaxKind::At => continue,
+                        Use::Write => "@",
+                        Use::Shared => "$$i",
+                        Use::Exclusive => "$$m",
+                    };
+                    let in_call = inside_call_args(stmt, access.first);
+                    let line = file_lines.line(fn_base + stmt[access.first].start as usize);
+                    if !in_call {
+                        if is_return_stmt && in_frame(&access.path) {
+                            report(
+                                "NITPICK-BORROW-001",
+                                format!(
+                                    "`{sigil}{}{}` is valid only while `{fn_name}` runs, and this returns it",
+                                    if sigil == "@" { "" } else { " " },
+                                    access.shown()
+                                ),
+                                span(access),
+                            );
                         }
-                        escape_violations.push(CompilerDiagnostic {
-                            code: "BORROW-013".to_owned(),
-                            severity: "error".to_owned(),
-                            message: format!(
-                                "exclusive claim `$$m {borrowed}` opened at line {open_line} conflicts with access at line {conflict_line}"
-                            ),
-                            rel_path: rel_path.to_owned(),
-                            range: token_span(&file_lines, fn_base, tok.start, tok.end),
+                        if let Some(holder) = holder.filter(|_| in_frame(&access.path)) {
+                            frame_pointers.insert(holder.to_owned());
+                        }
+                        held.push(Held {
+                            path: access.path.clone(),
+                            how: access.how,
+                            line,
+                            claim: claims.len(),
+                            depth: holder
+                                .and_then(|h| declared_depth.get(h).copied())
+                                .unwrap_or(brace_depth),
                         });
+                    }
+                    claims.push(BorrowClaim {
+                        claim_id: format!("c{}", claims.len() + 1),
+                        binding: access.shown(),
+                        sigil: sigil.to_owned(),
+                        decl_line: line,
+                        lexical_end_line: if in_call {
+                            stmt_end_line
+                        } else {
+                            block_end_line
+                        },
+                        conflicts_with: conflicts
+                            .get(&access.first)
+                            .map(|line| format!("line:{line}"))
+                            .into_iter()
+                            .collect(),
+                    });
+                }
+
+                // `pass w;` where `w` holds such an address. `pass (<-w);` and
+                // `pass sum(w);` return something else.
+                if is_return_stmt {
+                    let value: Vec<_> = stmt[1..]
+                        .iter()
+                        .filter(|t| {
+                            !matches!(
+                                t.kind,
+                                SyntaxKind::LParen | SyntaxKind::RParen | SyntaxKind::Semi
+                            )
+                        })
+                        .collect();
+                    if let [name] = value[..] {
+                        if frame_pointers.contains(name.text) {
+                            report(
+                                "NITPICK-BORROW-001",
+                                format!(
+                                    "`{}` holds an address that is valid only while `{fn_name}` runs, and this returns it",
+                                    name.text
+                                ),
+                                token_span(&file_lines, fn_base, name.start, name.end),
+                            );
+                        }
+                    }
+                }
+
+                // A `wild` pointer that is returned, or stored somewhere else,
+                // is freed by whoever has it then.
+                let stored_from = if is_return_stmt {
+                    Some(0)
+                } else {
+                    stmt.iter().position(|t| t.kind == SyntaxKind::Eq)
+                };
+                for access in used
+                    .iter()
+                    .filter(|a| a.how == Use::Read && a.path.len() == 1)
+                {
+                    let after = stmt.get(access.last + 1).map(|t| t.kind);
+                    let before = access.first.checked_sub(1).map(|i| stmt[i].kind);
+                    let whole_value = before != Some(SyntaxKind::DerefOp)
+                        && !matches!(after, Some(SyntaxKind::EqEq | SyntaxKind::BangEq));
+                    if stored_from.is_some_and(|from| access.first > from)
+                        && whole_value
+                        && (is_return_stmt || !inside_call_args(stmt, access.first))
+                    {
+                        if let Some(lines) = wild_outstanding.get_mut(&access.path[0]) {
+                            lines.pop();
+                        }
                     }
                 }
 
@@ -770,14 +1033,16 @@ impl BorrowModelPort for BorrowAnalyzer {
             wild_outstanding.into_values().flatten().collect();
         wild_unpaired_alloc_lines.sort_unstable();
 
-        Ok(BorrowSwimlaneModel {
+        let mut model = BorrowSwimlaneModel {
             fn_name: fn_name.to_owned(),
             claims,
             bindings: bindings_map.into_values().collect(),
             escape_violations,
             wild_unpaired_alloc_lines,
             wildx_violations,
-        })
+        };
+        take_compiler_reports(&mut model, bundle, rel_path, function_lines);
+        Ok(model)
     }
 }
 
@@ -787,14 +1052,7 @@ mod tests {
     use nitpick_testkit::load_golden_fixtures;
 
     fn empty_bundle() -> NpkcAnalysisBundle {
-        NpkcAnalysisBundle {
-            clean_exit: true,
-            diagnostics: Vec::new(),
-            reach_arms: Vec::new(),
-            raw_escape_refs: String::new(),
-            smt_rows: Vec::new(),
-            emitted_ll_path: None,
-        }
+        NpkcAnalysisBundle::default()
     }
 
     #[test]
@@ -828,7 +1086,10 @@ mod tests {
             "22_err_borrow_013_conflict.npk",
             "main",
         )?;
-        assert!(m13.escape_violations.iter().any(|d| d.code == "BORROW-013"));
+        assert!(m13
+            .escape_violations
+            .iter()
+            .any(|d| d.code == "NITPICK-BORROW-013"));
 
         let wx_src = "func:main = int32() {\n    wildx int8->:code = wildx_alloc(64);\n    wildx_seal(code);\n    wildx_write(code, 0);\n    pass 0i32;\n};\n";
         let mwx = BorrowAnalyzer::with_source(wx_src).compute_borrow_swimlanes(
@@ -891,7 +1152,9 @@ mod tests {
         assert_eq!(m.claims.len(), 1, "{m:?}");
         assert_eq!(m.claims[0].lexical_end_line, 5, "{m:?}");
         assert!(
-            m.escape_violations.iter().all(|d| d.code != "BORROW-013"),
+            m.escape_violations
+                .iter()
+                .all(|d| d.code != "NITPICK-BORROW-013"),
             "{m:?}"
         );
         Ok(())
@@ -945,6 +1208,68 @@ mod tests {
     }
 
     #[test]
+    fn a_wild_pointer_that_leaves_the_function_is_not_a_leak() -> ProtoResult<()> {
+        let leaks = |body: &str| -> ProtoResult<Vec<u32>> {
+            let src = format!("func:make = wild int8->(Holder->:h) {{\n    wild int8->:p = alloc(8i64);\n{body}\n}};\n");
+            Ok(BorrowAnalyzer::with_source(src)
+                .compute_borrow_swimlanes(&empty_bundle(), "a.npk", "make")?
+                .wild_unpaired_alloc_lines)
+        };
+        for body in [
+            "    pass p;",
+            "    pass (p);",
+            "    h.data = p;\n    pass NIL;",
+            "    Buffer:b = Buffer { data: p, len: 8i64 };\n    pass b;",
+            "    if (p == NIL) { pass NIL; }\n    pass p;",
+        ] {
+            assert!(leaks(body)?.is_empty(), "{body}");
+        }
+        for body in [
+            // What it points to, a comparison and a call leave it here.
+            "    int8:first = <-p;\n    pass first;",
+            "    bool:none = p == NIL;\n    pass none;",
+            "    drop fill(p);\n    pass NIL;",
+        ] {
+            assert_eq!(leaks(body)?, [2], "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_struct_value_is_not_a_block_or_a_declaration() -> ProtoResult<()> {
+        let src = "func:main = int32() {\n    Pair:pr = Pair { a: one, b: two };\n    int32->:w = $$m pr.a;\n    Wrap:q = Wrap { inner: Pair { a: 1i32, b: 2i32 } };\n    pass 0i32;\n};\n";
+        let m = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+            &empty_bundle(),
+            "a.npk",
+            "main",
+        )?;
+        let names: Vec<&str> = m.bindings.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["pr", "q", "w"]);
+        assert_eq!(m.claims.len(), 1);
+        assert_eq!(m.claims[0].binding, "pr.a");
+        assert_eq!(m.claims[0].lexical_end_line, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn chooses_a_function_in_an_impl_or_module_by_line() {
+        let src = "func:first = int32() { pass 1i32; };\nimpl:Box = {\n    func:get = int32() {\n        pass 2i32;\n    };\n};\nmod:inner = { func:twice = int32() { pass 3i32; }; };\nfunc:failsafe = int32(Error:e) { exit 1i32; };\nfunc:main = int32() { exit 0i32; };\n";
+        let analyzer = BorrowAnalyzer::with_source(src);
+        let names: Vec<String> = analyzer.functions().into_iter().map(|f| f.name).collect();
+        assert_eq!(
+            names,
+            ["first", "Box.get", "inner.twice", "main", "failsafe"]
+        );
+        assert_eq!(analyzer.choose_function(None, Some(4)), "Box.get");
+        assert_eq!(analyzer.choose_function(None, Some(7)), "inner.twice");
+        // Between functions, and with no position: `main`.
+        assert_eq!(analyzer.choose_function(None, Some(6)), "main");
+        assert_eq!(analyzer.choose_function(Some(" "), None), "main");
+        assert_eq!(analyzer.choose_function(Some("first"), Some(4)), "first");
+        assert_eq!(BorrowAnalyzer::new().choose_function(None, None), "main");
+    }
+
+    #[test]
     fn finds_the_function_by_its_exact_name() -> ProtoResult<()> {
         let src = "func:main2 = int32() {\n    int32:other = 1i32;\n    pass other;\n};\nfunc:main = int32() {\n    int32:mine = 2i32;\n    pass mine;\n};\n";
         let model = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
@@ -958,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn borrows_fixture_has_no_false_positive_borrow_011() -> ProtoResult<()> {
+    fn borrows_fixture_has_no_false_positive_borrow_001() -> ProtoResult<()> {
         let fixtures = load_golden_fixtures()?;
         let b05 = fixtures
             .iter()
@@ -967,15 +1292,16 @@ mod tests {
                 detail: "missing 05_borrows.npk".to_owned(),
             })?;
         let analyzer = BorrowAnalyzer::with_source(&b05.content);
-        for func in analyzer.function_names() {
+        for func in analyzer.functions() {
             let model =
-                analyzer.compute_borrow_swimlanes(&empty_bundle(), "05_borrows.npk", &func)?;
+                analyzer.compute_borrow_swimlanes(&empty_bundle(), "05_borrows.npk", &func.name)?;
             assert!(
                 model
                     .escape_violations
                     .iter()
-                    .all(|d| d.code != "BORROW-011"),
-                "unexpected BORROW-011 in {func}: {:?}",
+                    .all(|d| d.code != "NITPICK-BORROW-001"),
+                "unexpected BORROW-001 in {}: {:?}",
+                func.name,
                 model.escape_violations
             );
         }
@@ -991,7 +1317,9 @@ mod tests {
             "main",
         )?;
         assert!(
-            m.escape_violations.iter().all(|d| d.code != "BORROW-013"),
+            m.escape_violations
+                .iter()
+                .all(|d| d.code != "NITPICK-BORROW-013"),
             "field accesses/labels must not trigger BORROW-013: {:?}",
             m.escape_violations
         );
