@@ -126,10 +126,20 @@ pub fn sha256_hex(content: &str) -> String {
 /// and are not consulted, since a wrong running offset there changes
 /// nothing. A hunk that only adds lines has nothing but its header to place
 /// it, so there the two sides must agree.
+///
+/// A diff without a single carriage return is about the text only: it fits
+/// lines that end in CR LF, and what it adds ends as the lines around it do.
 pub fn apply_at_stated_lines(current: &str, unified_diff: &str) -> Result<String, String> {
     let unified_diff = checked_diff_text(unified_diff)?;
     let patch = diffy::Patch::from_str(&unified_diff).map_err(|e| e.to_string())?;
     let lines: Vec<&str> = current.split_inclusive('\n').collect();
+    let text_only = !unified_diff.contains('\r');
+    let same = |found: &str, wanted: &str| {
+        let text = |line: &str| line.strip_suffix("\r\n").map(str::len);
+        found == wanted
+            || text_only
+                && text(found).is_some_and(|len| wanted.strip_suffix('\n') == found.get(..len))
+    };
     let mut out = Patched {
         text: String::with_capacity(current.len() + unified_diff.len()),
         open_line: false,
@@ -178,7 +188,7 @@ pub fn apply_at_stated_lines(current: &str, unified_diff: &str) -> Result<String
         let matches_at = |at: usize| {
             at.checked_add(before.len())
                 .and_then(|end| lines.get(at..end))
-                .is_some_and(|found| found == before.as_slice())
+                .is_some_and(|found| found.iter().zip(&before).all(|(f, w)| same(f, w)))
         };
         if !matches_at(start) {
             let elsewhere: Vec<String> = if before.is_empty() {
@@ -206,12 +216,21 @@ pub fn apply_at_stated_lines(current: &str, unified_diff: &str) -> Result<String
         cursor = start;
         for line in hunk.lines() {
             match line {
-                diffy::Line::Context(text) => {
-                    out.push(text, number)?;
+                diffy::Line::Context(_) => {
+                    out.push(lines[cursor], number)?;
                     cursor += 1;
                 }
                 diffy::Line::Delete(_) => cursor += 1,
-                diffy::Line::Insert(text) => out.push(text, number)?,
+                diffy::Line::Insert(text) => {
+                    let (above, below) = lines.split_at(cursor);
+                    let mut near = above.iter().rev().chain(below);
+                    let ended = near.find(|line| line.ends_with('\n'));
+                    let returns = text_only && ended.is_some_and(|line| line.ends_with("\r\n"));
+                    match text.strip_suffix('\n').filter(|_| returns) {
+                        Some(text) => out.push(&format!("{text}\r\n"), number)?,
+                        None => out.push(text, number)?,
+                    }
+                }
             }
         }
     }
@@ -555,6 +574,19 @@ impl WorkbenchStateStore {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Another number whenever a proposal was added, answered or dropped.
+    pub fn proposals_revision(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        if let Ok(guard) = self.inner.lock() {
+            for id in &guard.proposal_order {
+                let status = guard.proposals.get(id).map(|p| p.status as u8);
+                (id, status).hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     pub fn get_proposal(&self, proposal_id: &str) -> Option<StoredDiffProposal> {
@@ -1051,6 +1083,47 @@ mod tests {
         }
     }
 
+    /// Agents seldom see that a file has Windows line endings.
+    #[test]
+    fn a_diff_without_carriage_returns_fits_a_file_with_them() {
+        let file = "a\r\nb\r\nc\r\n";
+        let applied = |file: &str, diff: &str| apply_at_stated_lines(file, diff);
+        let same = |text: &str| Ok(text.to_owned());
+        assert_eq!(
+            applied(file, "@@ -1,2 +1,3 @@\n a\n-b\n+B\n+b2\n"),
+            same("a\r\nB\r\nb2\r\nc\r\n")
+        );
+        assert_eq!(
+            applied(file, "@@ -1,0 +2,1 @@\n+a2\n"),
+            same("a\r\na2\r\nb\r\nc\r\n")
+        );
+        // The last line has no ending before or after.
+        assert_eq!(
+            applied(
+                "a\r\nb",
+                "@@ -1,2 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n"
+            ),
+            same("a\r\nb\r\nc")
+        );
+        // A diff that has them says itself which lines do.
+        assert_eq!(
+            applied(file, "@@ -1,2 +1,2 @@\n a\r\n-b\r\n+b\n"),
+            same("a\r\nb\nc\r\n")
+        );
+        // And a file without them gets none.
+        assert_eq!(
+            applied("a\nb\n", "@@ -1,0 +2,1 @@\n+a2\n"),
+            same("a\na2\nb\n")
+        );
+        // In a file that has both, a line is matched as it is.
+        let mixed = "a\nb\r\nc\r\n";
+        assert_eq!(
+            applied(mixed, "@@ -2,1 +2,1 @@\n-b\n+B\n"),
+            same("a\nB\r\nc\r\n")
+        );
+        assert!(applied(mixed, "@@ -1,1 +1,1 @@\n-a\n+A\n").is_ok_and(|t| t == "A\nb\r\nc\r\n"));
+    }
+
     fn one_line_proposal(rel: &str, base: &str, diff: &str) -> McpChatProposeDiffRequest {
         McpChatProposeDiffRequest {
             thread_id: Some("default".to_owned()),
@@ -1291,6 +1364,28 @@ mod tests {
         // The newest are the ones kept.
         let last = format!("src/f{}.npk", MAX_OPEN_TABS * 3 - 1);
         assert_eq!(tabs.last(), Some(&last));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_revision_changes_with_every_proposal_and_answer() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(storage)?;
+        fs::write(dir.path().join("a.npk"), "one\n").map_err(storage)?;
+        let store = WorkbenchStateStore::new(dir.path());
+        let diff = "@@ -1,1 +1,1 @@\n-one\n+two\n";
+        let request = one_line_proposal("a.npk", "one\n", diff);
+        let mut seen = vec![store.proposals_revision()];
+        let first = store.propose_diff(&request).await?;
+        seen.push(store.proposals_revision());
+        store.reject_diff(&first, None)?;
+        seen.push(store.proposals_revision());
+        let second = store.propose_diff(&request).await?;
+        seen.push(store.proposals_revision());
+        store.approve_and_apply_diff(&second)?;
+        seen.push(store.proposals_revision());
+        assert_eq!(store.proposals_revision(), seen[4]);
+        let different: std::collections::BTreeSet<u64> = seen.iter().copied().collect();
+        assert_eq!(different.len(), seen.len());
         Ok(())
     }
 

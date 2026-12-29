@@ -14,7 +14,7 @@ import {
   FindPane,
   InvertedChatDock,
   LimitStudioPane,
-
+  noUnsentTexts,
   OfflineDocsPane,
   SettingsPane,
   Z3CockpitPane,
@@ -56,7 +56,7 @@ import {
   runTrap,
   searchDocs,
   type AnalyzePayload,
-
+  type ChatSnapshot,
   type RevealRequest,
 } from "./apiClient.js";
 import { rewrite } from "./documents.js";
@@ -320,10 +320,12 @@ export function App() {
   const [docSection, setDocSection] = useState<DocSection | null>(null);
   const [config, setConfig] = useState<NitpickIdeConfigV1 | null>(null);
   const [doctor, setDoctor] = useState<Record<string, DoctorEntry>>();
-  const [chat, setChat] = useState<Awaited<ReturnType<typeof fetchChat>>>(null);
+  const [chat, setChat] = useState<ChatSnapshot | null>(null);
+  const [unsent] = useState(noUnsentTexts);
   const [threadId, setThreadId] = useState("default");
   const chatRequest = useRef(0);
-
+  const shownChat = useRef(chat);
+  shownChat.current = chat;
   const currentThread = useRef(threadId);
   currentThread.current = threadId;
   const activeChat = chat?.threadId === threadId ? chat : null;
@@ -408,11 +410,10 @@ export function App() {
   }, []);
   const refreshChat = useCallback(async () => {
     const request = ++chatRequest.current;
-    const data = await fetchChat(currentThread.current);
+    const data = await fetchChat(currentThread.current, shownChat.current);
     if (request !== chatRequest.current) return;
     if (!data) return setStatus("Could not refresh chat");
-    if (data.threadId === currentThread.current)
-      setChat((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
+    if (data !== "unchanged" && data.threadId === currentThread.current) setChat(data);
   }, []);
   // Keep the agent tools honest: tell nitpickd what is open and where the
   // cursor is, and follow a place an agent asked to be shown.
@@ -487,7 +488,19 @@ export function App() {
     const timer = window.setInterval(() => void poll(), 4000);
     return () => window.clearInterval(timer);
   }, [refreshChat, syncContext, refreshFiles]);
-
+  // An answer that is being written is followed more closely while in sight.
+  useEffect(() => {
+    if (!online) return;
+    let asking = false;
+    const timer = window.setInterval(() => {
+      if (asking || document.hidden || !dock.current?.getPanel("chat")?.api.isVisible) return;
+      asking = true;
+      void refreshChat().finally(() => {
+        asking = false;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [online, refreshChat]);
   // What the editor needs of the workbench to follow names.
   useEffect(() => {
     connectWorkbench({
@@ -1209,7 +1222,7 @@ export function App() {
       <InvertedChatDock
         threadId={threadId}
         threads={chat?.threads ?? ["default"]}
-
+        unsent={unsent}
         onThreadChange={setThreadId}
         messages={activeChat?.messages ?? []}
         proposals={activeChat?.proposals ?? []}

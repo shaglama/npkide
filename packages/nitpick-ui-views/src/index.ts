@@ -18,7 +18,9 @@ export { FindPane, type FindGroup, type FindPaneProps, type FindRow } from "./Fi
 export { SettingsPane, type DoctorEntry, type SettingsPaneProps } from "./SettingsPane.js";
 export {
   InvertedChatDock,
+  noUnsentTexts,
   type InvertedChatDockProps,
+  type UnsentTexts,
   type UiChatMessage,
   type UiDiffProposal,
 } from "./InvertedChatDock.js";

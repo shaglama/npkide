@@ -440,18 +440,27 @@ export const runDualOpt = (path: string, hash: string, args: readonly string[] =
 export const runTrap = (path: string, hash: string, args: readonly string[] = []) =>
   runSaved<TrapReport>("trap", path, hash, args);
 
-interface ChatSnapshot {
+export interface ChatSnapshot {
   threadId: string;
+  /** Of everything in the chat. Asked with it, the daemon sends only news. */
+  revision: string;
   threads: string[];
   messages: UiChatMessage[];
   proposals: UiDiffProposal[];
 }
 
-export async function fetchChat(threadId = "default"): Promise<ChatSnapshot | null> {
+/** A thread as it is now, or "unchanged" when that is `shown`. */
+export async function fetchChat(
+  threadId: string,
+  shown?: ChatSnapshot | null,
+): Promise<ChatSnapshot | "unchanged" | null> {
+  const query = new URLSearchParams({ threadId });
+  if (shown?.threadId === threadId) query.set("revision", shown.revision);
   try {
-    const res = await apiFetch(`/api/workbench/chat?threadId=${encodeURIComponent(threadId)}`);
+    const res = await apiFetch(`/api/workbench/chat?${query}`);
     if (!res.ok) return null;
-    return (await res.json()) as ChatSnapshot;
+    const answer = (await res.json()) as ChatSnapshot | { unchanged: true };
+    return "unchanged" in answer ? "unchanged" : answer;
   } catch {
     return null;
   }

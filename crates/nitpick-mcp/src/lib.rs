@@ -778,6 +778,85 @@ mod tests {
         Ok(())
     }
 
+    /// The workbench learns that another program wrote, or deleted, a file it
+    /// shows, and a refused save says what is there now.
+    #[tokio::test]
+    async fn a_file_changed_by_another_program_is_noticed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let path = dir.path().join("a.npk");
+        std::fs::write(&path, "mod:a;\n")?;
+        let watch = json!({"watch": ["a.npk", "gone.npk", "../out.npk"]}).to_string();
+        let on_disk = || async {
+            let (_, seen) = post_json(&app, &token, "/api/workbench/files", watch.clone()).await?;
+            assert_eq!(seen["files"][0], "a.npk", "{seen}");
+            Ok::<_, Box<dyn std::error::Error>>(seen["onDisk"].clone())
+        };
+        let hash = |text: &str| nitpick_wb_ipc::sha256_hex(text);
+        assert_eq!(
+            on_disk().await?,
+            json!({"a.npk": hash("mod:a;\n"), "gone.npk": null})
+        );
+        std::fs::write(&path, "mod:a;\n// by another program\n")?;
+        let now = hash("mod:a;\n// by another program\n");
+        assert_eq!(on_disk().await?["a.npk"], *now);
+
+        let save = |expected: &str| {
+            json!({"relPath": "a.npk", "content": "mine", "saveToDisk": true,
+                   "expectedBaseSha256": expected})
+            .to_string()
+        };
+        let stale = save(&hash("mod:a;\n"));
+        let (status, refused) =
+            post_json(&app, &token, "/api/workbench/file", stale.clone()).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["onDisk"], *now);
+        std::fs::remove_file(&path)?;
+        let (status, refused) = post_json(&app, &token, "/api/workbench/file", stale).await?;
+        assert_eq!(
+            (status, &refused["onDisk"]),
+            (StatusCode::CONFLICT, &json!(""))
+        );
+        let (status, _) = post_json(&app, &token, "/api/workbench/file", save("")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(on_disk().await?["a.npk"], *hash("mine"));
+        Ok(())
+    }
+
+    /// The page asks for the chat again and again. What it has already is not
+    /// sent twice, and nothing new is held back.
+    #[tokio::test]
+    async fn an_unchanged_chat_is_not_sent_again() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        let read = |thread: &'static str, revision: Value| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                let revision = revision.as_str().unwrap_or_default();
+                let query = format!("threadId={thread}&revision={revision}");
+                let chat = get_json(&app, &token, &format!("/api/workbench/chat?{query}")).await?;
+                Ok::<_, Box<dyn std::error::Error>>(chat.1)
+            }
+        };
+        let empty = read("default", Value::Null).await?;
+        assert_eq!(empty["messages"], json!([]));
+        let same = read("default", empty["revision"].clone()).await?;
+        assert_eq!(
+            same,
+            json!({"threadId": "default", "revision": empty["revision"], "unchanged": true})
+        );
+
+        // A message in any thread, for the list of threads can be new.
+        let body = json!({"threadId": "other", "markdown": "Hello"}).to_string();
+        post_json(&app, &token, "/api/workbench/chat", body).await?;
+        let more = read("default", empty["revision"].clone()).await?;
+        assert_eq!(more["threads"], json!(["default", "other"]));
+        assert_ne!(more["revision"], empty["revision"]);
+        let other = read("other", Value::Null).await?;
+        assert_eq!(other["messages"][0]["markdown"], "Hello");
+        Ok(())
+    }
+
     /// The format route takes the same widths as the settings do.
     #[tokio::test]
     async fn format_refuses_a_width_the_settings_refuse() -> Result<(), Box<dyn std::error::Error>>

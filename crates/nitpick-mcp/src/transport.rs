@@ -1371,17 +1371,38 @@ async fn api_diffopt(State(state): State<AppState>, Json(req): Json<SavedRunReq>
 #[serde(rename_all = "camelCase")]
 struct ChatQuery {
     thread_id: Option<String>,
+    /// The revision of the answer the page shows for this thread.
+    revision: Option<String>,
+}
+
+/// A thread's newest messages and proposals. A page that has them already is
+/// told so and nothing else: it asks again every second or so.
+async fn read_chat(state: &AppState, q: &ChatQuery) -> Result<Value, NitpickProtoError> {
+    let tid = q.thread_id.as_deref().unwrap_or("default");
+    // Before the rest is read, so what arrives meanwhile counts as news.
+    let revision = format!(
+        "{}-{:x}",
+        state.chat.revision()?,
+        state.wb.proposals_revision()
+    );
+    if q.revision.as_ref() == Some(&revision) {
+        return Ok(json!({ "threadId": tid, "revision": revision, "unchanged": true }));
+    }
+    let messages = state.chat.read_latest(tid, 100).await?;
+    let mut proposals = state.wb.list_proposals();
+    let threads = state.chat_threads(&proposals)?;
+    proposals.retain(|p| p.request.thread_id.as_deref().unwrap_or("default") == tid);
+    Ok(json!({
+        "threadId": tid,
+        "revision": revision,
+        "threads": threads,
+        "messages": messages,
+        "proposals": proposals,
+    }))
 }
 
 async fn api_chat_get(State(state): State<AppState>, Query(q): Query<ChatQuery>) -> Response {
-    let tid = q.thread_id.as_deref().unwrap_or("default");
-    let mut proposals = state.wb.list_proposals();
-    let fetch = state.chat.read_latest(tid, 100).await.and_then(|messages| {
-        let threads = state.chat_threads(&proposals)?;
-        proposals.retain(|p| p.request.thread_id.as_deref().unwrap_or("default") == tid);
-        Ok(json!({ "threadId": tid, "threads": threads, "messages": messages, "proposals": proposals }))
-    });
-    match fetch {
+    match read_chat(&state, &q).await {
         Ok(data) => Json(data).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
