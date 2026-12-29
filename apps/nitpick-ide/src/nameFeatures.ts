@@ -118,14 +118,26 @@ const SYMBOL_KINDS: Readonly<Record<NameKind, monaco.languages.SymbolKind>> = {
   folder: SymbolKind.File,
 };
 
+/** Whether what was typed at `column` between two states of a line goes on
+ *  past the end of the word there. */
+function typedPastWord(before: string, now: string, column: number): boolean {
+  const behind = before.length - (column - 1);
+  return /\W/.test(now.slice(column - 1, Math.max(0, now.length - behind)));
+}
+
 const completion: monaco.languages.CompletionItemProvider = {
   // Behind a dot members are offered, behind `#` macros, and in the path of
   // an import files.
   triggerCharacters: [".", "#", '"', "/"],
   async provideCompletionItems(model, position, context) {
     const at = asked(model);
+    const before = model.getLineContent(position.lineNumber);
     const done = at && (await completionAt(at.texts, position, context.triggerCharacter));
-    if (!done) return null;
+    // The answer holds the names for the word that was being typed. When the
+    // next one has begun, the editor would look among them for that one too;
+    // told nothing, it asks again.
+    if (!done || model.isDisposed() || position.lineNumber > model.getLineCount()) return null;
+    if (typedPastWord(before, model.getLineContent(position.lineNumber), position.column)) return null;
     const range = rangeOf(done.range);
     const item = (c: Candidate): monaco.languages.CompletionItem => ({
       label: c.label,

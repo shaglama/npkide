@@ -135,6 +135,26 @@ try {
   await openFile("main.npk");
   await waitForText("mod:main");
 
+  // Names that come when the next word has begun are not taken for that one's.
+  await goTo(6, 1);
+  await keys.press("End");
+  await keys.press("Enter");
+  let nextTyped;
+  const held = new Promise((resolve) => (nextTyped = resolve));
+  await page.route("**/api/workbench/names", async (route) => {
+    if (route.request().postDataJSON().ask === "completion") await held;
+    await route.continue();
+  });
+  const asked = page.waitForRequest((r) => r.url().endsWith("/names") && r.postDataJSON().ask === "completion");
+  await keys.type("raw");
+  await asked;
+  await keys.type(" thri");
+  nextTyped();
+  await offered.waitFor();
+  await page.unroute("**/api/workbench/names");
+  await keys.press("Escape");
+  await keys.press("Control+Shift+K");
+
   // --- Following a name, and the way back ---------------------------------
   await goTo(5, 25);
   await keys.press("F12");

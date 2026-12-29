@@ -59,6 +59,18 @@ async function startServer(): Promise<void> {
       documentSelector: [{ scheme: "file", language: "nitpick" }],
       initializationOptions: { compilerDiagnostics },
       synchronize: { fileEvents: sources },
+      middleware: {
+        // The answer holds the names for the word that was being typed. When
+        // the next one has begun, VS Code would look among them for that one
+        // too; told nothing, it asks again.
+        async provideCompletionItem(document, at, context, token, next) {
+          const line = () => (at.line < document.lineCount ? document.lineAt(at.line).text : "");
+          const behind = line().length - at.character;
+          const answer = await next(document, at, context, token);
+          const typed = line().slice(at.character, Math.max(0, line().length - behind));
+          return /\W/.test(typed) ? null : answer;
+        },
+      },
     },
   );
   server.onDidChangeState((ev) => {

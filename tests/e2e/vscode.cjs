@@ -189,11 +189,24 @@ async function checks(project, other) {
   // A server that cannot be started, and the setting put right while its
   // message is still open.
   const config = vscode.workspace.getConfiguration("nitpick");
-  const server = config.get("serverPath");
+  const slowServer = path.join(project.uri.fsPath, "../slow-nitpickd");
   await config.update("serverPath", "/missing/nitpickd", vscode.ConfigurationTarget.Global);
   await waitFor(() => !hasDiagnostic(), "the diagnostics of the stopped server to go");
-  await config.update("serverPath", server, vscode.ConfigurationTarget.Global);
+  await config.update("serverPath", slowServer, vscode.ConfigurationTarget.Global);
   await waitFor(hasDiagnostic, "diagnostics from the corrected server path");
+
+  // Names that come when the next word has begun are not taken for that one's.
+  const editor = await vscode.window.showTextDocument(document);
+  const lineEnd = document.lineAt(broken.place("int32:x").line).range.end;
+  editor.selection = new vscode.Selection(lineEnd, lineEnd);
+  await execute("type", { text: "\nraw" });
+  await execute("editor.action.triggerSuggest");
+  await execute("type", { text: " twi" });
+  await waitFor(async () => {
+    await execute("acceptSelectedSuggestion");
+    return /raw twice\n/.test(document.getText());
+  }, "the names that begin with `twi`");
+  await execute("workbench.action.files.revert");
 
   // Formatting a selection leaves the other lines alone, and touches nothing
   // but the space in its own.

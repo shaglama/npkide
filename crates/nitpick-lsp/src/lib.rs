@@ -5,11 +5,11 @@ mod names;
 mod quickfixes;
 pub mod workspace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CompletionOptions,
     FoldingRangeProviderCapability, InitializeParams, OneOf, Position, Range, RenameOptions,
@@ -37,6 +37,7 @@ use nitpick_proto::ports::{
     SyntaxEnginePort, WorkspaceManifestPort,
 };
 use nitpick_syntax::{lex, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::workspace::{file_uri_to_path, ClientSink, SharedWorkspace};
@@ -766,7 +767,79 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let _parsed: Result<InitializeParams, _> = serde_json::from_value(init_params);
+    answer_all(
+        &Inbox::new(connection),
+        &mut state,
+        &client,
+        compile_on_save,
+    )
+}
 
+/// What the client sends, read ahead of the answers: by the time a request has
+/// its turn, the client may have taken it back, as editors do with every
+/// question about a text that has been typed on in.
+struct Inbox {
+    connection: Connection,
+    taken_back: Arc<Mutex<HashSet<RequestId>>>,
+}
+
+impl Inbox {
+    fn new(from: &Connection) -> Self {
+        let (queue, receiver) = crossbeam_channel::unbounded();
+        let taken_back = Arc::new(Mutex::new(HashSet::new()));
+        let (incoming, noted) = (from.receiver.clone(), Arc::clone(&taken_back));
+        std::thread::spawn(move || {
+            for message in incoming {
+                match message {
+                    Message::Notification(cancel) if cancel.method == "$/cancelRequest" => {
+                        if let Ok(id) = RequestId::deserialize(&cancel.params["id"]) {
+                            noted
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(id);
+                        }
+                    }
+                    message => {
+                        if queue.send(message).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            connection: Connection {
+                sender: from.sender.clone(),
+                receiver,
+            },
+            taken_back,
+        }
+    }
+
+    /// Whether the client no longer wants the answer to this request, whose
+    /// turn it is.
+    fn is_taken_back(&self, id: &RequestId) -> bool {
+        let mut taken_back = self
+            .taken_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = taken_back.remove(id);
+        // With no message waiting, the others are about requests that were
+        // answered before their cancellation came.
+        if self.connection.receiver.is_empty() {
+            taken_back.clear();
+        }
+        found
+    }
+}
+
+fn answer_all(
+    inbox: &Inbox,
+    state: &mut LspState,
+    client: &ClientSink,
+    compile_on_save: bool,
+) -> Result<(), String> {
+    let connection = &inbox.connection;
     for msg in &connection.receiver {
         match msg {
             Message::Request(req) => {
@@ -776,7 +849,12 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
                 {
                     return Ok(());
                 }
-                let resp = handle_request_sync(&state, &req);
+                let resp = if inbox.is_taken_back(&req.id) {
+                    let code = ErrorCode::RequestCanceled as i32;
+                    Response::new_err(req.id, code, "the client took the request back".into())
+                } else {
+                    handle_request_sync(state, &req)
+                };
                 connection
                     .sender
                     .send(Message::Response(resp))
@@ -788,7 +866,7 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
                     state.folders.retain(|f| *f != removed);
                 }
                 for added in folder_list(&notif.params["event"]["added"]) {
-                    state.open_folder(added, &client)?;
+                    state.open_folder(added, client)?;
                 }
                 state.read_ahead();
             }
@@ -804,7 +882,7 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
                     method.as_str(),
                     "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose"
                 );
-                handle_notification(&mut state, notif);
+                handle_notification(state, notif);
                 let Some(uri) = uri else {
                     continue;
                 };
@@ -812,7 +890,7 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
                     let text = state.open.text(&document_path(&uri));
                     state
                         .workspace
-                        .document_changed(&client, &uri, text, version)?;
+                        .document_changed(client, &uri, text, version)?;
                 }
                 // The compiler reads the file as last opened or saved, with
                 // every other open document's unsaved text laid over the disk.
@@ -822,7 +900,7 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
                 );
                 if compiles && compile_on_save {
                     if let Some(root) = state.root_of(&document_path(&uri)) {
-                        state.workspace.compile_in_background(&client, &root, &uri);
+                        state.workspace.compile_in_background(client, &root, &uri);
                     }
                 }
             }
@@ -1557,6 +1635,58 @@ mod tests {
             .receiver
             .recv_timeout(wait)
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_request_taken_back_while_it_waits_is_not_worked_out() -> Result<(), String> {
+        let (server, client) = Connection::memory();
+        let send = |message: Message| client.sender.send(message).map_err(|e| e.to_string());
+        let ask = |id: RequestId| Request {
+            id,
+            method: "workspace/symbol".into(),
+            params: json!({"query": ""}),
+        };
+        let cancel = |id: Value| Notification::new("$/cancelRequest".into(), json!({"id": id}));
+        for id in 1..=3 {
+            send(ask(id.into()).into())?;
+        }
+        send(ask(String::from("four").into()).into())?;
+        send(ask(5.into()).into())?;
+        // The last one is about a request that was answered long ago.
+        for id in [json!(2), json!("four"), json!(0)] {
+            send(cancel(id).into())?;
+        }
+        let inbox = Inbox::new(&server);
+        let noted = || inbox.taken_back.lock().map_or(0, |ids| ids.len());
+        let begun = std::time::Instant::now();
+        while noted() < 3 {
+            if begun.elapsed().as_secs() > 60 {
+                return Err("the cancellations were not read".into());
+            }
+            std::thread::yield_now();
+        }
+
+        drop(client.sender);
+        let nobody = ClientSink::new(|_| Ok(()));
+        answer_all(&inbox, &mut LspState::default(), &nobody, false)?;
+        let answers: Vec<_> = client.receiver.try_iter().collect();
+        let answers = answers.iter().map(|message| match message {
+            Message::Response(r) => (r.id.to_string(), r.error.as_ref().map(|e| e.code)),
+            other => (format!("{other:?}"), None),
+        });
+        let taken_back = Some(-32800);
+        assert_eq!(
+            answers.collect::<Vec<_>>(),
+            [
+                ("1".into(), None),
+                ("2".into(), taken_back),
+                ("3".into(), None),
+                ("\"four\"".into(), taken_back),
+                ("5".into(), None),
+            ]
+        );
+        assert_eq!(noted(), 0, "cancellations pile up");
+        Ok(())
     }
 
     #[test]

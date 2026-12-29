@@ -206,6 +206,8 @@ try {
 
   await tab("Settings").click();
   await button("Re-run Doctor").click();
+  // Its message must not come between a later step and what that one says.
+  await status.filter({ hasText: "Refreshed toolchain doctor" }).waitFor();
   await button("formal-strict").click();
   await page.getByText("profile: formal-strict", { exact: true }).waitFor();
   await button("New").click();

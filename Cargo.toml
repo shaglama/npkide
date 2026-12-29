@@ -49,6 +49,7 @@ tower           = "0.5.1"
 rowan           = "0.15.15"
 lsp-types       = "0.97.0"
 lsp-server      = "0.7.7"
+crossbeam-channel = "0.5.15"
 
 # Content-addressed caching, cryptographic digests & embedded SQLite FTS5/WAL
 sha2            = "0.10.8"

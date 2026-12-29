@@ -223,6 +223,37 @@ describe("what can be written", () => {
     });
   });
 
+  it.each([
+    // The text by the time the answer is there, and whether it is of use.
+    ["(ra)", true],
+    ["(raw)", true],
+    ["(r)", true],
+    ["(raw thr)", false],
+    ["(raw.)", false],
+    ["", true],
+  ])("is about the word it was asked for: %j", async (later, useful) => {
+    const doc = documents.add("a.npk", "mod:a;\n(ra)", "1");
+    answers.completion = { range: range(2, 2, 4), incomplete: false, candidates: [] };
+    const ask = provider("registerCompletionItemProvider").provideCompletionItems;
+    const answer = ask(doc.model, new monaco.Position(2, 4), { triggerKind: 0 }, never);
+    doc.model.setValue(`mod:a;\n${later}`);
+    expect((await answer) !== null).toBe(useful);
+  });
+
+  it("is nothing when its line or its file is gone by then", async () => {
+    answers.completion = { range: range(2, 1, 3), incomplete: false, candidates: [] };
+    const ask = provider("registerCompletionItemProvider").provideCompletionItems;
+    const at = new monaco.Position(2, 3);
+    const doc = documents.add("a.npk", "mod:a;\nra", "1");
+    const shortened = ask(doc.model, at, { triggerKind: 0 }, never);
+    doc.model.setValue("mod:a;");
+    expect(await shortened).toBeNull();
+    doc.model.setValue("mod:a;\nra");
+    const closed = ask(doc.model, at, { triggerKind: 0 }, never);
+    documents.closeAll();
+    expect(await closed).toBeNull();
+  });
+
   it("is nothing when the daemon does not answer", async () => {
     const doc = documents.add("a.npk", "raw ", "1");
     const context = { triggerKind: 0 };

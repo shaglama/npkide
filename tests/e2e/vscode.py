@@ -13,6 +13,22 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from package_release import build_vsix, read_workspace_version
 
 
+# Runs nitpickd and is slow to pass on the names it offers, as the server is
+# when a large project has just been opened.
+SLOW_SERVER = """#!{python}
+import subprocess, sys, time
+server = subprocess.Popen([{binary!r}, *sys.argv[1:]], stdout=subprocess.PIPE)
+while head := server.stdout.readline():
+    while not head.endswith(b"\\r\\n\\r\\n"):
+        head += server.stdout.readline()
+    body = server.stdout.read(int(head.split(b"Content-Length: ")[1].split()[0]))
+    if b'"isIncomplete"' in body:
+        time.sleep(0.5)
+    sys.stdout.buffer.write(head + body)
+    sys.stdout.buffer.flush()
+"""
+
+
 def run() -> None:
     binary = Path(os.environ.get("NITPICKD_BIN", ROOT / "target/debug/nitpickd")).resolve(strict=True)
     code_bin = os.environ.get("CODE_BIN", "code")
@@ -43,6 +59,9 @@ def run() -> None:
             'mod:uses;\nuse "./half.npk".*;\n'
             "pub func:quarter = int32(int32:n) never fails { pass raw half(raw half(n)); };\n"
         )
+        slow_server = root / "slow-nitpickd"
+        slow_server.write_text(SLOW_SERVER.format(python=sys.executable, binary=str(binary)))
+        slow_server.chmod(0o755)
         window = root / "both.code-workspace"
         window.write_text(json.dumps({"folders": [{"path": "project"}, {"path": "other"}]}))
         vsix_path = build_vsix(version, root)
