@@ -8,7 +8,7 @@ Use a trusted project and client. An MCP client can read workspace files and req
 
 1. Start Anvil and open **Chat & Diffs**. Keep the daemon running.
 2. In the client's stdio server configuration, set the command to the absolute path of `bin/nitpick-mcp-stdio`. Pass `--workspace` and the absolute path of the same project as two arguments. To see the settings that apply to the project, run `bin/nitpickd --print-config --workspace /absolute/path/to/project`. It prints the profile's defaults, your user file and the project's `.nitpick/ide.toml`, merged.
-3. Start the client under the same user account and runtime environment as the daemon. Request `tools/list` and look for `nitpick.docs.lookup`. The bridge expects one JSON-RPC message per line and handles concurrent requests cleanly.
+3. Start the client under the same user account and runtime environment as the daemon. Request `tools/list` and look for `nitpick.docs.lookup`. The bridge expects one JSON-RPC message per line. It speaks the protocol versions 2026-07-28, 2025-11-25 and 2025-06-18, and answers `initialize` with 2025-11-25 when the client asks for another. A compile, a proof or a question to the person can take minutes, so the bridge runs those beside the client's other requests, which are answered in their order. `notifications/cancelled` drops a request and stops its work.
 
 **Settings** shows which MCP transports were enabled at startup. Restart Anvil after changing `[mcp_server]`. Use `transport = "uds_only"` to disable MCP over HTTP and keep the bridge working. Use `enabled = false` to run the editor without MCP. A workspace cannot loosen these user settings.
 
@@ -22,19 +22,21 @@ For a quick check without a client, run the following from the extracted Linux a
 JSON
 ```
 
-Expect an initialization reply and a documentation result. The bridge finds the daemon through a session file in the runtime directory (`$XDG_RUNTIME_DIR/nitpick`, or `nitpick-<uid>` in the temporary directory), which only you can write. If discovery fails, check that the daemon is running for the same workspace path and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. The workspace's own `.nitpick/mcp-endpoint.json` is a copy for you to look at; the bridge does not go by it, so a file of that name that arrives with a checkout cannot decide where your token is sent. Restart the bridge after restarting the daemon. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so check for a stale session if a daemon was interrupted. Keep session files and tokens private.
+Expect an initialization reply and a documentation result. The bridge finds the daemon through a session file in the runtime directory (`$XDG_RUNTIME_DIR/nitpick`, or `nitpick-<uid>` in the temporary directory), which only you can write. If discovery fails, check that the daemon is running for the same workspace path and that both processes share `XDG_RUNTIME_DIR` or the same temporary directory. The workspace's own `.nitpick/mcp-endpoint.json` is a copy for you to look at; the bridge does not go by it, so a file of that name that arrives with a checkout cannot decide where your token is sent. While the daemon is down, each request is answered with an error that says so, and once it runs again the bridge reads the new session and goes on; there is no need to restart the bridge or the client. The daemon removes its endpoint and token files when it is stopped with Ctrl+C or a terminate signal, so check for a stale session if a daemon was interrupted. Keep session files and tokens private.
 
 ## Tools (16)
+
+Every result is an object, in `structuredContent` and as text.
 
 | Tool | Arguments and behavior |
 | --- | --- |
 | `ide.workbench.get_context` | No arguments. Returns the file, line and selection the person has in front of them in Anvil, plus the open tabs and panes. Anvil reports this every few seconds. |
 | `ide.workbench.read_buffer` | Supply `relPath`, such as `lesson_01.npk`. Add `startLine` and `endLine` to read part of a long file. `content` is the text exactly as stored, `numberedContent` is the same text with line numbers, `lineEnding` is `lf`, `crlf`, `mixed` or `none`, and `finalNewline` says whether the file ends with one. Keep the file's line endings in a diff. Quote the returned `sha256` when proposing changes. Save browser drafts first. |
 | `ide.workbench.open_location` | Supply `relPath` and optionally `line` and `col`. Anvil opens the file and moves the cursor there. |
-| `ide.pane.get_snapshot` | Supply `pane`: `diagnostics`, `failsafe`, `borrows`, `limits`, `z3` or `diffopt`. Returns what that pane showed after its last run. |
+| `ide.pane.get_snapshot` | Supply `pane`: `diagnostics`, `failsafe`, `borrows`, `limits`, `z3`, `diffopt` or `trap`. Returns what that pane showed after its last run. `diffopt` is the comparison of the -O0 and -O2 builds, and `trap` the last program the person traced: its error, the lines the error went through and the call chain. |
 | `nitpick.graph.failsafe` | Supply `entryRelPath` to inspect the entry point with `npkc`. |
 | `nitpick.verify.z3` | Supply `entryRelPath` to check the compiler's proof obligations with Z3. |
-| `nitpick.graph.borrows` | Supply `relPath` and `fnName` (`main` if omitted) to see the borrows, moves and unpaired allocations in one function. Read from the source text, not from the compiler's borrow check. |
+| `nitpick.graph.borrows` | Supply `relPath` and `fnName` (`main` if omitted) to see the borrows, moves and unpaired allocations in one function. Read from the source text, not from the compiler's borrow check. For a function that the file does not have, the error lists the ones it has. |
 | `nitpick.limits.evaluate` | Supply `relPath` to list the file's `Rules` with the integer range each allows, and the loops and `limit` fields that need attention. Read from the source text. |
 | `nitpick.build.run_gated` | Set `action` to `check`, `fmt_check` or `verify`. Set `entryRelPath` if the entry file differs from `src/main.npk`. |
 | `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to `default`. Pass it explicitly for other threads, even if they are selected in the UI. |
@@ -43,7 +45,7 @@ Expect an initialization reply and a documentation result. The bridge finds the 
 | `ide.chat.await_user_reply` | Ask using `promptMarkdown` and optional `quickChoices` or pass `requestState` to resume. |
 | `ide.chat.propose_diff` | Supply `title`, `rationaleMarkdown` and `hunks`. Each file needs one entry with `relPath`, `expectedBaseSha256` and `unifiedDiff`. |
 | `ide.workbench.get_diff_status` | Supply the returned `proposalId` to check the decision. |
-| `nitpick.docs.lookup` | Supply `query`, or `errorCode` for one diagnostic. Each result is the start of a section and carries a `sectionId`. Pass `sectionId` to read that section whole, with its subsections. |
+| `nitpick.docs.lookup` | Supply `query`: a keyword, an operator such as `?!`, a few words or a decision such as `D-179`. The matches are in `results`. Each is the start of a section and carries a `sectionId`; pass that to read the section whole, with its subsections. Supply `errorCode` for one diagnostic, in full or as `REACH-002`. When the reference has no section about it, the answer is `"found": false`. |
 
 ## Resources (6) & Prompts (5)
 

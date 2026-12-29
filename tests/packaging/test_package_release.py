@@ -153,11 +153,13 @@ class ReadmeVersion(unittest.TestCase):
         "Open 127.0.0.1:4317. Z3 4.8.12 is older; use VS Code 1.90 or later.\n"
     )
 
-    def problems(self, readme: str) -> list[str]:
+    def problems(self, readme: str, unreleased: str | None = None) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "meta").mkdir()
             (root / "meta" / "1.2.3.md").write_text("notes\n", encoding="utf-8")
+            if unreleased is not None:
+                (root / "meta" / "unreleased.md").write_text(unreleased, encoding="utf-8")
             (root / "README.md").write_text(readme, encoding="utf-8")
             with mock.patch.object(package_release, "REPO_ROOT", root):
                 try:
@@ -185,6 +187,13 @@ class ReadmeVersion(unittest.TestCase):
                 found = self.problems(self.README.replace(current, stale))
                 self.assertEqual(len(found), 1, found)
                 self.assertIn("1.2.2", found[0])
+
+    def test_a_link_to_notes_that_a_release_took_in_is_reported(self) -> None:
+        link = "Since then: [notes](meta/unreleased.md).\n"
+        found = self.problems(self.README + link)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("meta/unreleased.md", found[0])
+        self.assertEqual(self.problems(self.README + link, unreleased="more\n"), [])
 
 
 class ShippedScripts(unittest.TestCase):

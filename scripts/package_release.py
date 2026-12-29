@@ -122,6 +122,9 @@ def check_version_consistency(version: str) -> None:
     if tagged and tagged != {version}:
         problems.append(f"README.md tag links point at {sorted(tagged)}, not {version}")
     problems.extend(stale_readme_mentions(readme, version))
+    unreleased = "meta/unreleased.md"
+    if unreleased in readme and not (REPO_ROOT / unreleased).is_file():
+        problems.append(f"README.md links to {unreleased}, whose notes are in meta/{version}.md now")
     if not (REPO_ROOT / "meta" / f"{version}.md").is_file():
         problems.append(f"meta/{version}.md (this release's notes) is missing")
     if problems:

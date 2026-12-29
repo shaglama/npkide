@@ -72,7 +72,8 @@ try {
   await assert.rejects(readFile(join(root, "scratch.npk")), { code: "ENOENT" });
 
   // A declined trace does not start a native run. With LLDB installed,
-  // confirm the first trap and jump to the caller's declaration.
+  // confirm the first trap, go to the line that raised its error and from
+  // there to the caller's declaration.
   page.once("dialog", (d) => d.dismiss());
   await button("Trace first trap").click();
   assert.ok(await button("Trace first trap").isEnabled());
@@ -84,6 +85,9 @@ try {
     page.once("dialog", (d) => d.accept());
     await button("Trace first trap").click();
     await button("trapdemo.third:3").waitFor({ timeout: 30000 });
+    await page.getByText("Trapped with DivByZero", { exact: false }).waitFor();
+    await button("trapdemo.npk:4").click();
+    await page.getByText("Ln 4, Col 1", { exact: true }).waitFor();
     await button("trapdemo.second:7").click();
     await page.getByText("Ln 7, Col 1", { exact: true }).waitFor();
   } else skipped("the trace of a trap (no LLDB, LLVM or npkrt.o)");

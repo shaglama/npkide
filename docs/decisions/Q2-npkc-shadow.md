@@ -1,6 +1,6 @@
 # Q2 — `npkc` Shadow-Dir Latency & Wire Format Spike (`WP-05`)
 
-> Historical measurements and proposals. [Section 4](#4-analysis-and-verification-in-008) describes the 0.0.8 implementation.
+> Historical measurements and proposals. [Section 4](#4-analysis-and-verification) describes what the daemon does today.
 
 - **Date**: 2026-12-20
 - **Compiler Binary**: `../nitpick/build/npkc` (unmodified, run strictly in temporary `/tmp/npk-*-spike-*` directories with automatic cleanup).
@@ -97,10 +97,28 @@ Files emitted: `index.txt`, `rows.txt`, and `NNNN.smt2` (`0001.smt2`, `0002.smt2
 2. **Large-project guardrails**: default subprocess timeout `30 s` for Tier-2 (configurable) and `120 s` for Tier-3/self-hosted builds, with `$/cancelRequest` process-group kill.
 3. **Zero working-tree mutation**: copy/symlink project sources into a temp shadow directory and overlay unsaved buffers before spawning `npkc`; verified `../nitpick` and `../nitpick-docs` remain untouched.
 
-## 4. Analysis and verification in 0.0.8
+## 4. Analysis and verification
 
-**Analyze** and **Verify Z3** are explicit actions. Anvil sends the active `content` and a `moduleDrafts` map of workspace-relative Nitpick paths to text. The daemon validates paths and overlays these files only in the temporary workspace for the request. The active entry wins. The combined JSON body limit for this route is 16 MiB. A failed compile preserves diagnostics and any usable reachability. Coverage stays unavailable if the compiler stopped before reporting reachable errors.
+**Analyze** and **Verify Z3** are explicit actions. Anvil sends the active `content` and a `moduleDrafts` map of workspace-relative Nitpick paths to text. The active entry wins, then a draft, then a buffer that an MCP client holds, then the file on disk. The daemon validates the paths. The combined JSON body limit for this route is 16 MiB.
 
-After a successful compile the daemon requires valid `reach.txt` and nonempty `refs.txt`. For verification it matches five-column `index.txt` entries to twelve-column `rows.txt` records, each script's obligation site comments and the actual count of `check-sat` commands. A missing site, malformed hash or mismatched identity fails the analysis. Checker (`c`) and unencoded (`0`) rows consume no solver results. The mixed verification fixture exercises 68 rows, including three of each kind.
+### What the compiler reads
 
-A workbench client can POST `/api/workbench/analyze` with `runObligations: true` and `proofTier: 1` or `2`. Once compilation finishes it receives `proofJobId` and initial `proofStatus`. Use GET on `/api/workbench/proof/{id}` to follow the job or DELETE to cancel it. Only the solver phase can be cancelled this way. Two jobs may run concurrently, and verdicts are persisted across restarts in `z3_cache.sqlite3` (keyed by tier and query hash). Since 0.1.0 that file is in the user's state folder, `$XDG_STATE_HOME/nitpick-ide/`, and one that a project ships is never read; 0.0.8 kept it in the project's `.nitpick/state/`. For `open` (`sat`) rows in batch verification, the daemon runs a targeted `(get-model)` query to extract concrete counterexample bindings and exposes `/api/workbench/proof/repro` to synthesize an `npkc`-compilable Nitpick reproducer harness. The stdio LSP server bounds concurrent background `npkc` checks with a 2-slot `CompilePermitPool`. Omitting `proofTier` keeps the synchronous response. MCP verification also waits for results.
+The compiler runs on a private copy, which is removed when the run ends. Nothing is written into the project. The copy holds the files the entry reaches through `use "…"` and `mod:name;`, each at its own path below a folder that stands in for `/`, and no others. So an import that leaves the workspace works as it does on the command line, a second folder with the same names cannot interfere, and a large checkout costs nothing. An import written as an absolute path is read in place. Diagnostics come back under the name the editor knows the file by, with columns in UTF-16 units.
+
+A run ends after `NITPICK_NPKC_TIMEOUT_SECS` (120 by default), and as soon as nobody waits for it: when the request goes away, when the daemon or the language server stops, and when a newer save replaces it. The compiler's own subprocesses end with it. The stdio language server runs at most two compilers at once.
+
+A failed compile preserves diagnostics and any usable reachability. Coverage stays unavailable if the compiler stopped before reporting reachable errors. After a successful compile the daemon requires valid `reach.txt` and nonempty `refs.txt`. For verification it matches five-column `index.txt` entries to twelve-column `rows.txt` records, each script's obligation site comments and the actual count of `check-sat` commands. A missing site, malformed hash or mismatched identity fails the analysis. Checker (`c`) and unencoded (`0`) rows consume no solver results. The rows the compiler derives for the depth of recursion (`d`) get their verdict from the rows they rest on. The mixed verification fixture exercises 68 rows, including three of each kind.
+
+### How the checks are solved
+
+Each function has one script with all its checks, which Z3 reads as the compiler wrote it. The scripts do not depend on each other and run side by side, on half of the machine's threads and at most eight (`NITPICK_Z3_JOBS`), the ones with the most checks first.
+
+The two limits of a tier hold for each check: `rlimit` counts Z3's steps, and `timeout_ms` the time the solver works on the check. On Linux the time it waits for a processor does not count, up to four times the limit, so that a busy machine does not change the verdicts. When a check runs out of time, the ones behind it are asked again in a new run. After ten such checks in one script the rest are left as over budget.
+
+A check that is over its budget is tried in the compiler's second form, where it wrote one (`index.t2.txt`). That form can only show that a check holds. For each open check a second run finds a counterexample, in shares that free solvers take on. `/api/workbench/proof/repro` writes a program that declares its values.
+
+A script that Z3 got through is remembered with all its verdicts, "unknown" included, under the text, the tier, the limit and the solver's own identity. The cache is `z3_cache.sqlite3` in the user's state folder, `$XDG_STATE_HOME/nitpick-ide/`, and keeps the last 50,000 scripts. One that a project ships is never read; 0.0.8 kept it in the project's `.nitpick/state/`.
+
+### The interface
+
+A workbench client can POST `/api/workbench/analyze` with `runObligations: true` and `proofTier: 1` or `2`. Once compilation finishes it receives `proofJobId` and the initial `proofStatus`. GET on `/api/workbench/proof/{id}` answers with all rows, and with `?since=N` only with those that changed after revision `N`, the new `revision` and the totals. DELETE cancels the job and ends its solvers. Two jobs run at once and the last sixteen can be asked about. Omitting `proofTier` keeps the synchronous response. MCP verification also waits for results.
