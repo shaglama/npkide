@@ -139,6 +139,10 @@ pub enum Role {
     /// A name on its own in a type, the size of an array included. It never
     /// means a local or a parameter.
     Type,
+    /// The struct in front of the braces of `Point{ x: 1i32 }` or of the
+    /// pattern `(Point { x })`. It is one of the module's, whatever the
+    /// function around it calls by the same name.
+    Struct,
     /// After a dot: a field, a method, a variant or a module's name.
     Member,
     /// `x` in `Point{ x: 1i32 }` or in the pattern `(Point { x })`; the token
@@ -434,6 +438,21 @@ impl FileNames {
             .map(|found| i + found)
     }
 
+    /// The scope in which a name on its own is looked for first.
+    pub(crate) fn looked_up_from(&self, used: &Use) -> usize {
+        match used.role {
+            Role::Struct => self.module_of(used.scope),
+            _ => used.scope,
+        }
+    }
+
+    /// The use whose name is the token `token`.
+    pub(crate) fn use_of_token(&self, token: usize) -> Option<&Use> {
+        let start = self.token_start(token);
+        let i = self.uses.partition_point(|u| u.span.start < start);
+        self.uses.get(i).filter(|u| u.token == token)
+    }
+
     /// Whether a declaration stands directly in the body of a macro, and so
     /// becomes one of the module, struct or `impl` that uses the macro.
     pub(crate) fn is_emitted(&self, decl: usize) -> bool {
@@ -442,6 +461,39 @@ impl FileNames {
             .and_then(|d| self.scopes.get(d.scope)?.parent)
             .and_then(|body| self.scopes.get(body)?.owner)
             .is_some_and(|owner| self.decls[owner].kind == DeclKind::Macro)
+    }
+
+    /// The macro that a use of one means. It is known in its own module only.
+    pub(crate) fn macro_of(&self, used: &Use) -> Option<usize> {
+        if used.role != Role::Macro {
+            return None;
+        }
+        let module = self.module_of(used.scope);
+        self.named(self.text(&used.span))
+            .iter()
+            .copied()
+            .find(|&i| {
+                let decl = &self.decls[i];
+                decl.kind == DeclKind::Macro && self.module_of(decl.scope) == module
+            })
+    }
+
+    /// The parameter `name` of the macro that writes the module `scope`. What
+    /// the macro is given takes its place in there too.
+    pub(crate) fn given(&self, scope: usize, name: &str) -> Option<usize> {
+        let around = |&i: &usize| self.scopes[i].parent;
+        let of_macro = std::iter::successors(around(&scope), around).find(|&i| {
+            let owner = self.scopes[i].owner;
+            owner.is_some_and(|o| self.decls[o].kind == DeclKind::Macro)
+        })?;
+        let mut named = self.named(name).iter().copied();
+        named.find(|&i| self.decls[i].scope == of_macro)
+    }
+
+    /// The scope of what a macro writes.
+    pub(crate) fn body_of_macro(&self, decl: usize) -> Option<usize> {
+        let inner = self.scopes.iter().position(|s| s.owner == Some(decl))?;
+        self.scopes.iter().position(|s| s.parent == Some(inner))
     }
 
     /// The declaration whose name is written at `offset`.
@@ -529,6 +581,12 @@ struct Reader<'a> {
 const MODIFIERS: &[&str] = &[
     "pub", "prot", "hidden", "sealed", "async", "inline", "noinline", "pure", "comptime", "thread",
     "opaque", "nodrop", "fixed",
+];
+
+/// Words that start a declaration, and so make a macro's body one of them.
+const DECLARING: &[&str] = &[
+    "pub", "func", "struct", "enum", "trait", "impl", "macro", "Rules", "assoc", "extern",
+    "opaque", "error", "unit", "use",
 ];
 
 /// Words after a function's parameters or a loop's head, up to its body.
@@ -1079,11 +1137,28 @@ impl<'a> Reader<'a> {
             self.after_list(close);
             header = self.end(self.at);
         }
-        self.block();
+        let holds = self.declares(self.at);
+        self.braced(if holds { Self::item } else { Self::statement });
         self.skip(SyntaxKind::Semi);
         self.close_scope();
         self.scope = outer;
         self.finish(decl, Some(header));
+    }
+
+    /// Whether a macro's body, which starts at `open`, is made of declarations:
+    /// it is when a word that starts one stands between its own braces.
+    fn declares(&self, open: usize) -> bool {
+        let mut depth = 0usize;
+        for t in self.tokens.get(open..).unwrap_or_default() {
+            match t.kind {
+                SyntaxKind::LBrace => depth += 1,
+                SyntaxKind::RBrace if depth <= 1 => return false,
+                SyntaxKind::RBrace => depth -= 1,
+                SyntaxKind::Keyword if depth == 1 && DECLARING.contains(&t.text) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn function(&mut self, from: usize, is_pub: bool) {
@@ -1129,6 +1204,8 @@ impl<'a> Reader<'a> {
                     let name = after + 1 + usize::from(self.is(after + 1, SyntaxKind::DiscardOp));
                     if name < end && self.get(name).is_some_and(|t| is_word(t.kind)) {
                         let decl = self.declare(name, DeclKind::Parameter, first, false);
+                        // The rule of an earlier parameter does not know it.
+                        self.out.decls[decl].visible_from = self.start(first);
                         self.out.decls[decl].ty = Some(ty);
                         self.out.decls[decl].header.end = self.end(end);
                     }
@@ -1259,6 +1336,11 @@ impl<'a> Reader<'a> {
 
     /// Reads `{ … }` as statements in a scope of their own.
     fn block(&mut self) {
+        self.braced(Self::statement);
+    }
+
+    /// Reads what stands in `{ … }` with `each`, in a scope of its own.
+    fn braced(&mut self, each: fn(&mut Self)) {
         if !self.is(self.at, SyntaxKind::LBrace) {
             return;
         }
@@ -1272,7 +1354,7 @@ impl<'a> Reader<'a> {
         self.at += 1;
         while self.at < self.tokens.len() && !self.is(self.at, SyntaxKind::RBrace) {
             let before = self.at;
-            self.statement();
+            each(self);
             if self.at == before {
                 self.at += 1;
             }
@@ -1495,6 +1577,9 @@ impl<'a> Reader<'a> {
             }
             i += 1;
             let fields = self.is(i, SyntaxKind::LBrace);
+            if fields {
+                self.names_struct(i - 1);
+            }
             if fields || self.is(i, SyntaxKind::LParen) {
                 let end = matching(self.tokens, i, close).unwrap_or(close);
                 let mut place = 0;
@@ -1502,6 +1587,7 @@ impl<'a> Reader<'a> {
                     place += usize::from(self.is(j, SyntaxKind::Comma));
                     if self.is_name(j) && self.get(j).is_some_and(|t| t.text != "_") {
                         let decl = self.declare(j, DeclKind::Local, j, false);
+                        self.out.decls[decl].visible_from = self.end(close);
                         self.out.decls[decl].binding = Some(if fields {
                             Binding::Field(i - 1)
                         } else {
@@ -1581,6 +1667,15 @@ impl<'a> Reader<'a> {
                 }
                 SyntaxKind::LBrace => self.braces(),
                 SyntaxKind::Keyword if t.text == "pick" => self.pick(),
+                // `5.0dim256<Meters>`
+                SyntaxKind::IntLit | SyntaxKind::FloatLit
+                    if t.text.ends_with("dim256")
+                        && self.is(self.at + 1, SyntaxKind::LAngle)
+                        && self.is_name(self.at + 2) =>
+                {
+                    self.name_as(self.at + 2, Role::Type);
+                    self.at += 3;
+                }
                 SyntaxKind::CastWide | SyntaxKind::CastUnchecked => {
                     if let Some((ty, after)) = type_at(self.tokens, self.at + 1, self.tokens.len())
                     {
@@ -1621,6 +1716,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The name just noted at `token` has the braces of a struct behind it.
+    /// `shapes.Point{ … }` is found through its dot.
+    fn names_struct(&mut self, token: usize) {
+        let noted = self.out.uses.last_mut().filter(|u| u.token == token);
+        if let Some(used) = noted {
+            if matches!(used.role, Role::Plain | Role::Pattern(_)) {
+                used.role = Role::Struct;
+            }
+        }
+    }
+
     /// `Point{ x: 1i32, y: 2i32 }`, or braces that hold something else.
     fn braces(&mut self) {
         let before = self.at.checked_sub(1).and_then(|i| self.get(i));
@@ -1628,6 +1734,9 @@ impl<'a> Reader<'a> {
             t.kind == SyntaxKind::Ident || (t.kind == SyntaxKind::Keyword && t.text == "Result")
         });
         let owner = self.at.saturating_sub(1);
+        if self.is_name(self.at + 1) && self.is(self.at + 2, SyntaxKind::Colon) {
+            self.names_struct(owner);
+        }
         self.at += 1;
         while let Some(t) = self.get(self.at) {
             if t.kind == SyntaxKind::RBrace {

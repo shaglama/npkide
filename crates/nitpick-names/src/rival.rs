@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::file::{is_method, DeclKind, FileNames, Taken};
-use crate::project::{is_extern, module_name, ModuleAt, Project, Target};
+use crate::file::{is_method, DeclKind, FileNames, Role, ScopeKind, Taken};
+use crate::project::{is_extern, module_name, Head, ModuleAt, Project, Target};
 
 /// A declaration a module knows, and whether a `.*` brought it.
 type Known = (Target, bool);
@@ -26,9 +26,10 @@ impl Project<'_> {
         if decl.kind == DeclKind::Label {
             return None;
         }
+        let around = scopes_around(&file, decl.scope);
         let beside = file.named(&decl.name).iter().find(|&&i| {
             let other = &file.decls[i];
-            other.scope == decl.scope
+            around.contains(&other.scope)
                 && shares_names(other.kind)
                 && !alike.contains(&Target::new(&target.path, i))
         });
@@ -72,6 +73,25 @@ impl Project<'_> {
                     && called(other) == called(target)
                     && self.meet(files, target, other)
             })
+    }
+
+    /// Every member of this name that a type has in the program of `from`,
+    /// also those that another one hides or that a macro writes.
+    fn members_named(&self, from: &Path, of: &Head, name: &str) -> Vec<Target> {
+        let mut found = Vec::new();
+        for holder in self.holders(from, of) {
+            let Some(file) = self.file(&holder.path) else {
+                continue;
+            };
+            let body = file.scopes.iter().position(|scope| {
+                scope.kind == ScopeKind::Members && scope.owner == Some(holder.decl)
+            });
+            let filled = body.map_or_else(BTreeSet::new, |body| filled_by(&file, body));
+            let named = file.named(name).iter();
+            let own = named.filter(|&&i| filled.contains(&file.decls[i].scope));
+            found.extend(own.map(|&i| Target::new(&holder.path, i)));
+        }
+        found
     }
 
     /// Whether one program holds the files of both.
@@ -145,8 +165,8 @@ impl Project<'_> {
         let Some(file) = self.file(&module.path) else {
             return Vec::new();
         };
-        let own = declared_in(&file, module, name).map(|t| (t, false));
-        let mut found: Vec<Known> = own.collect();
+        let own = declared_in(&file, module, name).into_iter();
+        let mut found: Vec<Known> = own.map(|t| (t, false)).collect();
         for import in file.imports.iter().filter(|i| i.scope == module.scope) {
             let mut from = Vec::new();
             self.passed_by(module, &file, import, name, &mut BTreeSet::new(), &mut from);
@@ -182,7 +202,8 @@ impl Project<'_> {
             return;
         };
         let only_pub = import.taken == Taken::All && from.path != module.path;
-        found.extend(declared_in(&file, &from, name).filter(|t| {
+        let own = declared_in(&file, &from, name).into_iter();
+        found.extend(own.filter(|t| {
             let decl = &file.decls[t.decl];
             decl.is_pub || !only_pub || is_extern(&file, decl.parent)
         }));
@@ -226,16 +247,67 @@ impl Project<'_> {
     }
 }
 
-/// The declarations of a module itself.
-fn declared_in<'a>(
-    file: &'a FileNames,
-    module: &'a ModuleAt,
-    name: &str,
-) -> impl Iterator<Item = Target> + 'a {
-    let own: Vec<usize> = file.named(name).to_vec();
-    own.into_iter()
-        .filter(|&i| file.decls[i].scope == module.scope && in_a_module(file, i))
-        .map(|i| Target::new(&module.path, i))
+/// The declarations of a module itself, with those that a macro writes there.
+fn declared_in(file: &FileNames, module: &ModuleAt, name: &str) -> Vec<Target> {
+    let mut own = file.named(name).to_vec();
+    own.retain(|&i| in_a_module(file, i));
+    if own.iter().any(|&i| file.is_emitted(i)) {
+        let filled = filled_by(file, module.scope);
+        own.retain(|&i| filled.contains(&file.decls[i].scope));
+    } else {
+        own.retain(|&i| file.decls[i].scope == module.scope);
+    }
+    let own = own.into_iter();
+    own.map(|i| Target::new(&module.path, i)).collect()
+}
+
+/// The scopes with whose declarations those of `scope` stand together once the
+/// macros are written out. One that is used between declarations puts its own
+/// among them.
+fn scopes_around(file: &FileNames, scope: usize) -> BTreeSet<usize> {
+    let mut around = BTreeSet::from([scope]);
+    let mut seen = around.clone();
+    let mut open = vec![scope];
+    while let Some(at) = open.pop() {
+        let of_macro = file.scopes[at]
+            .parent
+            .and_then(|outer| file.scopes[outer].owner)
+            .filter(|&owner| file.decls[owner].kind == DeclKind::Macro);
+        match of_macro {
+            Some(of_macro) => {
+                let uses = file.uses.iter().filter(|used| used.role == Role::Macro);
+                for used in uses.filter(|used| file.macro_of(used) == Some(of_macro)) {
+                    if seen.insert(used.scope) {
+                        open.push(used.scope);
+                    }
+                }
+            }
+            // What a macro declares among statements is known to itself only.
+            None if matches!(file.scopes[at].kind, ScopeKind::Module | ScopeKind::Members) => {
+                around.extend(filled_by(file, at));
+            }
+            None => {}
+        }
+    }
+    around
+}
+
+/// `scope`, and the bodies of the macros that are used in it, or in one of
+/// those bodies.
+fn filled_by(file: &FileNames, scope: usize) -> BTreeSet<usize> {
+    let mut found = BTreeSet::from([scope]);
+    let mut open = vec![scope];
+    while let Some(at) = open.pop() {
+        let uses = file.uses.iter().filter(|used| used.scope == at);
+        for of_macro in uses.filter_map(|used| file.macro_of(used)) {
+            if let Some(body) = file.body_of_macro(of_macro) {
+                if found.insert(body) {
+                    open.push(body);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Whether a declaration's name is one of its module's.

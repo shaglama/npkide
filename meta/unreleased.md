@@ -117,5 +117,5 @@ Old and new on the same machine, which was busy with other work at the time.
 - `npkfmt --check` goes through that repository in 1.5 s with eight threads.
 - For 56 files of 8 projects, Anvil's compile gave the diagnostics that plain `npkc` gives.
 - All names of 2,355 programs from the compiler's repository were renamed, and each program was compiled again. The generated code was the same, but for 6 programs in which the compiler makes constants from the names themselves.
-- Of 683 renames to a name that the program already uses, 282 were accepted, and the program stayed the same each time. Of the 401 that were refused, 394 would have broken or changed it.
+- Of 1,197 renames to a name that the program already uses, 503 were accepted, and the program stayed the same each time. Each of the 694 that were refused would have broken or changed it.
 - Of 9,205 files in 12 projects, the formatter leaves 8,566 as they are, 94 more than before. It lost no token and no comment, and refused none.
