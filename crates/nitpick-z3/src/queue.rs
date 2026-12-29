@@ -11,10 +11,30 @@ use nitpick_proto::domain::{ProofProgress, ProofScript, ProofScripts};
 
 const MAX_JOBS: usize = 16;
 
+/// A job goes on this long without a question about it. The page asks several
+/// times a second, and once a minute from a tab that has long been hidden.
+const PATIENCE: Duration = Duration::from_secs(180);
+
 struct Job {
     id: String,
     result: Arc<Mutex<Result<Table, String>>>,
+    /// When someone last asked about it.
+    asked: Arc<Mutex<Instant>>,
     task: AbortHandle,
+}
+
+/// Returns once nobody has asked for that long.
+async fn forgotten(asked: &Mutex<Instant>, patience: Duration) {
+    loop {
+        let since = asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed();
+        if since >= patience {
+            return;
+        }
+        tokio::time::sleep(patience - since).await;
+    }
 }
 
 /// A job's rows, each with the revision of the table that last changed it.
@@ -44,6 +64,7 @@ pub(super) struct Jobs {
     next: AtomicU64,
     slots: Semaphore,
     entries: Mutex<VecDeque<Job>>,
+    patience: Duration,
 }
 
 impl Default for Jobs {
@@ -52,6 +73,7 @@ impl Default for Jobs {
             next: AtomicU64::new(1),
             slots: Semaphore::new(2),
             entries: Mutex::default(),
+            patience: PATIENCE,
         }
     }
 }
@@ -73,6 +95,7 @@ impl Jobs {
             .iter()
             .find(|j| j.id == id)
             .ok_or_else(|| error("unknown or expired proof job"))?;
+        *job.asked.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         // Read before the table: a job that ends in between has settled it.
         let ended = job.task.is_finished();
         let result = job
@@ -141,29 +164,44 @@ impl Z3VerifierService {
                 .collect(),
         ))));
         let output = Arc::clone(&result);
+        let asked = Arc::new(Mutex::new(Instant::now()));
+        let last_asked = Arc::clone(&asked);
         let worker = self.clone();
         let task = tokio::spawn(async move {
-            let Ok(_slot) = worker.jobs.slots.acquire().await else {
-                return;
-            };
-            let effort = Effort {
-                tier,
-                rlimit,
-                timeout_ms,
-            };
-            let run = worker
-                .run_batches(&rows, scripts, effort, |news| {
-                    if let Ok(mut lock) = output.lock() {
-                        if let Ok(table) = lock.as_mut() {
-                            table.revision += 1;
-                            for (index, update) in news {
-                                update.apply(&mut table.rows[index]);
-                                table.changed_in[index] = table.revision;
+            let work = async {
+                let _slot = worker
+                    .jobs
+                    .slots
+                    .acquire()
+                    .await
+                    .map_err(|_| error("proof queue unavailable"))?;
+                let effort = Effort {
+                    tier,
+                    rlimit,
+                    timeout_ms,
+                };
+                worker
+                    .run_batches(&rows, scripts, effort, |news| {
+                        if let Ok(mut lock) = output.lock() {
+                            if let Ok(table) = lock.as_mut() {
+                                table.revision += 1;
+                                for (index, update) in news {
+                                    update.apply(&mut table.rows[index]);
+                                    table.changed_in[index] = table.revision;
+                                }
                             }
                         }
-                    }
-                })
-                .await;
+                    })
+                    .await
+            };
+            // A page that was closed does not say so. Dropping the work ends
+            // its solvers.
+            let run = tokio::select! {
+                run = work => run,
+                () = forgotten(&last_asked, worker.jobs.patience) => {
+                    Err(error("stopped, since nobody asked about this proof any more"))
+                }
+            };
             if let Err(e) = run {
                 if let Ok(mut lock) = output.lock() {
                     *lock = Err(e.to_string());
@@ -173,6 +211,7 @@ impl Z3VerifierService {
         entries.push_back(Job {
             id: id.clone(),
             result,
+            asked,
             task: task.abort_handle(),
         });
         Ok(id)
@@ -403,6 +442,57 @@ mod tests {
             }
         })
         .await?;
+        Ok(())
+    }
+
+    /// The page that wanted to know is gone, and never said so.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_that_nobody_asks_about_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fake = dir.path().join("solver");
+        nitpick_testkit::write_script(&fake, "#!/bin/sh\ntouch \"${0%/*}/$$\"\nexec sleep 30\n")?;
+        let running = || -> std::io::Result<usize> {
+            Ok(std::fs::read_dir(dir.path())?
+                .flatten()
+                .filter(|e| Path::new("/proc").join(e.file_name()).exists())
+                .count())
+        };
+        let mut svc = Z3VerifierService::in_memory()?;
+        svc.z3_path = Some(fake);
+        let patience = Duration::from_millis(400);
+        svc.jobs = Arc::new(Jobs {
+            patience,
+            ..Jobs::default()
+        });
+        let script = ProofScript {
+            text: "(check-sat)".into(),
+            twin: None,
+        };
+        let id = svc.enqueue_batches(
+            vec![row("")],
+            BTreeMap::from([("0001".into(), script)]),
+            1,
+            1000,
+            30_000,
+        )?;
+        // As long as someone does, it goes on.
+        for _ in 0..12 {
+            tokio::time::sleep(patience / 4).await;
+            svc.progress(&id, 0)?;
+        }
+        assert_eq!(running()?, 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running().is_ok_and(|n| n > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let gone = svc.progress(&id, 0).map(|_| ()).map_err(|e| e.to_string());
+        assert!(
+            gone.as_ref().is_err_and(|e| e.contains("nobody asked")),
+            "{gone:?}"
+        );
         Ok(())
     }
 

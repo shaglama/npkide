@@ -11,12 +11,31 @@ import {
 import { changed, Documents, type Document } from "./documents.js";
 import { DraftKeeper } from "./draftKeeper.js";
 import { layOut, savesAs } from "./formatting.js";
+import type { Change } from "./moves.js";
 import type { Texts } from "./names.js";
 import { ensureNitpickMonacoRegistered, monaco } from "./nitpickMonaco.js";
 
 export { changed, type Document } from "./documents.js";
 
-export function useWorkspace(status: (message: string) => void, invalidate: () => void) {
+/** Who has to know what becomes of the files. */
+export interface Watcher {
+  /** The text of a file changed, by typing, a rename or a reload. */
+  changed(path: string, changes: readonly Change[]): void;
+  /** Another file is in front, or none. `jumped`: to show a place in it. */
+  opened(jumped: boolean): void;
+  /** The text of a file, as it is now, was saved. */
+  saved(path: string, sha256: string): void;
+  /** Which files to look at on disk besides the `open` ones, and who takes
+   *  the hashes they have there. */
+  watch(open: readonly string[]): {
+    readonly paths: readonly string[];
+    readonly found: (onDisk: Readonly<Record<string, string | null>>) => void;
+  } | null;
+  /** nitpickd answered again. */
+  back(): void;
+}
+
+export function useWorkspace(status: (message: string) => void, watcher: Watcher) {
   const current = useRef<Document | null>(null);
   const previousPath = useRef<string | null>(null);
   const [active, setActive] = useState<Document | null>(null);
@@ -36,8 +55,10 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   const greeted = useRef(false);
   const visits = useRef(0);
 
-  const edited = useRef<(doc: Document) => void>(() => {});
-  const [documents] = useState(() => new Documents((doc) => edited.current(doc)));
+  const edited = useRef<(doc: Document, changes: readonly Change[]) => void>(() => {});
+  const [documents] = useState(
+    () => new Documents((doc, changes) => edited.current(doc, changes)),
+  );
 
   // Why the unsaved text of a file is only here, by path.
   const [unkept, setUnkept] = useState<Readonly<Record<string, string>>>({});
@@ -77,11 +98,8 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     );
   }, [documents, keeper]);
 
-  // An analysis is of the whole program, so a change to any of its files, by
-  // typing, a rename or a reload, ends it.
-  edited.current = (doc) => {
-    invalidate();
-    monaco.editor.setModelMarkers(doc.model, "nitpickd", []);
+  edited.current = (doc, changes) => {
+    watcher.changed(doc.path, changes);
     updateDrafts();
     // Undoing back to the saved version is not an unsaved change.
     if (doc === current.current) status(changed(doc) ? "Unsaved changes" : "Ready");
@@ -101,7 +119,8 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         ensureNitpickMonacoRegistered();
         return documents.add(path, disk.content, disk.sha256, disk.formatted);
       }
-      if (!changed(open) && open.sha256 !== disk.sha256) documents.replace(open, disk);
+      if (!changed(open) && open.sha256 !== disk.sha256)
+        documents.replace(open, disk, open !== current.current);
       return open;
     },
     [documents],
@@ -114,7 +133,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       path: string,
       source?: string,
       reload = false,
-      opts?: { keepAnalysis?: boolean },
+      jumped = false,
     ) => {
       if (savePending.current) return;
       const request = ++loading.current;
@@ -149,18 +168,18 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         status(`Could not open ${path}. The current editor was left unchanged.`);
         return;
       }
-      if (!opts?.keepAnalysis) invalidate();
       if (previous && previous !== doc && !previous.model.isDisposed())
         monaco.editor.setModelMarkers(previous.model, "nitpickd", []);
       if (previous && previous.path !== path) previousPath.current = previous.path;
       current.current = doc;
+      watcher.opened(jumped);
       documents.used(doc);
       setActive(doc);
       setFiles((list) => (list.includes(path) ? list : [...list, path].sort()));
       updateDrafts();
       status(changed(doc) ? "Unsaved changes" : "Ready");
     },
-    [documents, invalidate, load, status, updateDrafts],
+    [documents, load, status, updateDrafts, watcher],
   );
 
   /** Writes a document to disk, under its own name or another one, formatted
@@ -202,16 +221,17 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
           setFiles((list) => [
             ...new Set([...list.filter((p) => !wasNew || p !== oldPath), path]),
           ].sort());
-          invalidate();
+          watcher.opened(false);
         }
         documents.saved(doc, result.sha256, version);
+        if (!changed(doc)) watcher.saved(path, result.sha256);
       } finally {
         keeper.resume(doc, saved);
       }
       updateDrafts();
       return layout;
     },
-    [documents, invalidate, keeper, status, updateDrafts],
+    [documents, keeper, status, updateDrafts, watcher],
   );
 
   const saveEach = useCallback(
@@ -265,7 +285,8 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     [documents, saveEach, status, write],
   );
 
-  const moduleDrafts = useCallback(() => documents.moduleDrafts(current.current), [documents]);
+  const front = useCallback(() => current.current, []);
+  const documentAt = useCallback((path: string) => documents.get(path) ?? null, [documents]);
 
   /** What a question about a file is asked with. */
   const texts = useCallback(
@@ -359,11 +380,13 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
 
   /** Reads the file list again, and what became of the open files. Returns
    *  whether the daemon answered. */
-  const refreshFiles = useCallback(async (): Promise<boolean> => {
+  const refreshFiles = useCallback(async (fromLink = false): Promise<boolean> => {
     const shown = current.current;
     const watched = [...new Set([...(shown ? [shown] : []), ...documents.drafts()])];
     const before = new Map(watched.map((doc) => [doc, doc.sha256]));
-    const result = await fetchFiles([...before.keys()].map((doc) => doc.path));
+    const here = watched.map((doc) => doc.path);
+    const others = watcher.watch(here);
+    const result = await fetchFiles([...here, ...(others?.paths ?? [])]);
     const was = contact.current;
     if (typeof result === "string" || "otherProject" in result) {
       const now = typeof result === "string" ? result : "elsewhere";
@@ -388,7 +411,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     }
     contact.current = "reached";
     setOnline(true);
-    if (was && was !== "reached") status("Connected to nitpickd");
+    if (fromLink || (was && was !== "reached")) status("Connected to nitpickd");
     setWorkspaceRoot(result.workspaceRoot);
     setFilesTruncated(result.truncated === true);
     let restored: Awaited<ReturnType<typeof restore>> = null;
@@ -420,7 +443,8 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       else status("Empty workspace · create a file or load an example from Docs");
       if (restored.said) status(restored.said);
     }
-    // What could not be stored before may be now.
+    // What could not be stored or checked before may work now.
+    keeper.back();
     keeper.watch(documents.drafts());
     for (const [doc, sha256] of before) {
       const now = result.onDisk?.[doc.path];
@@ -430,8 +454,10 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       const expected = doc.away ? null : sha256 || null;
       if (doc.overtaken || now !== expected) await follow(doc, now);
     }
+    others?.found(result.onDisk ?? {});
+    watcher.back();
     return true;
-  }, [documents, follow, keeper, open, restore, status]);
+  }, [documents, follow, keeper, open, restore, status, watcher]);
 
   function discardDraft() {
     const doc = current.current;
@@ -440,7 +466,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     ++loading.current;
     current.current = null;
     setActive(null);
-    invalidate();
+    watcher.opened(false);
     keeper.forget(doc);
     documents.close(doc);
     updateDrafts();
@@ -458,12 +484,14 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   useEffect(() => {
     void refreshFiles();
     const onFocus = () => void refreshFiles();
+    const onLink = (e: HashChangeEvent) =>
+      void refreshFiles(new URL(e.newURL).hash.includes("token="));
     window.addEventListener("focus", onFocus);
     // A new link was opened in this tab.
-    window.addEventListener("hashchange", onFocus);
+    window.addEventListener("hashchange", onLink);
     return () => {
       window.removeEventListener("focus", onFocus);
-      window.removeEventListener("hashchange", onFocus);
+      window.removeEventListener("hashchange", onLink);
     };
   }, [refreshFiles]);
 
@@ -524,7 +552,8 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     workspaceRoot,
     drafts,
     unkept,
-    moduleDrafts,
+    front,
+    documentAt,
     texts,
     documentOf,
     load,

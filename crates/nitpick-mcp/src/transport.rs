@@ -1140,6 +1140,33 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         }
     };
 
+    // A missing nitpick.toml simply means no package graph; a manifest that
+    // fails to *parse* is a section error worth naming.
+    let manifest_path = state.wb.workspace_root().join("nitpick.toml");
+    let pkg_graph = if manifest_path.is_file() {
+        match state
+            .manifest
+            .load_manifest(&manifest_path.display().to_string())
+            .await
+        {
+            Ok(manifest) => match state.pkg.resolve_workspace(&manifest, None, true).await {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    section_errors.insert("packageGraph".to_owned(), json!(e.to_string()));
+                    None
+                }
+            },
+            Err(e) => {
+                section_errors.insert("packageGraph".to_owned(), json!(e.to_string()));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // The job is started last. Nothing waits behind it, so none is left behind
+    // by a page that goes away before it has the answer.
     let mut proof_job_id = None;
     let proof_status = if !verify || !bundle.clean_exit {
         None
@@ -1202,31 +1229,6 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         }
     }
 
-    // A missing nitpick.toml simply means no package graph; a manifest that
-    // fails to *parse* is a section error worth naming.
-    let manifest_path = state.wb.workspace_root().join("nitpick.toml");
-    let pkg_graph = if manifest_path.is_file() {
-        match state
-            .manifest
-            .load_manifest(&manifest_path.display().to_string())
-            .await
-        {
-            Ok(manifest) => match state.pkg.resolve_workspace(&manifest, None, true).await {
-                Ok(g) => Some(g),
-                Err(e) => {
-                    section_errors.insert("packageGraph".to_owned(), json!(e.to_string()));
-                    None
-                }
-            },
-            Err(e) => {
-                section_errors.insert("packageGraph".to_owned(), json!(e.to_string()));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     let result = json!({
         "cleanExit": bundle.clean_exit,
         "analysisError": error,
@@ -1242,6 +1244,7 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         "proofStatus": proof_status,
         "proofJobId": proof_job_id,
         "packageGraph": pkg_graph,
+        "files": bundle.files,
     });
     // Publish a handle once. Read the live report when MCP asks, so an
     // older job being polled cannot replace a newer pane's results.

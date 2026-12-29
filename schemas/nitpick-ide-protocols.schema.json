@@ -378,7 +378,11 @@
             "z3_path": { "type": ["string", "null"] },
             "nikos_bin_dir": { "type": ["string", "null"] },
             "extra_picky_no_wildx": { "type": "boolean" },
-            "shadow_debounce_ms": { "type": "integer", "minimum": 50, "maximum": 5000 }
+            "shadow_debounce_ms": {
+              "description": "Milliseconds from the last key to a check by the compiler. 0: none while typing.",
+              "type": "integer",
+              "anyOf": [{ "const": 0 }, { "minimum": 50, "maximum": 5000 }]
+            }
           }
         },
         "verify": {

@@ -20,6 +20,7 @@ import type {
   UiChatMessage,
   UiDiffProposal,
 } from "@nitpick/ui-views";
+import type { Program, Tier } from "./checks.js";
 import type { OnDisk } from "./documents.js";
 import type { Texts } from "./names.js";
 
@@ -85,7 +86,9 @@ export async function apiFetch(
   const headers = new Headers(init.headers);
   headers.set("x-nitpick-ui-token", uiToken());
   if (workspace !== null) headers.set("x-nitpick-workspace", workspace);
-  return fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) });
+  const late = AbortSignal.timeout(timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, late]) : late;
+  return fetch(path, { ...init, headers, signal });
 }
 
 export interface AnalyzePayload {
@@ -106,6 +109,9 @@ export interface AnalyzePayload {
   readonly proofStatus?: ProofStatusResponse | null;
   readonly proofJobId?: string | null;
   readonly packageGraph?: PackageGraphResponse | null;
+  /** The files of the program: the one that was analyzed and those it
+   *  imports. One outside the workspace has its full path. */
+  readonly files?: readonly string[];
 }
 
 /** A function of the analyzed file and the lines it is declared on. */
@@ -117,22 +123,15 @@ export interface FunctionLines {
 
 /** The borrows of one function, with what `analysis` says of the same text. */
 export async function fetchBorrows(
-  relPath: string,
-  content: string,
+  { relPath, content }: Program,
   fnName: string,
-  analysis: AnalyzePayload | null,
+  { cleanExit, diagnostics }: AnalyzePayload,
 ): Promise<{ borrows: BorrowRangesResponse; functions: FunctionLines[] } | null> {
   try {
     const res = await apiFetch("/api/workbench/borrows", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        relPath,
-        content,
-        fnName,
-        cleanExit: analysis?.cleanExit ?? false,
-        diagnostics: analysis?.diagnostics ?? [],
-      }),
+      body: JSON.stringify({ relPath, content, fnName, cleanExit, diagnostics }),
     });
     if (!res.ok) return null;
     return (await res.json()) as { borrows: BorrowRangesResponse; functions: FunctionLines[] };
@@ -455,23 +454,28 @@ export async function proofProgress(
   }
 }
 
+/** Ends a proof job, also when the page that wanted it is being closed. */
 export async function cancelProof(job: string): Promise<boolean> {
   try {
-    return (await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`, { method: "DELETE" })).ok;
+    const route = `/api/workbench/proof/${encodeURIComponent(job)}`;
+    return (await apiFetch(route, { method: "DELETE", keepalive: true })).ok;
   } catch {
     return false;
   }
 }
 
+/** Compiles a program, and with `runObligations` begins to prove it. The
+ *  compiler stops when `signal` says so. Once the answer is on its way it is
+ *  read to the end: it may name a proof job that has to be stopped too. */
 export async function analyzeCode(
-  relPath: string,
-  content: string,
+  program: Program,
   runObligations: boolean,
-  /** The cursor's line: the borrows are those of the function around it. */
-  line: number,
-  proofTier: 1 | 2 = 1,
-  moduleDrafts: Readonly<Record<string, string>> = {},
+  proofTier: Tier,
+  signal: AbortSignal,
 ): Promise<AnalyzePayload | { error: string }> {
+  const compiling = new AbortController();
+  const stop = () => compiling.abort();
+  signal.addEventListener("abort", stop);
   try {
     const res = await apiFetch(
       "/api/workbench/analyze",
@@ -479,18 +483,17 @@ export async function analyzeCode(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          relPath,
-          content,
+          ...program,
           runObligations,
-          moduleDrafts,
           ...(runObligations ? { proofTier } : {}),
           includeSemanticTokens: false,
-          line,
         }),
+        signal: compiling.signal,
       },
       // Compiler runs cap at 120s server-side; Z3 batches add their own.
       runObligations ? 900_000 : 300_000,
     );
+    signal.removeEventListener("abort", stop);
     if (res.status === 413)
       return { error: "Analysis request exceeds 16 MiB. Save some module drafts and try again." };
     if (!res.ok) {
@@ -500,6 +503,8 @@ export async function analyzeCode(
     return (await res.json()) as AnalyzePayload;
   } catch {
     return { error: "Analysis failed · check the connection to nitpickd" };
+  } finally {
+    signal.removeEventListener("abort", stop);
   }
 }
 

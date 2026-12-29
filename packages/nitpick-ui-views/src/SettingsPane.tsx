@@ -1,4 +1,4 @@
-import type { NitpickIdeConfigV1 } from "@nitpick/protocol";
+import type { NitpickIdeConfigV1, VerifyTrigger } from "@nitpick/protocol";
 import { useEffect, useState } from "react";
 
 export interface DoctorEntry {
@@ -7,6 +7,13 @@ export interface DoctorEntry {
   readonly path?: string;
   readonly detail?: string;
 }
+
+/** When the workbench has a program verified. */
+const TRIGGERS: Readonly<Record<VerifyTrigger, string>> = {
+  on_save: "after each save",
+  on_type: "with every check",
+  manual: "only when asked",
+};
 
 export interface SettingsPaneProps {
   readonly config: NitpickIdeConfigV1;
@@ -31,6 +38,7 @@ export function SettingsPane({
       : "Unix socket and loopback HTTP";
 
   const [maxWidth, setMaxWidth] = useState(String(config.formatter.max_width));
+  const [pause, setPause] = useState(String(config.toolchain.shadow_debounce_ms));
   const [tier1Rlimit, setTier1Rlimit] = useState(String(config.verify.tier1_rlimit));
   const [tier1Timeout, setTier1Timeout] = useState(String(config.verify.tier1_timeout_ms));
   const [tier2Rlimit, setTier2Rlimit] = useState(String(config.verify.tier2_rlimit));
@@ -40,6 +48,7 @@ export function SettingsPane({
 
   useEffect(() => {
     setMaxWidth(String(config.formatter.max_width));
+    setPause(String(config.toolchain.shadow_debounce_ms));
     setTier1Rlimit(String(config.verify.tier1_rlimit));
     setTier1Timeout(String(config.verify.tier1_timeout_ms));
     setTier2Rlimit(String(config.verify.tier2_rlimit));
@@ -167,8 +176,64 @@ export function SettingsPane({
               </td>
             </tr>
             <tr>
-              <th scope="row">Workbench verification</th>
-              <td>Manual · Verify Z3</td>
+              <th scope="row">Check while typing</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <span className="npk-inline-row" style={{ flexWrap: "wrap" }}>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5000}
+                      step={50}
+                      aria-label="Pause before a check in ms"
+                      className="npk-input npk-mono"
+                      style={{ maxWidth: 90 }}
+                      value={pause}
+                      onChange={(e) => setPause(e.target.value)}
+                    />
+                    <span className="npk-sub">ms after the last key · 0: never</span>
+                    <button
+                      type="button"
+                      className="npk-btn"
+                      onClick={() => {
+                        const ms = Number(pause || Number.NaN);
+                        if (!Number.isInteger(ms) || (ms !== 0 && (ms < 50 || ms > 5000))) {
+                          setPatchError("The pause before a check is 0 or 50 to 5000 ms");
+                          return;
+                        }
+                        void applyPatch(`[toolchain]\nshadow_debounce_ms = ${ms}\n`);
+                      }}
+                    >
+                      Apply
+                    </button>
+                  </span>
+                ) : config.toolchain.shadow_debounce_ms ? (
+                  `${config.toolchain.shadow_debounce_ms} ms after the last key`
+                ) : (
+                  "never"
+                )}
+              </td>
+            </tr>
+            <tr>
+              <th scope="row">Verify with Z3</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <select
+                    aria-label="Verify with Z3"
+                    className="npk-select"
+                    value={config.verify.trigger}
+                    onChange={(e) => void applyPatch(`[verify]\ntrigger = "${e.target.value}"\n`)}
+                  >
+                    {Object.entries(TRIGGERS).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  TRIGGERS[config.verify.trigger]
+                )}
+              </td>
             </tr>
             <tr>
               <th scope="row">Tier 1 · Z3 limit / time per check</th>
@@ -271,12 +336,6 @@ export function SettingsPane({
             <tr>
               <th scope="row">MCP diff approval</th>
               <td>{config.mcp_server.require_diff_approval ? "Required" : "Not required"}</td>
-            </tr>
-            <tr>
-              <th scope="row">Read but not used yet</th>
-              <td className="npk-mono npk-sub">
-                verify.trigger, toolchain.shadow_debounce_ms
-              </td>
             </tr>
           </tbody>
         </table>

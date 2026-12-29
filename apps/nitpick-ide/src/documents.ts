@@ -2,6 +2,7 @@
 import { DefaultLinesDiffComputer } from "monaco-editor/editor/common/diff/defaultLinesDiffComputer/defaultLinesDiffComputer.js";
 import * as monaco from "monaco-editor/editor/editor.api.js";
 import type { DraftText } from "./apiClient.js";
+import type { Change } from "./moves.js";
 
 /** A file in the workbench. */
 export interface Document {
@@ -122,10 +123,14 @@ export class Documents {
   /** The one used last comes last. */
   private readonly open = new Map<string, Document>();
   private serial = 0;
-  private replacing = false;
+  /** What was changed so far, while the text on disk takes the place of
+   *  another one. */
+  private replacing: Change[] | null = null;
 
   /** `edited` is told of every change of a text, by typing or otherwise. */
-  constructor(private readonly edited: (doc: Document) => void) {}
+  constructor(
+    private readonly edited: (doc: Document, changes: readonly Change[]) => void,
+  ) {}
 
   get(path: string): Document | undefined {
     return this.open.get(path);
@@ -177,11 +182,15 @@ export class Documents {
       away: null,
       formattedSince: formattedFrom(formatted),
     };
-    model.onDidChangeContent(({ isUndoing }) => {
+    model.onDidChangeContent(({ changes, isEolChange, isUndoing }) => {
       // Undone past the formatting that a person had asked for.
       if (isUndoing && model.getAlternativeVersionId() < (doc.formattedSince ?? 0))
         doc.formattedSince = null;
-      if (!this.replacing) this.edited(doc);
+      // Other line endings count as a change of all the text. They move
+      // nothing in it.
+      const moving = isEolChange ? [] : changes;
+      if (this.replacing) this.replacing = [...this.replacing, ...moving];
+      else this.edited(doc, moving);
     });
     this.open.delete(path);
     this.open.set(path, doc);
@@ -207,19 +216,22 @@ export class Documents {
     return doc;
   }
 
-  /** Shows the text that is on disk now. */
-  replace(doc: Document, disk: OnDisk): void {
+  /** Shows the text that is on disk now. With `quiet`, catching up a clean
+   *  background buffer does not notify listeners as an edit of the program. */
+  replace(doc: Document, disk: OnDisk, quiet = false): void {
     const { model } = doc;
-    let different: boolean;
-    this.replacing = true;
+    this.replacing = [];
+    let different = false;
+    let changes: readonly Change[] = [];
     try {
       different = rewrite(model, disk.content);
+      changes = this.replacing;
     } finally {
-      this.replacing = false;
+      this.replacing = null;
     }
     this.saved(doc, disk.sha256, model.getAlternativeVersionId());
     doc.formattedSince = formattedFrom(disk.formatted);
-    if (different) this.edited(doc);
+    if (different && !quiet) this.edited(doc, changes);
   }
 
   /** The text of this version of the model is the one on disk. */

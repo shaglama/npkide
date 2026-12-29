@@ -1,6 +1,7 @@
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { beforeAll, describe, expect, it } from "vitest";
 import type * as Module from "./documents.js";
+import { Moves } from "./moves.js";
 import { stubBrowser } from "./testing/browserGlobals.js";
 
 let monaco: typeof Monaco;
@@ -164,6 +165,32 @@ describe("Documents", () => {
     expect(doc.model.getValue()).toBe("a\nb\nc\n");
     expect(documents.changed(doc)).toBe(false);
     open.closeAll();
+  });
+
+  it("tells where the text went, however it was changed", () => {
+    const moves = new Moves();
+    let told = 0;
+    const all = new documents.Documents((doc, changes) => {
+      ++told;
+      moves.record(doc.path, changes);
+    });
+    const doc = all.add("a.npk", "one\ntwo\nthree", "1");
+    type(doc, "\nfour");
+    expect(moves.now("a.npk", 3, 2)).toEqual({ line: 3, column: 2 });
+    // In one go, with other line endings.
+    all.replace(doc, { content: "zero\r\none\r\n2\r\nthree\r\nfour", sha256: "2" });
+    expect(told).toBe(2);
+    expect(moves.now("a.npk", 3, 2)).toEqual({ line: 4, column: 2 });
+    all.replace(doc, { content: "zero\none\n2\nthree\nfour", sha256: "3" });
+    expect(told).toBe(3);
+    expect(moves.now("a.npk", 3, 2)).toEqual({ line: 4, column: 2 });
+    // Catching up a clean background buffer leaves listeners and moves alone.
+    all.replace(doc, { content: "quiet\nzero\none\n2\nthree\nfour", sha256: "4" }, true);
+    expect(told).toBe(3);
+    expect(doc.sha256).toBe("4");
+    expect(documents.changed(doc)).toBe(false);
+    expect(moves.now("a.npk", 3, 2)).toEqual({ line: 4, column: 2 });
+    all.closeAll();
   });
 
   it("keeps drafts and what was used lately, and closes the rest", async () => {

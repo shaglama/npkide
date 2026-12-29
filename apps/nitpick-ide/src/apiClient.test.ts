@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adoptUiToken,
+  analyzeCode,
   dropDraft,
   evalLimitSamples,
   fetchChat,
@@ -75,6 +76,40 @@ describe("a refused request is not reported as a lost connection", () => {
     );
     const result = await saveFile("a.npk", "x", "");
     expect((result as { error: string }).error).toMatch(/connection/i);
+  });
+});
+
+describe("an analysis that nobody waits for any more", () => {
+  const program = { relPath: "a.npk", content: "", line: 1, moduleDrafts: {} };
+
+  it("ends the compiler, but not an answer that is on its way", async () => {
+    stubTab("http://127.0.0.1:4000/");
+    let answer!: (res: Response) => void;
+    let asked!: AbortSignal;
+    vi.stubGlobal(
+      "fetch",
+      (_: string, { signal }: { signal: AbortSignal }) =>
+        new Promise<Response>((resolve, reject) => {
+          [asked, answer] = [signal, resolve];
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+    const early = new AbortController();
+    const first = analyzeCode(program, true, 1, early.signal);
+    early.abort();
+    expect(asked.aborted).toBe(true);
+    expect(await first).toHaveProperty("error");
+    // It may name a proof job that has begun, which has to be stopped then.
+    const late = new AbortController();
+    const second = analyzeCode(program, true, 1, late.signal);
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    answer(new Response(new ReadableStream({ start: (stream) => void (body = stream) })));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    late.abort();
+    expect(asked.aborted).toBe(false);
+    body.enqueue(new TextEncoder().encode('{"proofJobId":"7"}'));
+    body.close();
+    expect(await second).toEqual({ proofJobId: "7" });
   });
 });
 

@@ -82,6 +82,15 @@ export class DraftKeeper {
     for (const doc of new Set([...drafts, ...this.all.keys()])) this.look(doc);
   }
 
+  /** nitpickd answers again: retry what could not reach it without waiting. */
+  back(): void {
+    for (const [doc, mine] of this.all) {
+      if (mine.failed === null || mine.why !== "nitpickd does not answer") continue;
+      mine.failed = null;
+      this.look(doc);
+    }
+  }
+
   /** The text that a document has was stored before the page was opened. */
   found(doc: Document, sha256: string): void {
     this.now(doc, this.of(doc), sha256, wanted(doc) ?? NONE);

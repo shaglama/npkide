@@ -260,6 +260,7 @@ describe("DraftKeeper", () => {
     expect(said).toEqual(["a.npk: another window has other unsaved changes to it"]);
     // It is not asked over and over, but again after a while.
     drafts.watch([file]);
+    drafts.back();
     await pass(10_000);
     drafts.watch([file]);
     expect(store.asked.length).toBe(1);
@@ -291,8 +292,8 @@ describe("DraftKeeper", () => {
     await pass(400);
     expect(store.asked.length).toBe(2);
     store.reachable = true;
-    await pass(15_000);
-    drafts.watch([file]);
+    // As soon as nitpickd is reached again, it tries without waiting out the backoff.
+    drafts.back();
     await pass(500);
     expect(store.kept.get("a.npk")?.content).toBe("abc");
     expect(said).toEqual(["a.npk: nitpickd does not answer", "a.npk is kept"]);

@@ -9,7 +9,7 @@ import {
   MOCK_PACKAGE_GRAPH,
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
-import type { ProofObligationRow } from "@nitpick/protocol";
+import type { ProofObligationRow, VerifyTrigger } from "@nitpick/protocol";
 import { messageTime } from "./InvertedChatDock.js";
 import { programArgs } from "./args.js";
 import { literalRows, trapError, trapPlace } from "./DebugTrapPane.js";
@@ -76,11 +76,23 @@ describe("@nitpick/ui-views SSR smoke suite", () => {
 });
 
 describe("Settings", () => {
-  it("names the keys that are read but change nothing yet", () => {
-    const html = renderToStaticMarkup(<SettingsPane config={MOCK_IDE_CONFIG} />);
-    for (const key of ["verify.trigger", "toolchain.shadow_debounce_ms"]) {
-      expect(html).toContain(key);
-    }
+  it("say when a program is checked and verified", () => {
+    const show = (pause: number, trigger: VerifyTrigger, change = true) =>
+      renderToStaticMarkup(
+        <SettingsPane
+          config={{
+            ...MOCK_IDE_CONFIG,
+            toolchain: { ...MOCK_IDE_CONFIG.toolchain, shadow_debounce_ms: pause },
+            verify: { ...MOCK_IDE_CONFIG.verify, trigger },
+          }}
+          {...(change ? { onPatchConfig: async () => undefined } : {})}
+        />,
+      );
+    expect(show(250, "on_type")).toMatch(/aria-label="Pause before a check in ms"[^>]*value="250"/);
+    expect(show(250, "on_type")).toContain('<option value="on_type" selected="">with every check');
+    expect(show(250, "manual", false)).toContain("250 ms after the last key");
+    expect(show(250, "manual", false)).toContain("only when asked");
+    expect(show(0, "on_save", false)).toContain("never");
   });
 });
 

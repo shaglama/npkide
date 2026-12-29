@@ -151,10 +151,10 @@ export function parts(page) {
         value,
       ),
     filesListed: () =>
-      page.waitForFunction(
-        () =>
-          (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
-      ),
+      page.waitForFunction(() => {
+        const select = document.querySelector('select[aria-label="Workspace file"]');
+        return !!select && [...select.options].some((o) => o.value && !o.disabled);
+      }),
     /** Waits until everything unsaved is stored, so that closing the page
      *  would not ask. */
     kept: () =>
