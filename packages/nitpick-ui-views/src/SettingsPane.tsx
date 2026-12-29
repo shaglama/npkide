@@ -124,6 +124,28 @@ export function SettingsPane({
               </td>
             </tr>
             <tr>
+              <th scope="row">Format on save</th>
+              <td className="npk-mono">
+                {onPatchConfig ? (
+                  <button
+                    type="button"
+                    className="npk-btn"
+                    aria-label="Format on save"
+                    aria-pressed={config.formatter.format_on_save}
+                    onClick={() =>
+                      void applyPatch(
+                        `[formatter]\nformat_on_save = ${!config.formatter.format_on_save}\n`,
+                      )
+                    }
+                  >
+                    {String(config.formatter.format_on_save)}
+                  </button>
+                ) : (
+                  String(config.formatter.format_on_save)
+                )}
+              </td>
+            </tr>
+            <tr>
               <th scope="row">Reject wildx (--extra-picky)</th>
               <td className="npk-mono">
                 {onPatchConfig ? (
@@ -253,7 +275,7 @@ export function SettingsPane({
             <tr>
               <th scope="row">Read but not used yet</th>
               <td className="npk-mono npk-sub">
-                verify.trigger, toolchain.shadow_debounce_ms, formatter.format_on_save
+                verify.trigger, toolchain.shadow_debounce_ms
               </td>
             </tr>
           </tbody>

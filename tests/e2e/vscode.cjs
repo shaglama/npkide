@@ -221,6 +221,18 @@ async function checks(project, other) {
   await execute("nitpick.format");
   await waitFor(() => document.getText().includes("int32:x = 0xFF"), "the formatter edit");
   await execute("workbench.action.revertAndCloseActiveEditor");
+
+  // On each save too, where VS Code's own setting says so.
+  const loose = path.join(other.uri.fsPath, "loose.npk");
+  await fs.writeFile(loose, "mod:loose;\n");
+  const saves = vscode.workspace.getConfiguration("editor", { languageId: "nitpick" });
+  await saves.update("formatOnSave", true, vscode.ConfigurationTarget.Global, true);
+  const { document: saved, editor: typing } = await open(other, "loose.npk");
+  await typing.edit((edit) => edit.insert(new vscode.Position(1, 0), "int32:x=1i32;\n"));
+  await saved.save();
+  assert.equal(await fs.readFile(loose, "utf8"), "mod:loose;\nint32:x = 1i32;\n");
+  await saves.update("formatOnSave", undefined, vscode.ConfigurationTarget.Global, true);
+  await execute("workbench.action.closeActiveEditor");
 }
 
 async function missingArms(project) {

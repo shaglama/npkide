@@ -46,7 +46,6 @@ import {
   fetchOllamaModels,
   fetchProofRepro,
   fetchReveal,
-  formatCode,
   patchConfig,
   postChat,
   proofProgress,
@@ -59,7 +58,7 @@ import {
   type ChatSnapshot,
   type RevealRequest,
 } from "./apiClient.js";
-import { rewrite } from "./documents.js";
+import { format } from "./formatting.js";
 import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
 import { connectWorkbench, onMac, textEdit } from "./nameFeatures.js";
 import { findNames, type Place } from "./names.js";
@@ -831,16 +830,13 @@ export function App() {
     setStatus(`Z3 tier ${tier} · ${discharged}/${total} discharged · ${open} open`);
   }
 
-  async function format() {
+  async function formatActive() {
     if (!active || !isNpk || busy.format) return;
     const run = runs.start("format");
     setBusy((b) => withBusy(b, "format", true));
-    const result = await formatCode(active.model.getValue());
-    if (!runs.isCurrent(run)) return;
-    setBusy((b) => withBusy(b, "format", false));
-    if ("error" in result) return setStatus(`Format refused · ${result.error}`);
-    if (result.changed) rewrite(active.model, result.formattedText);
-    setStatus(result.changed ? "Formatted · undo with Ctrl/Cmd+Z" : "Already formatted");
+    const said = await format(active);
+    if (runs.isCurrent(run)) setBusy((b) => withBusy(b, "format", false));
+    setStatus(said);
   }
 
   async function traceTrap(args: readonly string[] = []) {
@@ -1388,7 +1384,7 @@ export function App() {
           <button className="npk-btn" disabled={!isNpk || busy.analyze} onClick={() => void analyze(true)}>
             Verify Z3
           </button>
-          <button className="npk-btn" disabled={!isNpk || busy.format} onClick={() => void format()}>
+          <button className="npk-btn" disabled={!isNpk || busy.format} onClick={() => void formatActive()}>
             Format
           </button>
           <button className="npk-btn" disabled={!isNpk || busy.compare} onClick={() => void compare()}>

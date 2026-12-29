@@ -20,6 +20,7 @@ import type {
   UiChatMessage,
   UiDiffProposal,
 } from "@nitpick/ui-views";
+import type { OnDisk } from "./documents.js";
 import type { Texts } from "./names.js";
 
 /**
@@ -234,9 +235,7 @@ export async function fetchFiles(
   }
 }
 
-export async function fetchFile(
-  relPath: string,
-): Promise<{ content: string; sha256: string } | null> {
+export async function fetchFile(relPath: string): Promise<OnDisk | null> {
   try {
     const res = await apiFetch(`/api/workbench/file?relPath=${encodeURIComponent(relPath)}`);
     if (!res.ok) return null;
@@ -364,6 +363,7 @@ export async function saveFile(
 async function askFormatter<T>(body: {
   content: string;
   range?: LineColRange;
+  onSave?: boolean;
 }): Promise<T | { error: string }> {
   try {
     const res = await apiFetch("/api/workbench/format", {
@@ -382,6 +382,14 @@ export function formatCode(
   content: string,
 ): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
   return askFormatter({ content });
+}
+
+/** The same for a text that is about to be saved. There is no text in the
+ *  answer when the settings do not want files formatted then. */
+export function formatForSave(
+  content: string,
+): Promise<{ formattedText?: string; changed: boolean } | { error: string }> {
+  return askFormatter({ content, onSave: true });
 }
 
 /** What formatting would change in the lines of `range`, and only there. */

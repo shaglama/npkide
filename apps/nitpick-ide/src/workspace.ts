@@ -10,6 +10,7 @@ import {
 } from "./apiClient.js";
 import { changed, Documents, type Document } from "./documents.js";
 import { DraftKeeper } from "./draftKeeper.js";
+import { layOut, savesAs } from "./formatting.js";
 import type { Texts } from "./names.js";
 import { ensureNitpickMonacoRegistered, monaco } from "./nitpickMonaco.js";
 
@@ -47,7 +48,10 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         { keep: keepDraft, drop: dropDraft },
         (path, why) => {
           setUnkept(({ [path]: _, ...others }) => (why ? { ...others, [path]: why } : others));
-          if (why) status(`Your changes to ${path} are only in this window: ${why}`);
+          // Without the daemon there is one reason for all of them, which is
+          // told already.
+          if (why && contact.current === "reached")
+            status(`Your changes to ${path} are only in this window: ${why}`);
         },
         { postMessage: (draft) => news.current?.postMessage(draft) },
       ),
@@ -95,7 +99,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       const open = documents.get(path);
       if (!open) {
         ensureNitpickMonacoRegistered();
-        return documents.add(path, disk.content, disk.sha256);
+        return documents.add(path, disk.content, disk.sha256, disk.formatted);
       }
       if (!changed(open) && open.sha256 !== disk.sha256) documents.replace(open, disk);
       return open;
@@ -159,13 +163,18 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     [documents, invalidate, load, status, updateDrafts],
   );
 
-  /** Writes a document to disk, under its own name or another one. */
+  /** Writes a document to disk, under its own name or another one, formatted
+   *  where the settings want it. Returns what there is to say about that, or
+   *  `null` when nothing was written. */
   const write = useCallback(
-    async (doc: Document, path: string): Promise<boolean> => {
+    async (doc: Document, path: string): Promise<string | null> => {
       const own = path === doc.path;
       const draft = await keeper.pause(doc);
       let saved = false;
+      let layout: string;
       try {
+        layout = await layOut(doc);
+        if (documents.get(doc.path) !== doc) return null;
         const version = doc.model.getAlternativeVersionId();
         const text = doc.model.getValue();
         let result = await saveFile(path, text, own ? doc.sha256 : "", draft);
@@ -182,10 +191,10 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         }
         if ("error" in result) {
           status(result.onDisk !== undefined && !own ? `${path} already exists.` : result.error);
-          return false;
+          return null;
         }
         saved = true;
-        if (documents.get(doc.path) !== doc) return false;
+        if (documents.get(doc.path) !== doc) return null;
         if (!own) {
           const oldPath = doc.path;
           const wasNew = !doc.sha256;
@@ -200,7 +209,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         keeper.resume(doc, saved);
       }
       updateDrafts();
-      return true;
+      return layout;
     },
     [documents, invalidate, keeper, status, updateDrafts],
   );
@@ -232,8 +241,9 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         return;
       }
       await saveEach(async () => {
-        if (await write(doc, path))
-          status(`Saved ${path}${changed(doc) ? " · newer edits unsaved" : ""}`);
+        const layout = await write(doc, path);
+        if (layout !== null)
+          status(`Saved ${path}${layout}${changed(doc) ? " · newer edits unsaved" : ""}`);
       });
     },
     [documents, saveEach, status, write],
@@ -244,8 +254,13 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     () =>
       saveEach(async () => {
         const all = documents.drafts();
-        for (const doc of all) if (!(await write(doc, doc.path))) return;
-        status(`Saved ${all.length} ${all.length === 1 ? "file" : "files"}`);
+        let about = "";
+        for (const doc of all) {
+          const layout = await write(doc, doc.path);
+          if (layout === null) return;
+          if (layout) about ||= ` · ${doc.path}${layout}`;
+        }
+        status(`Saved ${all.length} ${all.length === 1 ? "file" : "files"}${about}`);
       }),
     [documents, saveEach, status, write],
   );
@@ -291,8 +306,14 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         if ((await load(doc.path)) && doc.sha256 !== same)
           status(`${doc.path} changed on disk · this is its text now`);
       } else if (!doc.overtaken) {
-        doc.overtaken = true;
-        status(`${doc.path} changed on disk. Your edits are kept; saving asks first.`);
+        const disk = await fetchFile(doc.path);
+        if (disk && (await savesAs(doc, disk.content))) {
+          documents.replace(doc, disk);
+          status(`${doc.path} was saved in another window`);
+        } else {
+          doc.overtaken = true;
+          status(`${doc.path} changed on disk. Your edits are kept; saving asks first.`);
+        }
       }
       updateDrafts();
       redraw();

@@ -47,6 +47,10 @@ export function connectWorkbench(to: Workbench | null): void {
   workbench = to;
 }
 
+/** The file that a model shows, if the workbench has it open. */
+export const documentOf = (model: monaco.editor.ITextModel): Document | undefined =>
+  workbench?.documentOf(model);
+
 /** Tells the person something, in the status line. */
 export const tell = (message: string): void => workbench?.say(message);
 

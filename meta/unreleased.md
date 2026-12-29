@@ -10,6 +10,7 @@ Who did the work:
 
 - **An unknown table in a settings file is an error.** `[mcp]` with `enabled = false` was read as nothing at all, and the MCP server stayed on. A name at the top of `.nitpick/ide.toml` or of your own `config.toml` that is none of `profile`, `toolchain`, `formatter`, `verify` and `mcp_server` now stops `nitpickd` and `npkfmt`, as an unknown key inside those tables already did. The message names the file.
 - **`npkfmt` leaves a flat chain of `} else { if (...) {` flat.** It used to indent each further step. Chains that 0.1.1 indented that way are flattened again.
+- **Saving a file in Anvil formats it.** `formatter.format_on_save` was read and did nothing; it is on unless your settings say otherwise. A file that was laid out in another way when you opened it keeps its layout until you press **Format**, so a small change to it stays a small change.
 - **The results of MCP tools are always objects.** A search with `nitpick.docs.lookup` returns its matches in `results`, and the `diagnostics` pane its list in `diagnostics`; both were bare lists. An error code that the reference has no section about gives `"found": false` instead of an unrelated section.
 - **The language server's colour modifiers have new names**: `wildMemory`, `fixedBinding`, `limitGuarded`, `neverFails` and `trappingSite`. They began with `nitpick.`, and VS Code ignores a modifier with a dot in its name.
 - **The Tree-sitter grammar was written anew.** Queries of your own need its new node names.

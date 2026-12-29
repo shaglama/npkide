@@ -30,8 +30,17 @@ import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoLineQu
 import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoSymbolQuickAccess.js";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
 import type { TextEditHunk } from "@nitpick/protocol";
-import { fetchHover, formatCode, formatLines, type AnalyzePayload } from "./apiClient.js";
-import { rangeOf, readOn, registerNameFeatures, tell, textEdit, textsOf } from "./nameFeatures.js";
+import { fetchHover, formatLines, type AnalyzePayload } from "./apiClient.js";
+import { format } from "./formatting.js";
+import {
+  documentOf,
+  rangeOf,
+  readOn,
+  registerNameFeatures,
+  tell,
+  textEdit,
+  textsOf,
+} from "./nameFeatures.js";
 import type { NameKind } from "./names.js";
 import { NITPICK_MONARCH } from "./nitpickMonarch.js";
 
@@ -138,14 +147,11 @@ export function ensureNitpickMonacoRegistered(): void {
     },
   });
 
-  // Format Document (Shift+Alt+F) runs the same npkfmt as the toolbar.
+  // Format Document (Shift+Alt+F) does what the button in the toolbar does.
   monaco.languages.registerDocumentFormattingEditProvider("nitpick", {
     async provideDocumentFormattingEdits(model) {
-      const result = await formatCode(model.getValue());
-      if ("error" in result) tell(`Format refused · ${result.error}`);
-      else if (result.changed)
-        return [{ range: model.getFullModelRange(), text: result.formattedText }];
-      else tell("Already formatted");
+      const doc = documentOf(model);
+      if (doc) tell(await format(doc));
       return [];
     },
   });

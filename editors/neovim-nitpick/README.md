@@ -35,6 +35,17 @@ Nitpick buffers then use it by themselves. In a checkout of the repository, the 
 
 A Nitpick buffer is indented by four spaces, as `npkfmt` does it by default. Put other options into `after/ftplugin/nitpick.lua` of your configuration.
 
+To format each Nitpick file when you save it, add this to `init.lua`:
+
+```lua
+vim.api.nvim_create_autocmd("BufWritePre", {
+  pattern = "*.npk",
+  callback = function(event)
+    vim.lsp.buf.format({ bufnr = event.buf, name = "nitpickd" })
+  end,
+})
+```
+
 ## Commands
 
 | Command | Description |

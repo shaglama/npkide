@@ -20,12 +20,20 @@ export interface Document {
    *  come back: `git switch` and many programs delete a file and write it
    *  again. */
   away: { readonly sha256: string; readonly savedVersion: number } | null;
+  /** The version from which on a save formats the text. `null` for a file
+   *  that has a layout of its own, which saving does not take from it. */
+  formattedSince: number | null;
 }
 
 export interface OnDisk {
   readonly content: string;
   readonly sha256: string;
+  /** Whether it has the formatter's layout, where that is known. */
+  readonly formatted?: boolean | null;
 }
+
+const formattedFrom = (formatted?: boolean | null): number | null =>
+  formatted === false ? null : 0;
 
 export function changed(doc: Document): boolean {
   return doc.model.getAlternativeVersionId() !== doc.savedVersion;
@@ -148,7 +156,12 @@ export class Documents {
   }
 
   /** Opens a file: its text on disk, or a new one that is not there yet. */
-  add(path: string, content: string, sha256: string | null): Document {
+  add(
+    path: string,
+    content: string,
+    sha256: string | null,
+    formatted?: boolean | null,
+  ): Document {
     const before = this.open.get(path);
     // A model's address is unique. The path in it is the one the file had
     // when it was opened, which a peek at a definition shows.
@@ -162,8 +175,12 @@ export class Documents {
       sha256: sha256 ?? "",
       overtaken: false,
       away: null,
+      formattedSince: formattedFrom(formatted),
     };
-    model.onDidChangeContent(() => {
+    model.onDidChangeContent(({ isUndoing }) => {
+      // Undone past the formatting that a person had asked for.
+      if (isUndoing && model.getAlternativeVersionId() < (doc.formattedSince ?? 0))
+        doc.formattedSince = null;
       if (!this.replacing) this.edited(doc);
     });
     this.open.delete(path);
@@ -176,12 +193,13 @@ export class Documents {
    *  `disk` is what the file holds now, `null` when it is not there. */
   restore({ relPath, content, baseSha256 }: DraftText, disk: OnDisk | null): Document {
     if (disk?.sha256 === baseSha256) {
-      const doc = this.add(relPath, disk.content, disk.sha256);
+      const doc = this.add(relPath, disk.content, disk.sha256, disk.formatted);
       // As someone typed it: undo goes back to the text on disk.
       rewrite(doc.model, content);
       return doc;
     }
-    const doc = this.add(relPath, content, null);
+    // How a file was laid out that is gone, nobody knows.
+    const doc = this.add(relPath, content, null, disk ? disk.formatted : !baseSha256);
     if (disk) {
       doc.sha256 = baseSha256;
       doc.overtaken = true;
@@ -200,6 +218,7 @@ export class Documents {
       this.replacing = false;
     }
     this.saved(doc, disk.sha256, model.getAlternativeVersionId());
+    doc.formattedSince = formattedFrom(disk.formatted);
     if (different) this.edited(doc);
   }
 

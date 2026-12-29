@@ -669,13 +669,33 @@ struct RelPathQuery {
 
 async fn api_read_file(State(state): State<AppState>, Query(q): Query<RelPathQuery>) -> Response {
     match state.wb.read_buffer(&q.rel_path, true) {
-        Ok((content, is_dirty, sha256)) => (
-            StatusCode::OK,
-            Json(json!({ "relPath": q.rel_path, "content": content, "isDirty": is_dirty, "sha256": sha256 })),
+        Ok((content, is_dirty, sha256)) => {
+            let formatted = is_formatted(&state, &q.rel_path, &content).await;
+            Json(json!({
+                "relPath": q.rel_path, "content": content, "isDirty": is_dirty,
+                "sha256": sha256, "formatted": formatted,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
     }
+}
+
+/// Whether a Nitpick file is laid out as the formatter would do it. A save
+/// keeps the layout of one that is not. `None` for any other file, and where
+/// the formatter or the settings cannot be asked.
+async fn is_formatted(state: &AppState, rel_path: &str, content: &str) -> Option<bool> {
+    if !rel_path.ends_with(".npk") {
+        return None;
+    }
+    let root = state.wb.workspace_root().display().to_string();
+    let cfg = state.manifest.load_ide_config(&root).await.ok()?.formatter;
+    let whole = state.formatter.format_source(content, &cfg).ok()?;
+    Some(!whole.changed)
 }
 
 #[derive(Debug, Deserialize)]
@@ -827,6 +847,10 @@ struct FormatReq {
     max_width: Option<u32>,
     /// Only the lines of a selection. The answer is then what to change.
     range: Option<LineColRange>,
+    /// The text is about to be saved. It stays as it is when the settings do
+    /// not have files formatted then.
+    #[serde(default)]
+    on_save: bool,
 }
 
 async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -> Response {
@@ -855,6 +879,9 @@ async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -
                 .into_response();
         }
         cfg.max_width = width;
+    }
+    if req.on_save && !cfg.format_on_save {
+        return Json(json!({ "changed": false })).into_response();
     }
     let answer = match req.range {
         Some(range) => {

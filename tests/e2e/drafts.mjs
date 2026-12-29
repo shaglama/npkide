@@ -129,11 +129,12 @@ try {
   await here.waitForText("// last");
   await here.keys.press("Control+s");
   await here.says("Saved src/a.npk");
-  assert.equal(await disk("a.npk"), "mod:a;\n// typed\n// last");
+  // A save formats, and so ends the last line.
+  assert.equal(await disk("a.npk"), "mod:a;\n// typed\n// last\n");
   await untilStored((now) => !Object.keys(now).length);
 
   // --- Files that changed meanwhile, and one that never was on disk -----------
-  await here.type("\n// mine");
+  await here.type("// mine");
   await here.openFile("gone.npk");
   await here.type("// kept");
   await here.openFile("notes.md");
@@ -177,6 +178,7 @@ try {
   await here.waitForText("// kept");
   await here.keys.press("Control+s");
   await here.says("Saved src/gone.npk");
+  // How it was laid out went with it. The save leaves that alone.
   assert.equal(await disk("gone.npk"), "mod:gone;\n// kept");
   await here.openFile("fresh.npk");
   here.page.once("dialog", (dialog) => dialog.accept());
@@ -212,7 +214,7 @@ try {
   await here.look();
   await here.says("src/b.npk was saved in another window");
   await here.allSaved();
-  assert.equal(await disk("b.npk"), "mod:b;\n// one");
+  assert.equal(await disk("b.npk"), "mod:b;\n// one\n");
   await untilStored((now) => !Object.keys(now).length);
   assert.equal(await other.close(), false);
   allowed.text = null;
@@ -230,7 +232,7 @@ try {
   await here.says("Connected to nitpickd");
   await here.type(" four");
   await here.counts("1 unsaved");
-  await untilStored((now) => now["src/b.npk"]?.endsWith("// one three four"));
+  await untilStored((now) => now["src/b.npk"]?.endsWith("// one\n three four"));
   await here.kept();
   assert.equal(await here.close(), false);
 

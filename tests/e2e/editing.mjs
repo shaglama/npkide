@@ -361,6 +361,47 @@ try {
   page.once("dialog", (d) => d.accept());
   await button("Reload").click();
   await waitForText("int32:a=1i32;");
+
+  // --- A save formats -----------------------------------------------------------
+  // Not a file that had a layout of its own when it was opened.
+  await goTo(5, 11);
+  await keys.type(" // note");
+  await keys.press("Control+s");
+  await says("Saved src/messy.npk · kept its own layout");
+  assert.equal(await disk("messy.npk"), MESSY.replace("pass a;", "pass a; // note"));
+  // Formatted once because the person wants it, it stays so.
+  await button("Format").click();
+  await says("Formatted");
+  await goTo(5, 5);
+  await keys.type("a=a+1i32;");
+  await keys.press("Enter");
+  await keys.press("ArrowUp");
+  await keys.press("End");
+  await cursorAt(5, 14);
+  await keys.press("Control+s");
+  await waitForText("a = a + 1i32;");
+  await says("Saved src/messy.npk");
+  assert.ok(!(await status.innerText()).includes("layout"));
+  const neat = "mod:messy;\n\nfunc:g = int32() {\n    int32:a = 1i32;\n    ";
+  assert.equal(await disk("messy.npk"), `${neat}a = a + 1i32;\n    pass a; // note\n};\n`);
+  await cursorAt(5, 18);
+  // It is one step back, and saved text is what is on disk.
+  assert.equal(await button("Save all").count(), 0);
+  await keys.press("Control+z");
+  await waitForText("a=a+1i32;");
+  await page.getByText("1 unsaved", { exact: true }).waitFor();
+  // The settings can do without.
+  await tab("Settings").click();
+  const formats = page.getByRole("button", { name: "Format on save" });
+  assert.equal(await formats.getAttribute("aria-pressed"), "true");
+  await formats.click();
+  await page.locator('[aria-label="Format on save"][aria-pressed="false"]').waitFor();
+  assert.match(await readFile(join(work.root, ".nitpick", "ide.toml"), "utf8"), /format_on_save = false/);
+  await keys.press("Control+s");
+  await says("Saved src/messy.npk");
+  assert.match(await disk("messy.npk"), /^ {4}a=a\+1i32;$/m);
+  await formats.click();
+  await page.locator('[aria-label="Format on save"][aria-pressed="true"]').waitFor();
   await openFile("other.npk");
   await waitForText("mod:other");
 

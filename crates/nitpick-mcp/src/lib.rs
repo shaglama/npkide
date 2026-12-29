@@ -588,6 +588,45 @@ mod tests {
         Ok(())
     }
 
+    /// The settings say whether a save formats, and a file says whether it has
+    /// the formatter's layout.
+    #[tokio::test]
+    async fn a_save_formats_where_the_settings_want_it() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let format = |on_save: bool| {
+            let body = json!({"content": "mod:a;\nint32:x=1i32;\n", "onSave": on_save});
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, "/api/workbench/format", body.to_string()).await }
+        };
+        let (_, answer) = format(true).await?;
+        assert_eq!(answer["formattedText"], "mod:a;\nint32:x = 1i32;\n");
+        std::fs::create_dir(dir.path().join(".nitpick"))?;
+        std::fs::write(
+            dir.path().join(".nitpick/ide.toml"),
+            "[formatter]\nformat_on_save = false\n",
+        )?;
+        let (status, answer) = format(true).await?;
+        assert_eq!(
+            (status, answer),
+            (StatusCode::OK, json!({"changed": false}))
+        );
+        // Asked for by hand, it is done all the same.
+        assert_eq!(format(false).await?.1["changed"], true);
+
+        for (rel, text, formatted) in [
+            ("neat.npk", "mod:neat;\nint32:x = 1i32;\n", json!(true)),
+            ("other.npk", "mod:other;\nint32:x=1i32;\n", json!(false)),
+            ("notes.md", "*  x\n", Value::Null),
+        ] {
+            std::fs::write(dir.path().join(rel), text)?;
+            let uri = format!("/api/workbench/file?relPath={rel}");
+            let (status, file) = get_json(&app, &token, &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{file}");
+            assert_eq!(file["formatted"], formatted, "{rel}");
+        }
+        Ok(())
+    }
+
     /// With a range, formatting answers what to change in those lines and
     /// leaves the others alone.
     #[tokio::test]
