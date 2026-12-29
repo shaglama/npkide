@@ -2,7 +2,6 @@ import type {
   DocCard,
   DocSection,
   DualOptDiffResponse,
-  NitpickIdeConfigV1,
   TextEditHunk,
   TrapReport,
 } from "@nitpick/protocol";
@@ -56,6 +55,7 @@ import {
   runTrap,
   searchDocs,
   type AnalyzePayload,
+  type ConfigAnswer,
   type ChatSnapshot,
   type RevealRequest,
 } from "./apiClient.js";
@@ -318,7 +318,7 @@ export function App() {
   const searchId = useRef(0);
   const [docsQuery, setDocsQuery] = useState("failsafe");
   const [docSection, setDocSection] = useState<DocSection | null>(null);
-  const [config, setConfig] = useState<NitpickIdeConfigV1 | null>(null);
+  const [settings, setSettings] = useState<ConfigAnswer | null>(null);
   const [doctor, setDoctor] = useState<Record<string, DoctorEntry>>();
   const [chat, setChat] = useState<ChatSnapshot | null>(null);
   const [unsent] = useState(noUnsentTexts);
@@ -469,7 +469,7 @@ export function App() {
   useEffect(() => {
     if (!online) return;
     void fetchDoctor().then((data) => setDoctor(data ?? undefined));
-    void fetchConfig().then(setConfig);
+    void fetchConfig().then(setSettings);
     void search("failsafe");
     void fetchOllamaModels().then(setModels);
   }, [online, search]);
@@ -1192,9 +1192,13 @@ export function App() {
         }}
       />
     ),
-    settings: config ? (
+    settings: !settings ? (
+      <Empty>Reading the settings...</Empty>
+    ) : "error" in settings ? (
+      <Empty>{`Settings unavailable · ${settings.error}`}</Empty>
+    ) : (
       <SettingsPane
-        config={config}
+        config={settings.config}
         {...(doctor ? { doctor } : {})}
         workspaceRoot={workspaceRoot}
         onRefreshDoctor={() => {
@@ -1211,13 +1215,11 @@ export function App() {
           }
           invalidate();
           if (active) monaco.editor.setModelMarkers(active.model, "nitpickd", []);
-          setConfig(res.config);
+          setSettings(res);
           setStatus("Updated .nitpick/ide.toml");
           return null;
         }}
       />
-    ) : (
-      <Empty>Configuration unavailable · check .nitpick/ide.toml</Empty>
     ),
     chat: (
       <InvertedChatDock

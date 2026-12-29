@@ -13,7 +13,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkspaceManifestPort;
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, TableLike};
 
 pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     let (extra_picky, debounce, trigger, tier1_rlimit) = match profile {
@@ -58,9 +58,19 @@ pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
 /// request is held to the same range.
 pub const FORMATTER_MAX_WIDTH: std::ops::RangeInclusive<u32> = 60..=200;
 
-fn config_error(detail: impl std::fmt::Display) -> NitpickProtoError {
+/// The tables of a settings file. Beside them it can choose a `profile`.
+const SECTIONS: [&str; 4] = ["toolchain", "formatter", "verify", "mcp_server"];
+
+/// Says what is wrong and in which of the two files.
+fn config_error(in_workspace: bool, detail: impl std::fmt::Display) -> NitpickProtoError {
+    let file = if in_workspace {
+        ".nitpick/ide.toml".to_owned()
+    } else {
+        let own = user_global_config_path();
+        own.map_or_else(|| "your own file".to_owned(), |p| p.display().to_string())
+    };
     NitpickProtoError::StorageOrIo {
-        detail: format!("invalid IDE settings: {detail}"),
+        detail: format!("invalid IDE settings in {file}: {detail}"),
     }
 }
 
@@ -72,29 +82,41 @@ fn layered_config(
     workspace: Option<&toml::Value>,
 ) -> ProtoResult<LayeredIdeConfig> {
     let mut profile = IdeProfile::Standard;
-    for layer in [user, workspace].into_iter().flatten() {
+    for (layer, is_workspace) in [(user, false), (workspace, true)] {
+        let Some(layer) = layer.and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let known = |name: &&String| *name == "profile" || SECTIONS.contains(&name.as_str());
+        if let Some(name) = layer.keys().find(|name| !known(name)) {
+            let detail = format!(
+                "unknown setting {name}; it can have profile and the tables {}",
+                SECTIONS.join(", ")
+            );
+            return Err(config_error(is_workspace, detail));
+        }
         if let Some(value) = layer.get("profile") {
             profile = value
                 .clone()
                 .try_into()
-                .map_err(|e| config_error(format!("profile: {e}")))?;
+                .map_err(|e| config_error(is_workspace, format!("profile: {e}")))?;
         }
     }
     let mut cfg = profile_defaults(profile);
     for (layer, is_workspace) in [(user, false), (workspace, true)] {
         let Some(layer) = layer else { continue };
-        let mut effective = toml::Value::try_from(&cfg).map_err(config_error)?;
-        for section in ["toolchain", "formatter", "verify", "mcp_server"] {
+        let wrong = |detail: String| config_error(is_workspace, detail);
+        let mut effective = toml::Value::try_from(&cfg).map_err(|e| wrong(e.to_string()))?;
+        for section in SECTIONS {
             let Some(values) = layer.get(section) else {
                 continue;
             };
             let values = values
                 .as_table()
-                .ok_or_else(|| config_error(format!("{section} must be a table")))?;
+                .ok_or_else(|| wrong(format!("{section} must be a table")))?;
             let target = effective
                 .get_mut(section)
                 .and_then(toml::Value::as_table_mut)
-                .ok_or_else(|| config_error(section))?;
+                .ok_or_else(|| wrong(section.to_owned()))?;
             for (key, value) in values {
                 // A checkout may tighten access. It cannot select an executable
                 // or reverse a restriction from the user's own file.
@@ -107,10 +129,10 @@ fn layered_config(
                 target.insert(key.clone(), value.clone());
             }
         }
-        let mut next: LayeredIdeConfig = effective.try_into().map_err(config_error)?;
+        let mut next: LayeredIdeConfig = effective.try_into().map_err(|e| wrong(e.to_string()))?;
         if !next.mcp_server.require_diff_approval {
-            return Err(config_error(
-                "mcp_server.require_diff_approval must be true",
+            return Err(wrong(
+                "mcp_server.require_diff_approval must be true".to_owned(),
             ));
         }
         if is_workspace {
@@ -176,7 +198,7 @@ fn layered_config(
             ),
         ] {
             if !(min..=max).contains(&value) {
-                return Err(config_error(format!("{key} must be in {min}..={max}")));
+                return Err(wrong(format!("{key} must be in {min}..={max}")));
             }
         }
         cfg = next;
@@ -184,24 +206,28 @@ fn layered_config(
     Ok(cfg)
 }
 
-fn merge_toml_edit_table(target: &mut toml_edit::Table, patch: &toml_edit::Table) {
-    for (k, v) in patch.iter() {
-        if let Some(patch_tbl) = v.as_table() {
-            if let Some(existing_tbl) = target.get_mut(k).and_then(toml_edit::Item::as_table_mut) {
-                merge_toml_edit_table(existing_tbl, patch_tbl);
-                continue;
+/// Writes what `patch` sets into `target` and leaves the rest as it is: the
+/// order, the comments, and whether a table is written as `[formatter]`, as
+/// `formatter = { … }` or with dots.
+fn merge_tables(target: &mut dyn TableLike, patch: &dyn TableLike) {
+    for (key, new) in patch.iter() {
+        let Some(old) = target.get_mut(key) else {
+            target.insert(key, new.clone());
+            continue;
+        };
+        if let (Some(table), Some(patch)) = (old.as_table_like_mut(), new.as_table_like()) {
+            merge_tables(table, patch);
+            // New values came with the spacing they had in the patch.
+            if let Some(table) = old.as_inline_table_mut() {
+                table.fmt();
             }
+            continue;
         }
-        if let Some(existing) = target.get_mut(k) {
-            // Preserve leading/trailing decor comments when replacing scalar values
-            if let (Some(old_val), Some(new_val)) = (existing.as_value(), v.as_value()) {
-                let mut cloned = new_val.clone();
-                *cloned.decor_mut() = old_val.decor().clone();
-                *existing = toml_edit::Item::Value(cloned);
-                continue;
-            }
+        let mut new = new.clone();
+        if let (Some(old), Some(new)) = (old.as_value(), new.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
         }
-        target.insert(k, v.clone());
+        *old = new;
     }
 }
 
@@ -547,10 +573,10 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
                     detail: format!("invalid existing TOML in {}: {e}", ws_cfg_path.display()),
                 })?;
 
-        merge_toml_edit_table(doc.as_table_mut(), patch_doc.as_table());
+        merge_tables(doc.as_table_mut(), patch_doc.as_table());
         // Validate the complete result before replacing a working file.
         let text = doc.to_string();
-        let updated = toml::from_str(&text).map_err(config_error)?;
+        let updated = toml::from_str(&text).map_err(|e| config_error(true, e))?;
         let user = user_global_config_path()
             .map(|p| read_config_layer(&p))
             .transpose()?
@@ -889,6 +915,70 @@ mod tests {
         })?;
         assert!(written.contains("# Team header comment"));
         assert!(written.contains("# Keep this note"));
+        Ok(())
+    }
+
+    /// A section can be written in three ways, and a saved setting joins what
+    /// is there in each of them.
+    #[tokio::test]
+    async fn saving_a_setting_keeps_the_others_of_its_section(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (before, after) in [
+            (
+                "formatter = { indent_spaces = 2 } # ours\nprofile = \"learner\"\n",
+                "formatter = { indent_spaces = 2, max_width = 120 } # ours\nprofile = \"learner\"\n",
+            ),
+            (
+                "formatter = { max_width = 80, indent_spaces = 2 }\n",
+                "formatter = { max_width = 120, indent_spaces = 2 }\n",
+            ),
+            (
+                "formatter.indent_spaces = 2\n\n[verify]\ntrigger = \"manual\"\n",
+                "formatter.indent_spaces = 2\nformatter.max_width = 120\n\n[verify]\ntrigger = \"manual\"\n",
+            ),
+            (
+                "[formatter] # ours\nindent_spaces = 2\n",
+                "[formatter] # ours\nindent_spaces = 2\nmax_width = 120\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(".nitpick/ide.toml");
+            std::fs::create_dir(dir.path().join(".nitpick"))?;
+            std::fs::write(&path, before)?;
+            let root = dir.path().display().to_string();
+            for patch in [
+                "[formatter]\nmax_width = 120\n",
+                "formatter = { max_width = 120 }\n",
+            ] {
+                let saved = WorkspaceManifestService::new()
+                    .save_ide_config_patch(&root, patch)
+                    .await?;
+                assert_eq!(saved.formatter.max_width, 120, "{before}");
+                assert_eq!(saved.formatter.indent_spaces, 2, "{before}");
+                assert_eq!(std::fs::read_to_string(&path)?, after);
+            }
+        }
+        Ok(())
+    }
+
+    /// `[mcp]` with `enabled = false` would otherwise leave the server on and
+    /// say nothing.
+    #[test]
+    fn a_section_that_does_not_exist_is_refused() -> ProtoResult<()> {
+        for text in [
+            "[mcp]\nenabled = false\n",
+            "Profile = \"learner\"\n",
+            "indent_spaces = 2\n",
+            "verify.trigger = \"manual\"\nformater.max_width = 80\n",
+        ] {
+            let layer: toml::Value = toml::from_str(text).map_err(|e| config_error(true, e))?;
+            for (user, workspace) in [(Some(&layer), None), (None, Some(&layer))] {
+                let refused = layered_config(user, workspace);
+                let why = refused.map_or_else(|e| e.to_string(), |_| "accepted".to_owned());
+                assert!(why.contains("unknown setting"), "{text}: {why}");
+                assert!(why.contains("mcp_server"), "{text}: {why}");
+            }
+        }
         Ok(())
     }
 

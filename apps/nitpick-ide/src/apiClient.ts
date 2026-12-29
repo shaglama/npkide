@@ -524,34 +524,28 @@ export async function decideProposal(
   }
 }
 
-export async function fetchConfig(): Promise<NitpickIdeConfigV1 | null> {
+/** The settings in effect, or why there are none. */
+export type ConfigAnswer = { config: NitpickIdeConfigV1 } | { error: string };
+
+async function askConfig(init?: RequestInit): Promise<ConfigAnswer> {
   try {
-    const res = await apiFetch("/api/workbench/config");
-    if (!res.ok) return null;
-    return (await res.json()) as NitpickIdeConfigV1;
+    const res = await apiFetch("/api/workbench/config", init);
+    if (res.ok) return { config: (await res.json()) as NitpickIdeConfigV1 };
+    const detail = await res.json().catch(() => null);
+    return { error: detail?.error ?? `nitpickd answered with HTTP ${res.status}` };
   } catch {
-    return null;
+    return { error: "Could not reach nitpickd" };
   }
 }
 
-export async function patchConfig(
-  tomlPatch: string,
-): Promise<{ config: NitpickIdeConfigV1 } | { error: string }> {
-  try {
-    const res = await apiFetch("/api/workbench/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ toml_patch: tomlPatch }),
-    });
-    if (!res.ok) {
-      const detail = await res.json().catch(() => null);
-      return { error: detail?.error ?? `Config update failed (HTTP ${res.status})` };
-    }
-    return { config: (await res.json()) as NitpickIdeConfigV1 };
-  } catch {
-    return { error: "Could not reach nitpickd to update settings" };
-  }
-}
+export const fetchConfig = (): Promise<ConfigAnswer> => askConfig();
+
+export const patchConfig = (tomlPatch: string): Promise<ConfigAnswer> =>
+  askConfig({
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ toml_patch: tomlPatch }),
+  });
 
 /** Local Ollama models, or `null` when Ollama (or nitpickd) is unreachable. */
 export async function fetchOllamaModels(): Promise<string[] | null> {

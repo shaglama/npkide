@@ -260,6 +260,14 @@ try {
   assert.equal(await page.getByLabel("Theme", { exact: true }).inputValue(), "anvil-high-contrast");
   assert.equal(await page.locator("body").getAttribute("data-theme"), "anvil-high-contrast");
   assert.deepEqual(errors, []);
+  // A settings file that cannot be used says why, in place of the settings.
+  await writeFile(join(root, ".nitpick/ide.toml"), "[mcp]\nenabled = false\n");
+  allowed.text = "500 (Internal Server Error)";
+  await page.reload();
+  await filesListed();
+  await tab("Settings").click();
+  await page.getByText(".nitpick/ide.toml: unknown setting mcp").waitFor();
+  assert.deepEqual(errors, []);
   console.log("Browser checks passed");
 } catch (error) {
   if (page) await parts(page).report("browser");
