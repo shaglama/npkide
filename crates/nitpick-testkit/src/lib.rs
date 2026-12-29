@@ -268,7 +268,7 @@ impl SyntaxEnginePort for MockSyntaxEngine {
             start_col: 0,
             length: 4,
             token_type: "keyword".to_owned(),
-            modifiers: vec!["nitpick.neverFails".to_owned()],
+            modifiers: vec!["neverFails".to_owned()],
         }]
     }
 

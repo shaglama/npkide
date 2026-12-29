@@ -1175,12 +1175,6 @@ fn token_in<'a>(
     None
 }
 
-/// The token whose bytes hold `offset`, with the code inside a template
-/// literal's `&{ ... }` read as code. `None` at the end of the text.
-pub fn token_holding(source: &str, offset: usize) -> Option<TokenAt<'_>> {
-    neighbours(source, offset).holding
-}
-
 /// The token a pointer at `offset` means. Between two tokens the one that
 /// is not white space wins, so the place just after a name still means the
 /// name, and the very end of the text means its last token.
@@ -1832,7 +1826,7 @@ mod tests {
         assert_eq!(pointed(source, " of ").0, SyntaxKind::TemplateString);
         // Offsets are places in the whole text.
         let count = source.find("count").unwrap_or(0);
-        let found = token_holding(source, count + 2);
+        let found = neighbours(source, count + 2).holding;
         assert_eq!(
             found.map(|t| (t.start, t.end)),
             Some((count, count + "count".len()))
@@ -1936,7 +1930,7 @@ mod tests {
         // Just after `a`, on the blank before `=`.
         assert_eq!(token_under_pointer(source, 1).map(|t| t.text), Some("a"));
         assert_eq!(
-            token_holding(source, 1).map(|t| t.kind),
+            neighbours(source, 1).holding.map(|t| t.kind),
             Some(SyntaxKind::Whitespace)
         );
         // The end of a line comment is still the comment.
@@ -1950,7 +1944,7 @@ mod tests {
             token_under_pointer(source, source.len()).map(|t| t.text),
             Some("c")
         );
-        assert_eq!(token_holding(source, source.len()), None);
+        assert_eq!(neighbours(source, source.len()).holding, None);
         assert_eq!(token_under_pointer(source, source.len() + 5), None);
         assert_eq!(token_under_pointer("", 0), None);
         // A template that never closes, and one cut inside its code.

@@ -398,7 +398,10 @@ impl NpkcOracle {
             })?;
 
         validate_safe_rel_path(&self.entry_rel_path)?;
-        for rel in snapshot.unsaved_buffers.keys() {
+        // A draft is only ever written into the private copy, so one from
+        // outside the workspace is as harmless as any other.
+        let drafts = snapshot.unsaved_buffers.keys();
+        for rel in drafts.filter(|path| !Path::new(path).is_absolute()) {
             validate_safe_rel_path(rel)?;
         }
 

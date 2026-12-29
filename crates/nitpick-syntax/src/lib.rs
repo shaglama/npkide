@@ -2,6 +2,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod functions;
+pub mod highlight;
 pub mod keywords;
 pub mod lexer;
 pub mod line_index;
@@ -15,10 +16,11 @@ use nitpick_proto::ports::SyntaxEnginePort;
 use sha2::{Digest, Sha256};
 
 pub use crate::functions::{functions, Function};
+pub use crate::highlight::{highlights, Highlight};
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
 pub use crate::lexer::{
-    in_prose, int_literal, lex, token_holding, token_under_pointer, tokens_with_code, IntLiteral,
-    LexToken, NumBase, TokenAt,
+    in_prose, int_literal, lex, token_under_pointer, tokens_with_code, IntLiteral, LexToken,
+    NumBase, TokenAt,
 };
 pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;
@@ -560,97 +562,23 @@ impl SyntaxEnginePort for SyntaxEngine {
     }
 
     fn semantic_tokens(&self, cst: &LosslessCstHandle) -> Vec<SemanticTokenRow> {
-        let (tokens, _) = lex(&cst.lossless_text);
-        let mut out = Vec::new();
-        let mut prev_kind: Option<SyntaxKind> = None;
-        let mut decl_fixed = false;
-        let mut decl_limit = false;
-
-        for tok in &tokens {
-            if tok.kind.is_trivia() {
-                continue;
-            }
-            // Columns are UTF-16 code units (see the lexer), so lengths are too;
-            // counting chars would shorten astral-plane tokens by one per char.
-            let len =
-                u32::try_from(tok.text.chars().map(char::len_utf16).sum::<usize>()).unwrap_or(0);
-            let line_zero = tok.line.saturating_sub(1);
-            let col_zero = tok.col.saturating_sub(1);
-            let mut modifiers: Vec<String> = Vec::new();
-            let token_type = match tok.kind {
-                SyntaxKind::Keyword => {
-                    match tok.text {
-                        "wild" | "wildx" => modifiers.push("nitpick.wildMemory".to_owned()),
-                        "fixed" => {
-                            decl_fixed = true;
-                            modifiers.push("nitpick.fixedBinding".to_owned());
-                        }
-                        "limit" => {
-                            decl_limit = true;
-                            modifiers.push("nitpick.limitGuarded".to_owned());
-                        }
-                        "never" | "raw" => modifiers.push("nitpick.neverFails".to_owned()),
-                        _ => {}
-                    }
-                    "keyword"
+        let text = &cst.lossless_text;
+        let lines = LineIndex::new(text);
+        // Columns are UTF-16 code units, so lengths are too.
+        let units = |t: &str| t.chars().map(char::len_utf16).sum::<usize>();
+        highlights(text)
+            .into_iter()
+            .map(|h| {
+                let (line, start_col) = lines.position_utf16(h.span.start);
+                SemanticTokenRow {
+                    line,
+                    start_col,
+                    length: u32::try_from(units(&text[h.span])).unwrap_or(0),
+                    token_type: h.token_type.to_owned(),
+                    modifiers: h.modifiers.into_iter().map(str::to_owned).collect(),
                 }
-                SyntaxKind::TrapUnwrap
-                | SyntaxKind::TrapPanic
-                | SyntaxKind::QuestionQuestionBang => {
-                    modifiers.push("nitpick.trappingSite".to_owned());
-                    "operator"
-                }
-                SyntaxKind::RawOp => {
-                    modifiers.push("nitpick.neverFails".to_owned());
-                    "operator"
-                }
-                SyntaxKind::BorrowMut | SyntaxKind::BorrowImm => "operator",
-                SyntaxKind::IntLit | SyntaxKind::FloatLit => "number",
-                SyntaxKind::InvalidPrefixNum => "invalid",
-                SyntaxKind::StringLit
-                | SyntaxKind::RawStringLit
-                | SyntaxKind::BlockStringLit
-                | SyntaxKind::TemplateString
-                | SyntaxKind::CharLit => "string",
-                SyntaxKind::Ident => {
-                    if prev_kind == Some(SyntaxKind::Colon) {
-                        if decl_fixed {
-                            modifiers.push("nitpick.fixedBinding".to_owned());
-                            decl_fixed = false;
-                        }
-                        if decl_limit {
-                            modifiers.push("nitpick.limitGuarded".to_owned());
-                            decl_limit = false;
-                        }
-                    }
-                    "variable"
-                }
-                SyntaxKind::Semi
-                | SyntaxKind::Eq
-                | SyntaxKind::LBrace
-                | SyntaxKind::RBrace
-                | SyntaxKind::Comma
-                | SyntaxKind::RParen => {
-                    decl_fixed = false;
-                    decl_limit = false;
-                    prev_kind = Some(tok.kind);
-                    continue;
-                }
-                _ => {
-                    prev_kind = Some(tok.kind);
-                    continue;
-                }
-            };
-            prev_kind = Some(tok.kind);
-            out.push(SemanticTokenRow {
-                line: line_zero,
-                start_col: col_zero,
-                length: len,
-                token_type: token_type.to_owned(),
-                modifiers,
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     fn syntax_quickfixes(&self, cst: &LosslessCstHandle) -> Vec<CodeFix> {

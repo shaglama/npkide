@@ -33,4 +33,6 @@ Ensure `nitpickd` (from `npkide-<version>-linux-x86_64.tar.gz`) is on `PATH`, or
 | `:NitpickFormat` | Format the current buffer asynchronously using `npkfmt`. |
 | `:NitpickRestart` | Stop and re-attach `nitpickd` on open Nitpick buffers. |
 
-Standard Neovim LSP actions (`vim.lsp.buf.definition`, `references`, `hover`, `code_action`, `document_symbol`, `workspace_symbol`, semantic tokens, and folding) are provided automatically by `nitpickd --lsp`.
+Standard Neovim LSP actions are provided by `nitpickd --lsp`: `vim.lsp.buf.definition`, `references`, `document_highlight`, `rename`, `hover`, `signature_help`, `code_action`, `document_symbol` and `workspace_symbol`, completion, semantic tokens, and folding.
+
+Names are followed through imports, scopes and types. A rename covers every file of the project, and is refused with the reason when it would change what a name means somewhere. Completion of a name from another file adds the `use` line it needs.

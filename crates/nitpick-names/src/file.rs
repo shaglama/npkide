@@ -957,12 +957,17 @@ impl<'a> Reader<'a> {
         }
         if last > first {
             let written = self.start(first)..self.end(last);
-            let text: String = (first..last)
-                .filter_map(|i| self.get(i))
-                .map(|t| t.text)
-                .collect();
+            // As written, on one line and without comments: `Pair<A, B>:Ord`.
+            let tokens = (first..last).filter_map(|i| self.get(i));
+            let name = tokens.fold(String::new(), |mut name, t| {
+                name.push_str(t.text);
+                if t.kind == SyntaxKind::Comma {
+                    name.push(' ');
+                }
+                name
+            });
             let decl = &mut self.out.decls[decl];
-            decl.name = text;
+            decl.name = name;
             decl.name_span = written;
         }
         self.skip(SyntaxKind::Eq);

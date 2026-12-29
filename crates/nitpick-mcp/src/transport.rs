@@ -97,7 +97,7 @@ impl AppState {
         ui_dist: Option<PathBuf>,
     ) -> Result<Self, String> {
         // Before the state folder is made for it.
-        refuse_wide_workspace(&workspace_root, std::env::var_os("HOME").map(PathBuf::from))?;
+        refuse_wide_workspace(&workspace_root)?;
         let state_dir =
             crate::auth::workspace_state_dir(&workspace_root).map_err(|e| e.to_string())?;
         Self::build_with_state(workspace_root, bearer_token, ui_dist, state_dir)
@@ -111,7 +111,7 @@ impl AppState {
         ui_dist: Option<PathBuf>,
         state_dir: PathBuf,
     ) -> Result<Self, String> {
-        refuse_wide_workspace(&workspace_root, std::env::var_os("HOME").map(PathBuf::from))?;
+        refuse_wide_workspace(&workspace_root)?;
         let docs = OfflineDocsIndex::from_bundled().map_err(|e| e.to_string())?;
         let chat_db = state_dir.join("workbench.sqlite3");
         let z3_db = state_dir.join("z3_cache.sqlite3");
@@ -209,37 +209,17 @@ pub fn socket_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Refuses to serve the file system root, the user's home folder or a folder
-/// that holds it. The workbench API and an MCP client with the bearer can
-/// read any file under `root`, `~/.ssh` included. `root` is canonical.
-fn refuse_wide_workspace(root: &Path, home: Option<PathBuf>) -> Result<(), String> {
-    if root.parent().is_none() {
-        return Err(format!(
-            "refusing to serve the file system root ({}); open a project folder",
+/// Refuses to serve a folder that is no project. The workbench API and an MCP
+/// client with the bearer can read any file under `root`, `~/.ssh` included.
+/// `root` is canonical.
+fn refuse_wide_workspace(root: &Path) -> Result<(), String> {
+    match nitpick_hir::too_wide(root) {
+        Some(why) => Err(format!(
+            "refusing to serve {}: it {why}; open a project folder",
             root.display()
-        ));
+        )),
+        None => Ok(()),
     }
-    let home = home.filter(|h| h.is_absolute()).map(|h| {
-        // A `..` after a folder that does not exist cannot be resolved, so
-        // it is taken out by name first.
-        h.canonicalize().unwrap_or_else(|_| {
-            let mut named = PathBuf::new();
-            for part in h.components() {
-                match part {
-                    std::path::Component::ParentDir => _ = named.pop(),
-                    part => named.push(part),
-                }
-            }
-            named.canonicalize().unwrap_or(named)
-        })
-    });
-    if home.is_some_and(|h| h.starts_with(root)) {
-        return Err(format!(
-            "refusing to serve {}: it is or holds your home folder; open a project folder",
-            root.display()
-        ));
-    }
-    Ok(())
 }
 
 pub fn build_router(state: AppState) -> Router {

@@ -561,6 +561,7 @@ pub mod domain {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ShadowWorkspaceSnapshot {
         pub workspace_root: String,
+        /// Texts by path from the root, or by absolute path outside it.
         pub unsaved_buffers: BTreeMap<String, String>,
         pub extra_picky_no_wildx: bool,
     }

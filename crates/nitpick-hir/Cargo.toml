@@ -1,6 +1,6 @@
 [package]
 name = "nitpick-hir"
-description = "Salsa-style early-cutoff ItemTree and comment-preserving nitpick.toml / .nitpick/ide.toml loader (WP-11)"
+description = "Layered settings: nitpick.toml, .nitpick/ide.toml and the user's own, edited without losing comments (WP-11)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,7 @@ workspace = true
 
 [dependencies]
 nitpick-proto = { workspace = true }
-nitpick-syntax = { path = "../nitpick-syntax" }
 async-trait = { workspace = true }
-blake3 = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }

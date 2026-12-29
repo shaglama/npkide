@@ -24,6 +24,15 @@ impl ClientSink {
     fn send(&self, message: Message) -> Result<(), String> {
         (self.0)(message)
     }
+
+    /// Shows the user a line of text that is no error.
+    pub(crate) fn show_message(&self, text: &str) -> Result<(), String> {
+        const INFO: u32 = 3;
+        self.send(Message::Notification(Notification::new(
+            "window/showMessage".to_owned(),
+            json!({"type": INFO, "message": text}),
+        )))
+    }
 }
 
 impl std::fmt::Debug for ClientSink {
@@ -248,6 +257,18 @@ fn compiler_diagnostic(diag: &CompilerDiagnostic, text: Option<&str>) -> Value {
 }
 
 impl Published {
+    /// The URI of a file: the client's own spelling when it has the file open.
+    fn uri_for(&self, path: &Path) -> String {
+        let plain = path_to_file_uri(path);
+        if self.texts.contains_key(&plain) {
+            return plain;
+        }
+        let mut open = self.texts.keys();
+        open.find(|uri| file_uri_to_path(uri).as_deref() == Some(path))
+            .cloned()
+            .unwrap_or(plain)
+    }
+
     /// Registers a compiler run for `uri` and returns its number, or `None`
     /// when one is already in flight for that file. Then the request is
     /// remembered instead: every save used to start its own compiler, so a
@@ -437,7 +458,12 @@ impl RunGuard {
                 .texts
                 .iter()
                 .filter_map(|(u, text)| {
-                    Some((rel_path(&root, &file_uri_to_path(u)?)?, text.clone()))
+                    // One outside the root, such as a library in another open
+                    // folder, goes by its whole path.
+                    let path = file_uri_to_path(u)?;
+                    let name = rel_path(&root, &path)
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    Some((name, text.clone()))
                 })
                 .collect()
         };
@@ -476,7 +502,7 @@ impl RunGuard {
                     let file = diagnostic_file(&root, entry_rel, &diag.rel_path);
                     let target = file
                         .as_deref()
-                        .map_or_else(|| uri.clone(), path_to_file_uri);
+                        .map_or_else(|| uri.clone(), |path| state.uri_for(path));
                     let on_disk;
                     let text = if let Some(source) = state.texts.get(&target) {
                         Some(source.as_str())

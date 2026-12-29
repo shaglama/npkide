@@ -193,7 +193,21 @@ def lsp_workspace(root: Path) -> None:
             "context": {"includeDeclaration": True},
         }, 7)
         refs = reply(7)
-        assert len(refs) >= 2 and {r["uri"] for r in refs} == {uri, (src / "helper.npk").as_uri()}, refs
+        helper_uri = (src / "helper.npk").as_uri()
+        assert [r["uri"] for r in refs] == [helper_uri, uri], refs
+        here = {"textDocument": doc, "position": {"line": 4, "character": 24}}
+        send("textDocument/rename", {**here, "newName": "double"}, 10)
+        changes = reply(10)["changes"]
+        assert {file: [e["range"]["start"] for e in edits] for file, edits in changes.items()} == {
+            helper_uri: [{"line": 1, "character": 9}], uri: [{"line": 4, "character": 22}],
+        }, changes
+        send("textDocument/completion", here, 11)
+        offered = {i["label"]: i for i in reply(11)["items"]}
+        assert offered["twice"]["detail"].startswith("pub func:twice"), offered.keys()
+        send("textDocument/signatureHelp", {
+            "textDocument": doc, "position": {"line": 4, "character": 28},
+        }, 12)
+        assert reply(12)["signatures"][0]["parameters"] == [{"label": "int32:n"}]
         if shutil.which("npkc") or os.environ.get("NPKC"):
             # npkc emits a byte column. The editor counts UTF-16 code units.
             diags = compiler_says(1, "NITPICK-RESOLVE-002")

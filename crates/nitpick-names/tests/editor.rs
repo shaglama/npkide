@@ -507,6 +507,65 @@ fn an_outline_nests_what_is_written_inside() {
     assert_eq!(outline("missing.npk"), [""; 0]);
 }
 
+/// However a declaration is spelled, and also when it is not finished.
+#[test]
+fn an_outline_names_every_declaration() {
+    let work = Work::new();
+    let source = "\
+// see func:wrong and struct:Wrong, which this comment only mentions
+mod:shapes;
+mod:util;
+
+/* pub func:also_wrong */
+func : spaced = int32() { pass 1i32; };
+pub struct:Pair<A, B> = { A:left; B:right; };
+trait:Ord = { func:cmp = int32(Self:self, Self:other); type:Item; };
+impl:Pair:Ord = { };
+impl:<T: Ord>:Box<T>:Ord = { };
+impl:<A,
+      B>:Pair<A, B> = { };
+Rules<Point>:r_q1 = { $.x >= 0i32, $.y >= 0i32 };
+unit:metre;
+";
+    work.write("odd.npk", source);
+    let names: Vec<(Kind, String)> = work
+        .editor()
+        .outline(&work.path("odd.npk"))
+        .into_iter()
+        .map(|e| (e.kind, e.name))
+        .collect();
+    let shown: Vec<(Kind, &str)> = names.iter().map(|(k, n)| (*k, n.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Module, "util"),
+            (Kind::Function, "spaced"),
+            (Kind::Struct, "Pair"),
+            (Kind::Trait, "Ord"),
+            (Kind::Impl, "impl Pair:Ord"),
+            (Kind::Impl, "impl Box<T>:Ord"),
+            (Kind::Impl, "impl Pair<A, B>"),
+            (Kind::Rules, "r_q1"),
+            (Kind::Unit, "metre"),
+        ]
+    );
+    // An editor refuses an outline with an empty name in it.
+    for broken in [
+        "impl",
+        "func:",
+        "struct = {};",
+        "Rules<",
+        "impl: = {};",
+        "func:f",
+    ] {
+        work.write("broken.npk", broken);
+        for entry in work.editor().outline(&work.path("broken.npk")) {
+            assert!(!entry.name.trim().is_empty(), "{broken}: {entry:?}");
+            assert!(entry.name_span.end <= broken.len() && entry.span.end <= broken.len());
+        }
+    }
+}
+
 #[test]
 fn the_project_is_searched_by_name() {
     let mut work = Work::new();
