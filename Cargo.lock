@@ -710,6 +710,7 @@ dependencies = [
  "nitpick-harness-out",
  "nitpick-hir",
  "nitpick-limits",
+ "nitpick-names",
  "nitpick-oracle",
  "nitpick-pkg",
  "nitpick-proto",
@@ -742,6 +743,7 @@ name = "nitpick-names"
 version = "0.1.1"
 dependencies = [
  "nitpick-syntax",
+ "serde",
  "tempfile",
 ]
 

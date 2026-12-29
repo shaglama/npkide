@@ -9,7 +9,8 @@ adoptUiToken();
 const rootEl = document.getElementById("root");
 if (rootEl) {
   const root = createRoot(rootEl);
-  void needsWorkbenchLink().then((refused) =>
+  const show = async () => {
+    const refused = await needsWorkbenchLink();
     root.render(
       refused ? (
         <main className="npk-needs-link" role="alert">
@@ -25,6 +26,12 @@ if (rootEl) {
           <App />
         </StrictMode>
       ),
-    ),
-  );
+    );
+  };
+  void show();
+  // The link opened in this same tab changes the address and loads nothing:
+  // on the page above, or when nitpickd was started again with a new key.
+  window.addEventListener("hashchange", () => {
+    if (adoptUiToken()) void show();
+  });
 }

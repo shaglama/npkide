@@ -23,6 +23,7 @@ import {
   DebugTrapPane,
   DiffOptLocksPane,
   FailsafePane,
+  FindPane,
   InvertedChatDock,
   LimitStudioPane,
   OfflineDocsPane,
@@ -618,5 +619,44 @@ describe("Proof and trap reports", () => {
     expect(settingsHtml).toContain("/tmp/demo-ws");
     expect(settingsHtml).toContain("Re-run Doctor");
     expect(settingsHtml).toContain(">Apply</button>");
+  });
+});
+
+describe("FindPane", () => {
+  const row = (relPath: string, label: string, mark?: readonly [number, number]) => ({
+    relPath,
+    line: 3,
+    col: 5,
+    label,
+    detail: "line 3",
+    ...(mark ? { mark } : {}),
+  });
+  const show = (groups: Parameters<typeof FindPane>[0]["groups"]) =>
+    renderToStaticMarkup(
+      <FindPane query="" onQuery={() => {}} summary="2 places" groups={groups} onOpen={() => {}} />,
+    );
+
+  it("marks the name in its line, without the indentation", () => {
+    const html = show([{ title: "a.npk", rows: [row("a.npk", "    pass two;", [9, 12])] }]);
+    expect(html).toContain("pass <mark>two</mark>;");
+    expect(html).toContain('aria-label="a.npk"');
+    expect(html).not.toContain("disabled");
+  });
+
+  it("does not offer to open a file outside the workspace", () => {
+    const html = show([{ title: "/lib/x.npk", rows: [row("/lib/x.npk", "func:x", [5, 6])] }]);
+    expect(html).toContain('disabled="" title="Outside the workspace"');
+  });
+
+  it("shows a thousand rows at most and says so", () => {
+    const rows = Array.from({ length: 900 }, () => row("a.npk", "x"));
+    const html = show([
+      { title: "a.npk", rows },
+      { title: "b.npk", rows },
+      { title: "c.npk", rows },
+    ]);
+    expect(html.match(/npk-find-row/g)).toHaveLength(1000);
+    expect(html).toContain("The first 1000 are shown.");
+    expect(html).not.toContain("c.npk");
   });
 });

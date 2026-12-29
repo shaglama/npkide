@@ -280,6 +280,31 @@ fn completion_offers_what_fits_the_place() {
     assert!(labels(&names).contains(&"string_concat"));
 }
 
+/// An editor asks by itself when a slash or a quote is typed, for the sake of
+/// imports.
+#[test]
+fn a_slash_or_a_quote_offers_only_files() {
+    let mut work = Work::new();
+    let mut typed = |after: &str, around: &str, trigger: &str| {
+        let at = work.type_in("main.npk", after, around);
+        let main = work.path("main.npk");
+        let done = work.editor().complete_after(&main, at, trigger);
+        labels(&done)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let body = "decreases sum {";
+    assert_eq!(typed("mod:main;", "\nuse \"|", "\""), ["./", "../"]);
+    assert_eq!(typed("mod:main;", "\nuse \"./lib/|", "/"), ["shapes.npk"]);
+    // A division, the first half of a comment, and a string.
+    assert_eq!(typed(body, " sum = sum /|", "/"), [""; 0]);
+    assert_eq!(typed(body, " /|", "/"), [""; 0]);
+    assert_eq!(typed(body, " drop f(\"|", "\""), [""; 0]);
+    assert!(typed(body, " p.|", ".").contains(&"flip".to_owned()));
+    assert!(typed(body, " sum = #|", "#").contains(&"twice".to_owned()));
+}
+
 #[test]
 fn completion_knows_what_a_pick_picks_from() {
     let mut work = Work::new();

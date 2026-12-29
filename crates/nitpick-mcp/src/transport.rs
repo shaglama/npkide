@@ -38,6 +38,7 @@ use crate::auth::{
     generate_ephemeral_token_hex, validate_mcp_header_parity, verify_bearer_constant_time,
     verify_origin_allowed, verify_token_constant_time, MCP_VERSIONS,
 };
+use crate::names::{api_names, range, Asked, Names, Window};
 use crate::tools::{
     dispatch_tool_call, get_prompt, list_prompts_payload, list_resource_templates_payload,
     list_resources_payload, list_tools_payload, path_to_file_uri, read_resource,
@@ -63,6 +64,7 @@ pub struct AppState {
     pub z3: Arc<Z3VerifierService>,
     pub diffopt: Arc<DiffOptRunnerService>,
     pub docs: Arc<OfflineDocsIndex>,
+    pub names: Arc<Names>,
     pub wb: Arc<WorkbenchStateStore>,
     pub chat: Arc<SqliteChatStore>,
     pub outbound: Arc<OutboundHarnessService>,
@@ -153,6 +155,7 @@ impl AppState {
             z3: Arc::new(z3),
             diffopt: Arc::new(DiffOptRunnerService::new()),
             docs: Arc::new(docs),
+            names: Arc::default(),
             wb: Arc::new(WorkbenchStateStore::new(workspace_root)),
             chat: Arc::new(chat),
             outbound: Arc::new(OutboundHarnessService::default()),
@@ -241,7 +244,10 @@ pub fn build_router(state: AppState) -> Router {
         let source_limit = || axum::extract::DefaultBodyLimit::max(SOURCE_BODY_LIMIT);
         let api = Router::new()
             .route("/api/workbench/doctor", get(api_doctor))
-            .route("/api/workbench/files", get(api_list_files))
+            .route(
+                "/api/workbench/files",
+                get(api_list_files).post(api_watch_files),
+            )
             .route(
                 "/api/workbench/file",
                 get(api_read_file)
@@ -255,6 +261,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/workbench/hover",
                 post(api_hover).layer(source_limit()),
+            )
+            .route(
+                "/api/workbench/names",
+                post(api_names).layer(source_limit()),
             )
             .route(
                 "/api/workbench/analyze",
@@ -574,12 +584,38 @@ fn hidden_below(root: &Path, folder: &Path) -> bool {
 }
 
 async fn api_list_files(State(state): State<AppState>) -> Json<Value> {
-    let root = state.wb.workspace_root().to_path_buf();
-    let root_display = root.display().to_string();
-    let (files, truncated) = tokio::task::spawn_blocking(move || list_ws_files(&root))
-        .await
-        .unwrap_or_default();
-    Json(json!({ "workspaceRoot": root_display, "files": files, "truncated": truncated }))
+    api_watch_files(State(state), Json(WatchReq::default())).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WatchReq {
+    /// The files whose text on disk the workbench shows.
+    watch: Vec<String>,
+}
+
+/// The file list, and the hash of each watched file as it is now: `null` for
+/// one that is gone. One that cannot be read is left out.
+async fn api_watch_files(State(state): State<AppState>, Json(req): Json<WatchReq>) -> Json<Value> {
+    let root = state.wb.workspace_root().display().to_string();
+    let look = move || {
+        let now = |rel: &str| match state.wb.read_buffer(rel, true) {
+            Ok((_, _, sha256)) => Some(sha256.into()),
+            Err(_) => {
+                let path = state.wb.resolve(rel).ok()?;
+                (!path.exists()).then_some(Value::Null)
+            }
+        };
+        let on_disk: serde_json::Map<String, Value> = req
+            .watch
+            .iter()
+            .filter_map(|rel| Some((rel.clone(), now(rel)?)))
+            .collect();
+        (list_ws_files(state.wb.workspace_root()), on_disk)
+    };
+    let ((files, truncated), on_disk) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    Json(json!({
+        "workspaceRoot": root, "files": files, "truncated": truncated, "onDisk": on_disk,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,9 +666,13 @@ async fn api_write_file(State(state): State<AppState>, Json(req): Json<WriteFile
     } else {
         state.wb.set_unsaved_buffer(&req.rel_path, req.content)
     };
+    if let (Ok(()), true, Ok(path)) = (&result, req.save_to_disk, state.wb.resolve(&req.rel_path)) {
+        state.names.forget(&path);
+    }
     match result {
         Ok(()) => Json(json!({ "ok": true, "relPath": req.rel_path, "saved": req.save_to_disk, "sha256": sha })).into_response(),
-        Err(NitpickProtoError::DiffBaseShaMismatch { .. }) => (StatusCode::CONFLICT, Json(json!({"error": "File changed on disk. Copy your edits or save under a new name before reloading."}))).into_response(),
+        // What is there now (empty: nothing), so that the person can decide.
+        Err(NitpickProtoError::DiffBaseShaMismatch { actual, .. }) => (StatusCode::CONFLICT, Json(json!({"error": format!("{} changed on disk. Copy your edits or save under a new name before reloading.", req.rel_path), "onDisk": actual}))).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
     }
 }
@@ -688,7 +728,8 @@ async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HoverReq {
-    content: String,
+    #[serde(flatten)]
+    window: Window,
     /// One-based line and one-based UTF-16 column, as the editor counts.
     line: u32,
     col: u32,
@@ -696,40 +737,45 @@ struct HoverReq {
 
 /// What the editor shows when the pointer rests on a token: an operator's
 /// row of the Operator Reference, an integer literal's value in every base,
-/// or the reference section about a keyword. `null` in a comment, in a
-/// string, and on anything the reference has nothing about.
+/// how a name is declared, or the reference section about a keyword. `null`
+/// in a comment, in a string, and on anything nothing is known about.
 async fn api_hover(State(state): State<AppState>, Json(req): Json<HoverReq>) -> Json<Value> {
+    let known = tokio::task::spawn_blocking(move || known_at(&state, req)).await;
+    Json(known.unwrap_or_default())
+}
+
+fn known_at(state: &AppState, req: HoverReq) -> Value {
     use nitpick_docs_index::TokenCard;
-    let lines = nitpick_syntax::LineIndex::new(&req.content);
+    let text = req.window.content.clone();
+    let lines = nitpick_syntax::LineIndex::new(&text);
     let offset = lines.offset_utf16(req.line.saturating_sub(1), req.col.saturating_sub(1));
-    let range = |start: usize, end: usize| {
-        let (start_line, start_col) = lines.line_col(start);
-        let (end_line, end_col) = lines.line_col(end);
-        json!({"startLine": start_line, "startCol": start_col, "endLine": end_line, "endCol": end_col})
-    };
-    Json(match state.docs.token_card(&req.content, offset) {
+    match state.docs.token_card(&text, offset) {
         TokenCard::Card {
             markdown,
             start,
             end,
-        } => json!({"markdown": markdown, "range": range(start, end)}),
-        TokenCard::Word { start, end } => req
-            .content
-            .get(start..end)
-            .and_then(|word| state.docs.word_card(word).ok().flatten())
-            .map_or(Value::Null, |card| {
-                json!({
-                    "markdown": format!(
-                        "**{}**\n\n{}",
-                        card.title.trim(),
-                        nitpick_docs_index::closed_fences(&card.markdown_excerpt)
-                    ),
-                    "sectionId": card.section_id,
-                    "range": range(start, end),
+        } => json!({"markdown": markdown, "range": range(&lines, &(start..end))}),
+        TokenCard::Word { start, end } => {
+            let name = Asked::new(state, req.window).and_then(|asked| asked.describe(offset));
+            if let Some((markdown, span)) = name {
+                return json!({"markdown": markdown, "range": range(&lines, &span)});
+            }
+            text.get(start..end)
+                .and_then(|word| state.docs.word_card(word).ok().flatten())
+                .map_or(Value::Null, |card| {
+                    json!({
+                        "markdown": format!(
+                            "**{}**\n\n{}",
+                            card.title.trim(),
+                            nitpick_docs_index::closed_fences(&card.markdown_excerpt)
+                        ),
+                        "sectionId": card.section_id,
+                        "range": range(&lines, &(start..end)),
+                    })
                 })
-            }),
+        }
         TokenCard::Quiet | TokenCard::Nothing => Value::Null,
-    })
+    }
 }
 
 #[derive(Debug, Deserialize)]

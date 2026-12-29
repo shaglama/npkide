@@ -19,6 +19,7 @@ import type {
   UiChatMessage,
   UiDiffProposal,
 } from "@nitpick/ui-views";
+import type { Texts } from "./names.js";
 
 /**
  * Every `/api/workbench/*` call must present the daemon's per-start
@@ -30,11 +31,12 @@ import type {
 const UI_TOKEN_KEY = "nitpick-ui-token";
 
 /** Take the token from the address, keep it for this tab (a reload keeps
- *  working), and clear it from the address bar and the history entry. */
-export function adoptUiToken(): void {
+ *  working), and clear it from the address bar and the history entry.
+ *  Returns whether there was one. */
+export function adoptUiToken(): boolean {
   const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("token");
-  if (token === null) return;
+  if (token === null) return false;
   sessionStorage.setItem(UI_TOKEN_KEY, token);
   params.delete("token");
   const rest = params.toString();
@@ -43,6 +45,7 @@ export function adoptUiToken(): void {
     "",
     `${location.pathname}${location.search}${rest ? `#${rest}` : ""}`,
   );
+  return true;
 }
 
 function uiToken(): string {
@@ -196,15 +199,24 @@ export interface FileList {
   readonly files: string[];
   /** The project has more files than the daemon lists. */
   readonly truncated?: boolean;
+  /** The hash each watched file has on disk now; `null` for one that is gone. */
+  readonly onDisk?: Readonly<Record<string, string | null>>;
 }
 
-export async function fetchFiles(): Promise<FileList | null> {
+/** The project's files, and what became of the ones being watched. */
+export async function fetchFiles(
+  watch: readonly string[] = [],
+): Promise<FileList | "refused" | "unreachable"> {
   try {
-    const res = await apiFetch("/api/workbench/files");
-    if (!res.ok) return null;
-    return (await res.json()) as FileList;
+    const res = await apiFetch("/api/workbench/files", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ watch }),
+    });
+    if (res.status === 401) return "refused";
+    return res.ok ? ((await res.json()) as FileList) : "unreachable";
   } catch {
-    return null;
+    return "unreachable";
   }
 }
 
@@ -235,17 +247,21 @@ async function refusal(res: Response, what: string): Promise<string> {
     : `${what} (HTTP ${res.status}).`;
 }
 
+/** Saves a text that started from the one with this hash (empty for a new
+ *  file). When another is on disk nothing is written, and `onDisk` is its
+ *  hash, or empty when the file is gone. */
 export async function saveFile(
   relPath: string,
   content: string,
   expectedBaseSha256: string,
-): Promise<{ sha256: string } | { error: string }> {
+): Promise<{ sha256: string } | { error: string; onDisk?: string }> {
   try {
     const res = await apiFetch("/api/workbench/file", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
     });
+    if (res.status === 409) return (await res.json()) as { error: string; onDisk?: string };
     if (!res.ok) return { error: await refusal(res, "Save failed") };
     return await res.json();
   } catch {
@@ -270,7 +286,8 @@ export async function formatCode(
 }
 
 /** What the daemon has to say about the token at a place: an operator's
- *  reference row, a number in every base, or a keyword's section. */
+ *  reference row, a number in every base, how a name is declared, or a
+ *  keyword's section. */
 export interface HoverCard {
   readonly markdown: string;
   readonly range: {
@@ -282,10 +299,10 @@ export interface HoverCard {
   readonly sectionId?: number | null;
 }
 
-/** `null` when there is nothing to show (a comment, a string, a plain name)
- *  or the daemon cannot be asked. A hover that fails stays silent. */
+/** `null` when there is nothing to show (a comment, a string) or the daemon
+ *  cannot be asked. A hover that fails stays silent. */
 export async function fetchHover(
-  content: string,
+  texts: Texts,
   line: number,
   col: number,
 ): Promise<HoverCard | null> {
@@ -295,7 +312,7 @@ export async function fetchHover(
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content, line, col }),
+        body: JSON.stringify({ ...texts, line, col }),
       },
       5_000,
     );

@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod doctor;
+mod names;
 pub mod tools;
 pub mod transport;
 
@@ -11,6 +12,7 @@ pub use crate::auth::{
     generate_ephemeral_token_hex, remove_session_and_token_files, validate_loopback_bind,
     write_session_and_token_files,
 };
+pub use crate::names::Names;
 pub use crate::transport::{build_router, workbench_link, AppState, UI_TOKEN_HEADER};
 pub use nitpick_hir::apply_user_toolchain;
 
@@ -501,6 +503,184 @@ mod tests {
         let huge = json!({"content": "x".repeat(transport::SOURCE_BODY_LIMIT + 1)}).to_string();
         let (status, _) = post_json(&app, &token, "/api/workbench/format", huge).await?;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
+
+    /// The editor of the workbench asks what a language server is asked, of
+    /// the text in its window, its other drafts and the project's files.
+    #[tokio::test]
+    async fn the_editor_follows_names_through_the_project() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let util = "mod:util;\n// Twice a number.\npub func:twice = int32(int32:n) {\n    pass n + n;\n};\npub func:thrice = int32(int32:n) { pass n; };\n";
+        std::fs::create_dir(dir.path().join("src"))?;
+        std::fs::write(dir.path().join("src/util.npk"), util)?;
+        let main = "mod:main;\nuse \"./util.npk\".{twice};\nfunc:main = int32() {\n    int32:four = raw twice(2i32);\n    exit four;\n};\n";
+        std::fs::write(dir.path().join("src/main.npk"), "mod:main;\n")?;
+        // A place is written as `file:line:column` and what is asked as an object.
+        let ask = |rel: &str, text: &str, place: &str, more: Value| {
+            let offset = text.find(place).unwrap_or(text.len());
+            let line = text[..offset].matches('\n').count() + 1;
+            let col = offset - text[..offset].rfind('\n').map_or(0, |at| at + 1) + 1;
+            let mut body = json!({"relPath": rel, "content": text, "line": line, "col": col});
+            for (key, value) in more.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, "/api/workbench/names", body.to_string()).await }
+        };
+        let main_asks = |place: &'static str, more: Value| ask("src/main.npk", main, place, more);
+
+        let (status, at) = main_asks("twice(2", json!({"ask": "definition"})).await?;
+        assert_eq!(status, StatusCode::OK, "{at}");
+        assert_eq!(
+            at,
+            json!({"places": [{
+                "relPath": "src/util.npk",
+                "range": {"startLine": 3, "startCol": 10, "endLine": 3, "endCol": 15},
+                "line": "pub func:twice = int32(int32:n) {",
+            }]})
+        );
+        let (_, at) = main_asks("twice(2", json!({"ask": "references"})).await?;
+        let files: Vec<&Value> = at["places"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| &p["relPath"])
+            .collect();
+        assert_eq!(files, ["src/main.npk", "src/main.npk", "src/util.npk"]);
+
+        let (_, call) = main_asks("2i32", json!({"ask": "signature"})).await?;
+        assert_eq!(
+            (&call["label"], &call["parameters"], &call["active"]),
+            (
+                &json!("pub func:twice = int32(int32:n)"),
+                &json!([[23, 30]]),
+                &json!(0)
+            ),
+            "{call}"
+        );
+        let (_, marked) = main_asks("four;", json!({"ask": "highlights"})).await?;
+        assert_eq!(
+            marked["highlights"],
+            json!([
+                {"range": {"startLine": 4, "startCol": 11, "endLine": 4, "endCol": 15}, "written": true},
+                {"range": {"startLine": 5, "startCol": 10, "endLine": 5, "endCol": 14}, "written": false},
+            ])
+        );
+        let (_, tree) = main_asks("", json!({"ask": "outline"})).await?;
+        assert_eq!(tree["outline"][0]["name"], "main", "{tree}");
+        assert_eq!(tree["outline"][0]["kind"], "function", "{tree}");
+
+        let (_, names) = main_asks("", json!({"ask": "colours"})).await?;
+        assert_eq!(
+            names["colours"].as_array().map(|n| &n[n.len() - 3..]),
+            Some(
+                &[
+                    json!([4, 11, 4, "variable", true, false]),
+                    json!([4, 22, 5, "function", false, false]),
+                    json!([5, 10, 4, "variable", false, false]),
+                ][..]
+            ),
+            "{names}"
+        );
+
+        // A name that is not imported is offered with the import it needs.
+        let typed = main.replace("exit four", "exit raw thri");
+        let after = typed.replace("exit raw thri", "exit raw thri|");
+        let (_, offered) = ask(
+            "src/main.npk",
+            &typed,
+            "thri;",
+            json!({"ask": "completion", "col": after.lines().nth(4).and_then(|l| l.find('|')).unwrap_or(0) + 1}),
+        )
+        .await?;
+        let first = &offered["candidates"][0];
+        assert_eq!(
+            (&first["label"], &first["kind"], &first["import"]["newText"]),
+            (&json!("thrice"), &json!("function"), &json!(", thrice")),
+            "{offered}"
+        );
+        assert_eq!(
+            offered["range"],
+            json!({"startLine": 5, "startCol": 14, "endLine": 5, "endCol": 18})
+        );
+
+        // A rename answers with every file's edits and writes none of them.
+        let (_, name) = main_asks("twice(2", json!({"ask": "renameable"})).await?;
+        assert_eq!(name["name"], "twice", "{name}");
+        let (_, renamed) =
+            main_asks("twice(2", json!({"ask": "rename", "newName": "double"})).await?;
+        let counts: Vec<(&Value, usize)> = renamed["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| (&f["relPath"], f["edits"].as_array().map_or(0, Vec::len)))
+            .collect();
+        assert_eq!(
+            counts,
+            [(&json!("src/main.npk"), 2), (&json!("src/util.npk"), 1)]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/util.npk"))?,
+            util
+        );
+        for refused in [json!("pass"), json!("not a name")] {
+            let (status, why) =
+                main_asks("twice(2", json!({"ask": "rename", "newName": refused})).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(why["refused"].as_str().is_some_and(|w| !w.is_empty()));
+        }
+
+        // Unsaved text of another file counts, and so does a file just saved.
+        let draft = util.replace("twice", "doubled");
+        let drafts = json!({"src/util.npk": draft});
+        let (_, found) = ask(
+            "",
+            "",
+            "",
+            json!({"ask": "find", "query": "doub", "moduleDrafts": drafts}),
+        )
+        .await?;
+        assert_eq!(found["found"][0]["name"], "doubled", "{found}");
+        assert_eq!(found["found"][0]["relPath"], "src/util.npk", "{found}");
+        assert_eq!(found["more"], false);
+        let saved = json!({"relPath": "late.npk", "content": "mod:late;\nerror:Lately;\n",
+                           "saveToDisk": true, "expectedBaseSha256": ""});
+        let (status, _) = post_json(&app, &token, "/api/workbench/file", saved.to_string()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (_, found) = ask("", "", "", json!({"ask": "find", "query": "Lately"})).await?;
+        assert_eq!(found["found"][0]["relPath"], "late.npk", "{found}");
+
+        // The pointer shows how a name is declared, with its comment.
+        let hover = json!({"relPath": "src/main.npk", "content": main, "line": 4, "col": 23});
+        let (_, shown) = post_json(&app, &token, "/api/workbench/hover", hover.to_string()).await?;
+        let text = shown["markdown"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("pub func:twice = int32(int32:n)")
+                && text.contains("Twice a number.")
+                && text.contains("Declared in `src/util.npk`"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown["range"],
+            json!({"startLine": 4, "startCol": 22, "endLine": 4, "endCol": 27})
+        );
+
+        // Only files of the workspace can be asked about.
+        for rel in ["../out.npk", "/etc/passwd", "notes.md"] {
+            let (status, answer) = ask(rel, "", "", json!({"ask": "outline"})).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rel}: {answer}");
+            let drafts = json!({rel: "x"});
+            let (status, _) = ask(
+                "src/main.npk",
+                main,
+                "",
+                json!({"ask": "outline", "moduleDrafts": drafts}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "draft {rel}");
+        }
         Ok(())
     }
 

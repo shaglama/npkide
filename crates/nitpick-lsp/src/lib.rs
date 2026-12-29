@@ -1187,6 +1187,19 @@ mod tests {
             assert_eq!(labels.iter().filter(|l| **l == name).count(), 1, "{name}");
         }
         assert_eq!(offered["isIncomplete"], true);
+        // The slash of a division or a comment offers nothing by itself.
+        let slash = json!({"context": {"triggerKind": 2, "triggerCharacter": "/"}});
+        let offered = ask(
+            &state,
+            "textDocument/completion",
+            uri,
+            "    |pass total",
+            slash,
+        );
+        assert_eq!(
+            offered.result,
+            Some(json!({"isIncomplete": false, "items": []}))
+        );
         // The name of the other file comes with the import that it needs, and
         // before what only has the typed letters somewhere.
         let offered = answer(&state, "textDocument/completion", uri, "raw twi|ce");

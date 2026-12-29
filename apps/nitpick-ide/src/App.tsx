@@ -11,12 +11,15 @@ import {
   DebugTrapPane,
   DiffOptLocksPane,
   FailsafePane,
+  FindPane,
   InvertedChatDock,
   LimitStudioPane,
+
   OfflineDocsPane,
   SettingsPane,
   Z3CockpitPane,
   type DoctorEntry,
+  type FindGroup,
   trapError,
   trapPlace,
   type OfflineDocsExample,
@@ -53,8 +56,15 @@ import {
   runTrap,
   searchDocs,
   type AnalyzePayload,
+
+  type RevealRequest,
 } from "./apiClient.js";
+import { rewrite } from "./documents.js";
+import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
+import { connectWorkbench, onMac } from "./nameFeatures.js";
+import { findNames, type Place } from "./names.js";
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
+import { Trail, type Spot } from "./trail.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
@@ -72,12 +82,20 @@ function readPreference<T extends string>(key: string, choices: readonly T[], fa
   return choices.find((choice) => choice === saved) ?? fallback;
 }
 
+const FIND_HELP =
+  "Part of a file's or a declaration's name. Find All References (Shift+F12) lists its uses here.";
+
+/** For this long after the last key or click in the editor, a place an agent
+ *  points to is offered instead of shown. */
+const WORKING_MS = 30_000;
+
 const panels = createContext<Record<string, ReactNode>>({});
 const components = {
   panel: ({ api }: IDockviewPanelProps) => useContext(panels)[api.id] ?? null,
 };
 const titles = {
   problems: "Problems",
+  find: "Find",
   failsafe: "Failsafe",
   borrows: "Borrows",
   limits: "Limits",
@@ -111,7 +129,7 @@ function layout(api: Api, preset: string, title: string) {
     if (id !== first) add(id, side, "within");
   }
   const bottom = add("problems", editor, "below");
-  for (const id of ["diffopt", "debug", "settings"] as const) add(id, bottom, "within");
+  for (const id of ["find", "diffopt", "debug", "settings"] as const) add(id, bottom, "within");
   side.api.setActive();
   bottom.api.setActive();
   editor.api.setActive();
@@ -123,12 +141,18 @@ function EditorPanel({
   cursorRef,
   theme,
   onCursorLine,
+  onInput,
+  onReady,
 }: {
   doc: Document;
   editorRef: React.RefObject<Editor | null>;
   cursorRef: React.RefObject<HTMLSpanElement | null>;
   theme: Theme;
   onCursorLine?: (line: number) => void;
+  /** The person typed or clicked in the editor. */
+  onInput: () => void;
+  /** The editor is there. */
+  onReady: () => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const currentDoc = useRef<Document>(doc);
@@ -136,6 +160,8 @@ function EditorPanel({
   themeRef.current = theme;
   const cursorCbRef = useRef(onCursorLine);
   cursorCbRef.current = onCursorLine;
+  const events = useRef({ onInput, onReady });
+  events.current = { onInput, onReady };
 
   // Create one Monaco editor instance and reuse it across file switches.
   useEffect(() => {
@@ -150,6 +176,12 @@ function EditorPanel({
       scrollBeyondLastLine: false,
       padding: { top: 10 },
       fontFamily: "JetBrains Mono, Fira Code, ui-monospace, monospace",
+      "semanticHighlighting.enabled": true,
+      // Where no name fits, the words of the text would be offered instead:
+      // in a comment, for one.
+      wordBasedSuggestions: "off",
+      // Suggestions and hovers reach over the panes around the editor.
+      fixedOverflowWidgets: true,
     });
     editorRef.current = editor;
     editor.restoreViewState(currentDoc.current.view);
@@ -161,10 +193,15 @@ function EditorPanel({
         cursorCbRef.current?.(pos.lineNumber);
       }
     };
-    const sub = editor.onDidChangeCursorPosition(updateCursor);
+    const subs = [
+      editor.onDidChangeCursorPosition(updateCursor),
+      editor.onKeyDown(() => events.current.onInput()),
+      editor.onMouseDown(() => events.current.onInput()),
+    ];
     updateCursor();
+    events.current.onReady();
     return () => {
-      sub.dispose();
+      for (const sub of subs) sub.dispose();
       if (!currentDoc.current.model.isDisposed()) {
         currentDoc.current.view = editor.saveViewState();
       }
@@ -250,10 +287,14 @@ export function App() {
     workspaceRoot,
     drafts,
     moduleDrafts,
+    texts,
+    documentOf,
+    load,
     online,
     saving,
     open,
     save,
+    saveAll,
     discardDraft,
     dialog,
     setDialog,
@@ -264,6 +305,16 @@ export function App() {
     hits: [],
     examples: [],
   });
+  const [trail] = useState(() => new Trail());
+  /** Where the cursor is. */
+  const here = useCallback((): Spot | null => {
+    const position = editor.current?.getPosition();
+    const model = editor.current?.getModel();
+    const file = model && documentOf(model)?.path;
+    return position && file
+      ? { path: file, line: position.lineNumber, column: position.column }
+      : null;
+  }, [documentOf]);
   const searchId = useRef(0);
   const [docsQuery, setDocsQuery] = useState("failsafe");
   const [docSection, setDocSection] = useState<DocSection | null>(null);
@@ -272,6 +323,7 @@ export function App() {
   const [chat, setChat] = useState<Awaited<ReturnType<typeof fetchChat>>>(null);
   const [threadId, setThreadId] = useState("default");
   const chatRequest = useRef(0);
+
   const currentThread = useRef(threadId);
   currentThread.current = threadId;
   const activeChat = chat?.threadId === threadId ? chat : null;
@@ -295,7 +347,7 @@ export function App() {
     }
     if (id in titles) {
       const sideIds = ["failsafe", "borrows", "limits", "z3", "docs", "chat"];
-      const bottomIds = ["problems", "diffopt", "debug", "settings"];
+      const bottomIds = ["problems", "find", "diffopt", "debug", "settings"];
       const siblings = sideIds.includes(id) ? sideIds : bottomIds;
       const refPanel = siblings
         .map((s) => api.getPanel(s))
@@ -366,8 +418,11 @@ export function App() {
   // cursor is, and follow a place an agent asked to be shown.
   const sentView = useRef("");
   const seenReveal = useRef<number | null>(null);
-  const latest = useRef({ path, drafts, goTo, jumpTo: jump });
-  latest.current = { path, drafts, goTo, jumpTo: jump };
+  // A place an agent pointed to while the person was working in the editor.
+  const [pointer, setPointer] = useState<RevealRequest | null>(null);
+  const lastInput = useRef(Number.NEGATIVE_INFINITY);
+  const latest = useRef({ path, drafts, goTo, settleJump, step, showReferences, openFind });
+  latest.current = { path, drafts, goTo, settleJump, step, showReferences, openFind };
   const syncContext = useCallback(async () => {
     const now = latest.current;
     const position = editor.current?.getPosition();
@@ -391,8 +446,17 @@ export function App() {
     const seq = reveal?.seq ?? 0;
     // A request made before this page loaded is history, not something to follow.
     if (seenReveal.current !== null && reveal && seq > seenReveal.current) {
-      latest.current.goTo(reveal.relPath, reveal.line, reveal.col);
-      setStatus(`An agent pointed to ${reveal.relPath}:${reveal.line}`);
+      // What is being typed must not end up in another place.
+      const working =
+        document.hasFocus() &&
+        editor.current?.hasTextFocus() &&
+        performance.now() - lastInput.current < WORKING_MS;
+      if (working) setPointer(reveal);
+      else {
+        setPointer(null);
+        void latest.current.goTo(reveal.relPath, reveal.line, reveal.col);
+        setStatus(`An agent pointed to ${reveal.relPath}:${reveal.line}`);
+      }
     }
     seenReveal.current = seq;
   }, []);
@@ -407,16 +471,41 @@ export function App() {
     void fetchConfig().then(setConfig);
     void search("failsafe");
     void fetchOllamaModels().then(setModels);
+  }, [online, search]);
+  // This goes on while the daemon is away, or its return would go unnoticed.
+  useEffect(() => {
     let polling = false;
-    const timer = window.setInterval(() => {
+    const poll = async () => {
       if (document.hidden || polling) return;
       polling = true;
-      void Promise.allSettled([refreshChat(), syncContext(), refreshFiles()]).finally(() => {
+      try {
+        if (await refreshFiles()) await Promise.allSettled([refreshChat(), syncContext()]);
+      } finally {
         polling = false;
-      });
-    }, 4000);
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 4000);
     return () => window.clearInterval(timer);
-  }, [online, refreshChat, search, syncContext, refreshFiles]);
+  }, [refreshChat, syncContext, refreshFiles]);
+
+  // What the editor needs of the workbench to follow names.
+  useEffect(() => {
+    connectWorkbench({
+      documentOf,
+      texts,
+      load,
+      goTo: (file, line, column) => latest.current.goTo(file, line, column),
+      leaving: () => {
+        const spot = here();
+        if (spot) trail.leave(spot);
+      },
+      back: () => latest.current.step("back"),
+      forward: () => latest.current.step("forward"),
+      showReferences: (name, places) => latest.current.showReferences(name, places),
+      say: setStatus,
+    });
+    return () => connectWorkbench(null);
+  }, [documentOf, here, load, texts, trail]);
 
   // Keep Monaco markers synced for whichever file is currently active (including cross-file jumps).
   useEffect(() => {
@@ -483,7 +572,8 @@ export function App() {
     [],
   );
 
-  function jump(line: number, column = 1) {
+  /** Puts the cursor somewhere in the open file, and the file in sight. */
+  function place(line: number, column = 1) {
     show("editor");
     editor.current?.revealLineInCenter(line);
     editor.current?.setPosition({ lineNumber: line, column });
@@ -499,29 +589,120 @@ export function App() {
     if (!typing) editor.current?.focus();
   }
 
-  // A jump into another file waits here until that file is the open one.
-  const pendingJump = useRef<{ path: string; line: number; column: number } | null>(null);
-  useEffect(() => {
-    const target = pendingJump.current;
-    if (!target || active?.path !== target.path) return;
+  // A jump into another file, or into a closed editor, waits here until the
+  // editor shows that file.
+  const pendingJump = useRef<{ to: Spot; done: () => void } | null>(null);
+  function settleJump() {
+    const jump = pendingJump.current;
+    const model = editor.current?.getModel();
+    if (!jump || !model || documentOf(model)?.path !== jump.to.path) return;
     pendingJump.current = null;
-    // The editor for a newly opened file is created in this same commit.
-    const timer = window.setTimeout(() => latest.current.jumpTo(target.line, target.column), 0);
+    place(jump.to.line, jump.to.column);
+    jump.done();
+  }
+  useEffect(() => {
+    // The editor takes the file over in this same commit.
+    const timer = window.setTimeout(() => latest.current.settleJump(), 0);
     return () => window.clearTimeout(timer);
   }, [active]);
 
-  function goTo(file: string | undefined, line: number, column = 1) {
-    if (!file || file === path) return jump(line, column);
-    // The list can lag behind the disk; opening is the real test.
-    const target = { path: file, line, column };
-    pendingJump.current = target;
-    void open(file, undefined, false, { keepAnalysis: true }).then(() =>
-      window.setTimeout(() => {
-        // The file did not open (a draft was kept, or it is gone): forget the jump.
-        if (pendingJump.current === target) pendingJump.current = null;
-      }, 2000),
-    );
+  /** Shows a place without remembering the one before it. With `source` it is
+   *  in a new file. */
+  function moveTo(to: Spot, source?: string): Promise<void> {
+    if (source === undefined && to.path === path && editor.current) {
+      place(to.line, to.column);
+      return Promise.resolve();
+    }
+    return new Promise((done) => {
+      const jump = { to, done };
+      pendingJump.current?.done();
+      pendingJump.current = jump;
+      show("editor");
+      // The list can lag behind the disk; opening is the real test.
+      void open(to.path, source, false, { keepAnalysis: source === undefined }).then(() =>
+        window.setTimeout(() => {
+          // The file did not open (it is gone, or a save was under way).
+          if (pendingJump.current === jump) pendingJump.current = null;
+          done();
+        }, 2000),
+      );
+    });
   }
+
+  function goTo(file: string | undefined, line: number, column = 1): Promise<void> {
+    const spot = here();
+    if (spot) trail.leave(spot);
+    return moveTo({ path: file || path, line, column });
+  }
+  const jump = (line: number, column = 1) => void goTo(undefined, line, column);
+
+  /** Back to the place before the last jump, or forward again. */
+  function step(way: "back" | "forward") {
+    const spot = here();
+    const to = spot && trail[way](spot);
+    if (to) void moveTo(to);
+    else setStatus(way === "back" ? "There is no place to go back to" : "There is no place to go forward to");
+  }
+
+  // The Find pane lists what a search found, or where a name is used.
+  const [finding, setFinding] = useState<{ query: string; summary: string; groups: FindGroup[] }>(
+    { query: "", summary: FIND_HELP, groups: [] },
+  );
+  const findRequest = useRef(0);
+  async function find(query: string) {
+    const request = ++findRequest.current;
+    const wanted = query.trim();
+    if (!wanted) return setFinding({ query, summary: FIND_HELP, groups: [] });
+    setFinding((before) => ({ ...before, query }));
+    // One question for a word, not one for each of its letters.
+    await new Promise((resolve) => window.setTimeout(resolve, 150));
+    if (request !== findRequest.current) return;
+    const names = await findNames(texts(active), wanted);
+    if (request !== findRequest.current) return;
+    const groups = searchGroups(matchingFiles(files, wanted, 20), names?.found ?? []);
+    setFinding({
+      query,
+      groups,
+      summary: !names
+        ? "nitpickd did not answer. Only files are listed."
+        : names.more
+          ? "There are more names like this. Type more letters."
+          : groups.length
+            ? "Enter opens the first."
+            : `Nothing in this workspace is named like ${wanted}.`,
+    });
+  }
+  function showReferences(name: string, places: readonly Place[]) {
+    ++findRequest.current;
+    const groups = referenceGroups(places);
+    const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+    setFinding({
+      query: "",
+      groups,
+      summary: `${name} is in ${count(places.length, "place")}, ${count(groups.length, "file")}.`,
+    });
+    show("find");
+  }
+  function openFind() {
+    show("find");
+    // The pane is put on the page first.
+    window.setTimeout(() => {
+      const field = document.querySelector<HTMLInputElement>(".npk-find-query");
+      field?.focus();
+      field?.select();
+    }, 0);
+  }
+  useEffect(() => {
+    function keydown(e: KeyboardEvent) {
+      const command = onMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!command || e.shiftKey || e.altKey || e.key.toLowerCase() !== "p") return;
+      // Or the browser prints the page.
+      e.preventDefault();
+      if (!document.querySelector("dialog[open]")) latest.current.openFind();
+    }
+    window.addEventListener("keydown", keydown, true);
+    return () => window.removeEventListener("keydown", keydown, true);
+  }, []);
 
   function apply(edits: readonly TextEditHunk[]) {
     if (!active || !edits.length) return;
@@ -639,15 +820,7 @@ export function App() {
     if (!runs.isCurrent(run)) return;
     setBusy((b) => withBusy(b, "format", false));
     if ("error" in result) return setStatus(`Format refused · ${result.error}`);
-    if (result.changed) {
-      active.model.pushStackElement();
-      active.model.pushEditOperations(
-        [],
-        [{ range: active.model.getFullModelRange(), text: result.formattedText }],
-        () => null,
-      );
-      active.model.pushStackElement();
-    }
+    if (result.changed) rewrite(active.model, result.formattedText);
     setStatus(result.changed ? "Formatted · undo with Ctrl/Cmd+Z" : "Already formatted");
   }
 
@@ -758,13 +931,13 @@ export function App() {
       return;
     }
     setDialog(null);
-    if (dialog === "copy") void save(name);
-    else if (name.endsWith(".npk")) {
-      const mod = name.split("/").pop()!.slice(0, -4);
-      void open(name, `mod:${mod};\n\n`);
-    } else {
-      void open(name, "");
-    }
+    if (dialog === "copy") return void save(name);
+    const mod = name.endsWith(".npk") ? name.split("/").pop()!.slice(0, -4) : null;
+    // The next key pressed belongs to the new file, below its header.
+    void moveTo(
+      { path: name, line: mod ? 3 : 1, column: 1 },
+      mod ? `mod:${mod};\n\n` : "",
+    );
   }
 
   const prompt = (
@@ -787,6 +960,10 @@ export function App() {
         cursorRef={cursor}
         theme={theme}
         onCursorLine={handleCursorLine}
+        onInput={() => {
+          lastInput.current = performance.now();
+        }}
+        onReady={() => latest.current.settleJump()}
       />
     ) : (
       <Empty>
@@ -852,6 +1029,13 @@ export function App() {
       </div>
     ) : (
       prompt
+    ),
+    find: (
+      <FindPane
+        {...finding}
+        onQuery={(query) => void find(query)}
+        onOpen={(row) => void goTo(row.relPath, row.line, row.col)}
+      />
     ),
     failsafe: analysis?.failsafe ? (
       <FailsafePane
@@ -1025,6 +1209,7 @@ export function App() {
       <InvertedChatDock
         threadId={threadId}
         threads={chat?.threads ?? ["default"]}
+
         onThreadChange={setThreadId}
         messages={activeChat?.messages ?? []}
         proposals={activeChat?.proposals ?? []}
@@ -1093,12 +1278,34 @@ export function App() {
           <button className="npk-btn" disabled={!online || saving} onClick={newFile}>
             New
           </button>
+          <button
+            className="npk-btn"
+            aria-label="Go back"
+            title={`Go back (${onMac() ? "Ctrl+-" : "Alt+Left"})`}
+            disabled={!active}
+            onClick={() => step("back")}
+          >
+            ←
+          </button>
+          <button
+            className="npk-btn"
+            aria-label="Go forward"
+            title={`Go forward (${onMac() ? "Ctrl+Shift+-" : "Alt+Right"})`}
+            disabled={!active}
+            onClick={() => step("forward")}
+          >
+            →
+          </button>
           <select
             aria-label="Workspace file"
             className="npk-select npk-mono"
             value={path}
             disabled={!files.length || saving}
-            onChange={(e) => void open(e.target.value)}
+            onChange={(e) => {
+              // The editor's tab can be closed, or behind another one.
+              show("editor");
+              void open(e.target.value);
+            }}
           >
             {!active && <option value="">Open file</option>}
             {files.map((f) => (
@@ -1129,6 +1336,16 @@ export function App() {
           >
             Save as
           </button>
+          {drafts.length > 1 && (
+            <button
+              className="npk-btn"
+              disabled={saving}
+              onClick={() => void saveAll()}
+              title="Save every file with unsaved changes (Ctrl/Cmd+Alt+S)"
+            >
+              Save all
+            </button>
+          )}
           {active && !active.sha256 ? (
             <button className="npk-btn" disabled={saving} onClick={discardDraft}>
               Discard draft
@@ -1208,6 +1425,22 @@ export function App() {
         <span role="status" title={status}>
           {status}
         </span>
+        {pointer && (
+          <button
+            className="npk-link-btn"
+            onClick={() => {
+              setPointer(null);
+              void goTo(pointer.relPath, pointer.line, pointer.col);
+            }}
+          >
+            An agent points to {pointer.relPath}:{pointer.line}
+          </button>
+        )}
+        {active?.overtaken && (
+          <span className="npk-text-warn" title="Saving asks before it overwrites the other text">
+            changed on disk
+          </span>
+        )}
         {drafts.length > 0 && <span className="npk-text-warn">{drafts.length} unsaved</span>}
         {proof && (
           <span>

@@ -1,67 +1,25 @@
 // Run against the production assets and the real local daemon.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile, rm, copyFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { chromium } from "playwright-core";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { agent, openBrowser, parts, project, serve } from "./workbench.mjs";
 
-const target = resolve("target");
-await mkdir(target, { recursive: true });
-const root = await mkdtemp(join(target, "anvil-browser-"));
-const runtimeDir = await mkdtemp(join(tmpdir(), "npk-rt-"));
+const work = await project();
+const { root } = work;
 const hello = join(root, "hello.npk");
 await copyFile("fixtures/npk/01_hello.npk", hello);
 await copyFile("fixtures/npk/12_divz_literal.npk", join(root, "divz_literal.npk"));
 await copyFile("packaging/onboarding/trapdemo.npk", join(root, "trapdemo.npk"));
 await writeFile(join(root, "note.md"), "# Notes\n");
-const daemon = spawn(
-  process.env.NITPICKD_BIN ?? "target/debug/nitpickd",
-  [
-    "--serve-ui",
-    "--workspace",
-    root,
-    "--port",
-    "0",
-    "--ui-dist",
-    process.env.ANVIL_DIST ?? "apps/nitpick-ide/dist",
-  ],
-  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir, XDG_CONFIG_HOME: root, XDG_STATE_HOME: runtimeDir } },
-);
-let browser, page;
+let daemon, browser, page;
 try {
-  // The workbench token comes only in the fragment of the address nitpickd
-  // prints; the page served at / holds none.
-  const link = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("No Open Anvil link")), 15000);
-    createInterface({ input: daemon.stdout }).on("line", (line) => {
-      const found = line.match(/Open Anvil\s*:\s*(http:\/\/127\.0\.0\.1:\d+\/#token=[0-9a-f]{64})$/);
-      if (found) {
-        clearTimeout(timer);
-        resolve(found[1]);
-      }
-    });
-  });
-  const url = new URL(link).origin;
-  const token = new URL(link).hash.slice("#token=".length);
-  browser = await chromium.launch({
-    executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome",
-  });
-  page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.setDefaultTimeout(12000);
-  const errors = [];
-  // One intentional stale save below logs a 409; allow it only during that
-  // step so an unexpected conflict anywhere else still fails the run.
-  let expectConflict = false;
-  page.on("pageerror", (error) => {
-    errors.push(error.message);
-    console.error(error);
-  });
-  page.on("console", (msg) => {
-    if (msg.type() === "error" && !(expectConflict && msg.text().includes("409 (Conflict)")))
-      errors.push(msg.text());
-  });
+  daemon = await serve(work);
+  const { link, url, token } = daemon;
+  const opened = await openBrowser();
+  ({ browser, page } = opened);
+  // One intentional stale save below logs a 409; it is allowed only during
+  // that step, so an unexpected conflict anywhere else still fails the run.
+  const { errors, allowed } = opened;
   // Opened without the link, the page asks for it and shows no workbench.
   const bare = await browser.newPage();
   await bare.goto(url);
@@ -73,21 +31,9 @@ try {
   await page.goto(link);
   await page.waitForFunction(() => location.hash === "");
   assert.equal(await page.evaluate(() => sessionStorage.getItem("nitpick-ui-token")), token);
-  const file = page.getByLabel("Workspace file");
-  const button = (name) => page.getByRole("button", { name, exact: true });
-  const status = page.getByRole("status").filter({ visible: true });
-  const tab = (title) => page.locator(".dv-tab").getByText(title, { exact: true });
-  const text = () => page.locator(".monaco-editor .view-lines").innerText();
-  const waitForText = async (value) =>
-    page.waitForFunction(
-      (v) => document.querySelector(".monaco-editor .view-lines")?.textContent?.includes(v),
-      value,
-    );
+  const { file, button, status, tab, text, waitForText, filesListed } = parts(page);
   // Choose the file explicitly; which one opens first is not under test.
-  await page.waitForFunction(
-    () =>
-      (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
-  );
+  await filesListed();
   await file.selectOption("divz_literal.npk");
   await waitForText("divz_literal");
   assert.equal(await file.inputValue(), "divz_literal.npk");
@@ -192,11 +138,11 @@ try {
   await button("Format").click();
   await status.filter({ hasText: /Formatted|Already formatted/ }).waitFor();
   await writeFile(hello, "mod:external;\n");
-  expectConflict = true;
+  allowed.text = "409 (Conflict)";
   await button("Save").click();
   await status.filter({ hasText: "changed on disk" }).waitFor();
   await page.waitForTimeout(300);
-  expectConflict = false;
+  allowed.text = null;
   assert.equal(await readFile(hello, "utf8"), "mod:external;\n");
   assert.match(await text(), /retained/);
   await button("Save as").click();
@@ -212,24 +158,8 @@ try {
   await page.getByText("browser test", { exact: true }).waitFor();
 
   // Exercise a real MCP client's stream and persistent question in a separate
-  // thread. Keep the MCP bearer in this Node process, out of the page.
-  const session = JSON.parse(await readFile(join(root, ".nitpick", "mcp-endpoint.json"), "utf8"));
-  const bearer = (await readFile(session.bearerTokenFile, "utf8")).trim();
-  let requestId = 0;
-  async function agentTool(name, args) {
-    const response = await fetch(`${url}/mcp`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
-      body: JSON.stringify({
-        jsonrpc: "2.0", id: ++requestId, method: "tools/call",
-        params: { name, arguments: args },
-      }),
-    });
-    assert.equal(response.status, 200);
-    const body = await response.json();
-    assert.ok(body.result, JSON.stringify(body.error));
-    return body.result.structuredContent;
-  }
+  // thread.
+  const agentTool = await agent(work, daemon);
   const chatTool = (name, args) => agentTool(`ide.chat.${name}`, args);
   const draft = page.getByLabel("Message connected agents");
   const thread = page.getByLabel("Chat thread");
@@ -300,18 +230,17 @@ try {
   // A jump to another file keeps the analysis on screen. Its fixes are for
   // the file that was analyzed and must leave the other one alone.
   const point = (relPath) => agentTool("ide.workbench.open_location", { relPath, line: 1, col: 1 });
-  const opened = (relPath) => page.waitForFunction(
+  const shows = (relPath) => page.waitForFunction(
     (want) => document.querySelector('select[aria-label="Workspace file"]')?.value === want, relPath,
   );
   await point("divz_literal.npk");
-  await opened("divz_literal.npk");
-  const editorText = () => page.locator(".monaco-editor .view-lines").innerText();
-  const untouched = await editorText();
+  await shows("divz_literal.npk");
+  const untouched = await text();
   await page.locator(".quickfix").first().click();
   await status.filter({ hasText: "These edits are for src/new_mod.npk" }).waitFor();
-  assert.equal(await editorText(), untouched);
+  assert.equal(await text(), untouched);
   await point("src/new_mod.npk");
-  await opened("src/new_mod.npk");
+  await shows("src/new_mod.npk");
   await waitForText("0xFF");
   await page.locator(".quickfix").first().click();
   await waitForText("0FFhexu8");
@@ -321,10 +250,7 @@ try {
   assert.ok(await page.locator("header").evaluate((el) => el.scrollWidth <= el.clientWidth));
   assert.deepEqual(errors, []);
   await page.reload();
-  await page.waitForFunction(
-    () =>
-      (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
-  );
+  await filesListed();
   await file.selectOption("backup.npk");
   await waitForText("retained");
   assert.equal(await file.inputValue(), "backup.npk");
@@ -334,14 +260,10 @@ try {
   assert.deepEqual(errors, []);
   console.log("Browser checks passed");
 } catch (error) {
-  if (page) {
-    console.error((await page.locator("body").innerText()).slice(0, 1800));
-    await page.screenshot({ path: join(target, "browser-error.png") });
-  }
+  if (page) await parts(page).report("browser");
   throw error;
 } finally {
   await browser?.close();
-  daemon.kill();
-  await rm(root, { recursive: true, force: true });
-  await rm(runtimeDir, { recursive: true, force: true });
+  await daemon?.stop();
+  await work.remove();
 }

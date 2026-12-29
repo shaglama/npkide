@@ -16,6 +16,7 @@ nitpick-proto = { workspace = true }
 nitpick-syntax = { path = "../nitpick-syntax" }
 nitpick-fmt = { path = "../nitpick-fmt" }
 nitpick-hir = { path = "../nitpick-hir" }
+nitpick-names = { path = "../nitpick-names" }
 nitpick-pkg = { path = "../nitpick-pkg" }
 nitpick-oracle = { path = "../nitpick-oracle" }
 nitpick-failsafe = { path = "../nitpick-failsafe" }

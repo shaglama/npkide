@@ -345,9 +345,10 @@ fn source_files(folders: &[PathBuf], max_files: usize) -> Listing {
     found
 }
 
-/// The files that are open in an editor, with the text it shows.
-#[derive(Debug, Default)]
-pub struct OpenFiles(BTreeMap<PathBuf, OpenFile>);
+/// The files that are open in an editor, with the text it shows. A copy
+/// shares what was read of them.
+#[derive(Debug, Clone, Default)]
+pub struct OpenFiles(BTreeMap<PathBuf, Arc<OpenFile>>);
 
 #[derive(Debug)]
 struct OpenFile {
@@ -355,13 +356,32 @@ struct OpenFile {
     names: OnceLock<Arc<FileNames>>,
 }
 
+impl OpenFile {
+    fn new(text: String) -> Arc<Self> {
+        Arc::new(Self {
+            text,
+            names: OnceLock::new(),
+        })
+    }
+}
+
 impl OpenFiles {
     pub fn set(&mut self, path: PathBuf, text: impl Into<String>) {
-        let file = OpenFile {
-            text: text.into(),
-            names: OnceLock::new(),
-        };
-        self.0.insert(path, file);
+        self.0.insert(path, OpenFile::new(text.into()));
+    }
+
+    /// These files and no others are open. A file whose text is the same as
+    /// here is not read again.
+    pub fn now(&self, files: impl IntoIterator<Item = (PathBuf, String)>) -> Self {
+        let kept = |path: &Path, text: &str| self.0.get(path).filter(|open| open.text == text);
+        let open = files.into_iter().map(|(path, text)| {
+            let file = match kept(&path, &text) {
+                Some(open) => Arc::clone(open),
+                None => OpenFile::new(text),
+            };
+            (path, file)
+        });
+        Self(open.collect())
     }
 
     pub fn close(&mut self, path: &Path) {
@@ -478,6 +498,23 @@ mod tests {
         // A path of the server's own folder is nobody's file.
         assert!(view.file(Path::new("Cargo.toml")).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn only_a_file_with_other_text_is_read_again() {
+        let paths = ["/a.npk", "/b.npk", "/c.npk"].map(PathBuf::from);
+        let file = |i: usize, text: &str| (paths[i].clone(), text.to_owned());
+        let before = OpenFiles::default().now([file(0, "mod:a;\n"), file(1, "mod:b;\n")]);
+        let names = |open: &OpenFiles| paths.each_ref().map(|p| open.names(p));
+        let read = names(&before);
+        let now = before.now([file(0, "mod:a;\n"), file(2, "mod:c;\n")]);
+        let [a, b, c] = names(&now);
+        assert!(a
+            .zip(read[0].clone())
+            .is_some_and(|(x, y)| Arc::ptr_eq(&x, &y)));
+        assert!(b.is_none() && c.is_some());
+        let [a, ..] = names(&now.now([file(0, "mod:a2;\n")]));
+        assert!(a.is_some_and(|a| a.source.contains("a2")));
     }
 
     #[test]

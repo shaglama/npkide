@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use nitpick_syntax::{in_prose, SyntaxKind, KEYWORDS};
+use nitpick_syntax::{in_prose, LineIndex, SyntaxKind, KEYWORDS};
+use serde::Serialize;
 
 use crate::file::{Decl, DeclKind, FileNames, Role, Source, Span, Taken};
 use crate::project::{normalise, Files, Meaning, Project, Target};
@@ -22,7 +23,8 @@ pub struct Editor<'a> {
 }
 
 /// What a name is, for the picture or the colour an editor gives it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Kind {
     Module,
     Function,
@@ -170,6 +172,33 @@ pub struct Description {
     pub span: Span,
 }
 
+impl Description {
+    /// The text an editor shows beside the pointer.
+    pub fn markdown(&self) -> String {
+        let code = format!("```nitpick\n{}\n```", self.code);
+        let prose = [&self.note, &self.comment].into_iter().flatten();
+        let parts: Vec<String> = [code]
+            .into_iter()
+            .chain(prose.map(|t| as_prose(t)))
+            .collect();
+        parts.join("\n\n")
+    }
+}
+
+/// Markdown takes `Box<T>` for a tag and leaves out the `<T>`.
+fn as_prose(text: &str) -> String {
+    let mut in_code = false;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        in_code ^= c == '`';
+        if c == '<' && !in_code {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A name in a file with what it is, for colouring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coloured {
@@ -250,6 +279,28 @@ impl<'a> Editor<'a> {
     /// Hands the text of a file to `read`: what is typed, or what is on disk.
     pub fn with_text<T>(&self, path: &Path, read: impl FnOnce(&str) -> T) -> Option<T> {
         self.view.with_text(path, read)
+    }
+
+    /// Reads something at every place, with the text of its file at hand. The
+    /// lines of a file are counted once for all the places in it. There is
+    /// nothing for a place whose file cannot be read any more.
+    pub fn at_each<T>(
+        &self,
+        places: &[Place],
+        read: impl Fn(&str, &LineIndex<'_>, &Span) -> T,
+    ) -> Vec<Option<T>> {
+        let mut order: Vec<usize> = (0..places.len()).collect();
+        order.sort_by_key(|&i| &places[i].path);
+        let mut found: Vec<Option<T>> = places.iter().map(|_| None).collect();
+        for in_file in order.chunk_by(|&a, &b| places[a].path == places[b].path) {
+            self.with_text(&places[in_file[0]].path, |text| {
+                let lines = LineIndex::new(text);
+                for &i in in_file {
+                    found[i] = Some(read(text, &lines, &places[i].span));
+                }
+            });
+        }
+        found
     }
 
     /// What each file of the project declares.
@@ -430,6 +481,19 @@ impl<'a> Editor<'a> {
             done.candidates.retain(|c| abbreviates(typed, &c.label));
         });
         done
+    }
+
+    /// The same for an editor that asks by itself because `trigger` was typed.
+    /// A slash or a quote is a reason to offer something in the path of an
+    /// import; anywhere else it is a division, a comment or a string.
+    pub fn complete_after(&self, path: &Path, offset: usize, trigger: &str) -> Completion {
+        let importing = |source: &str| {
+            source.is_char_boundary(offset) && imported_path(source, offset).is_some()
+        };
+        if matches!(trigger, "/" | "\"") && self.view.with_text(path, importing) != Some(true) {
+            return Completion::default();
+        }
+        self.complete(path, offset)
     }
 
     fn can_follow(&self, path: &Path, offset: usize) -> Completion {

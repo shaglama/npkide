@@ -61,25 +61,12 @@ impl LspState {
     }
 }
 
-fn range_in(lines: &LineIndex<'_>, span: &Bytes<usize>) -> Range {
-    Range::new(position_in(lines, span.start), position_in(lines, span.end))
+fn ranges(editor: &Editor<'_>, places: &[Place]) -> Vec<Option<Range>> {
+    editor.at_each(places, |_, lines, span| range_in(lines, span))
 }
 
-/// Each place as the client counts it. The lines of a file are counted once
-/// for all the places in it.
-fn ranges(editor: &Editor<'_>, places: &[Place]) -> Vec<Option<Range>> {
-    let mut order: Vec<usize> = (0..places.len()).collect();
-    order.sort_by_key(|&i| &places[i].path);
-    let mut found = vec![None; places.len()];
-    for in_file in order.chunk_by(|&a, &b| places[a].path == places[b].path) {
-        editor.with_text(&places[in_file[0]].path, |text| {
-            let lines = LineIndex::new(text);
-            for &i in in_file {
-                found[i] = Some(range_in(&lines, &places[i].span));
-            }
-        });
-    }
-    found
+fn range_in(lines: &LineIndex<'_>, span: &Bytes<usize>) -> Range {
+    Range::new(position_in(lines, span.start), position_in(lines, span.end))
 }
 
 pub(crate) fn definition(state: &LspState, params: &Value) -> Vec<Value> {
@@ -205,7 +192,12 @@ pub(crate) fn completion(state: &LspState, params: &Value) -> Value {
         return json!({"isIncomplete": false, "items": []});
     };
     let lines = LineIndex::new(at.text);
-    let done = state.editor(&at.folders).complete(&at.path, at.offset);
+    let trigger = params.pointer("/context/triggerCharacter");
+    let editor = state.editor(&at.folders);
+    let done = match trigger.and_then(Value::as_str) {
+        Some(trigger) => editor.complete_after(&at.path, at.offset, trigger),
+        None => editor.complete(&at.path, at.offset),
+    };
     let typed = range_in(&lines, &done.typed);
     let written = at.text[done.typed].to_lowercase();
     let item = |c: Candidate| {
@@ -262,27 +254,10 @@ pub(crate) fn signature_help(state: &LspState, params: &Value) -> Value {
 pub(crate) fn hover(state: &LspState, params: &Value) -> Option<Value> {
     let at = state.asked(params)?;
     let found = state.editor(&at.folders).describe(&at.path, at.offset)?;
-    let mut parts = vec![format!("```nitpick\n{}\n```", found.code)];
-    parts.extend(found.note.as_deref().map(as_prose));
-    parts.extend(found.comment.as_deref().map(as_prose));
     Some(json!({
-        "contents": {"kind": "markdown", "value": parts.join("\n\n")},
+        "contents": {"kind": "markdown", "value": found.markdown()},
         "range": range_in(&LineIndex::new(at.text), &found.span),
     }))
-}
-
-/// Markdown takes `Box<T>` for a tag and leaves out the `<T>`.
-fn as_prose(text: &str) -> String {
-    let mut in_code = false;
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        in_code ^= c == '`';
-        if c == '<' && !in_code {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 pub(crate) const TOKEN_TYPES: &[&str] = &[
