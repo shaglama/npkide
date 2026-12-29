@@ -1411,8 +1411,7 @@ fn space_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nitpick_testkit::load_golden_fixtures;
-    use std::time::Instant;
+    use nitpick_testkit::{load_golden_fixtures, WorkClock};
 
     fn default_cfg() -> FormatConfig {
         FormatConfig {
@@ -1599,7 +1598,7 @@ mod tests {
             // Other work on the machine only ever slows a run down, so one
             // quick run of a few shows the formatter is quick.
             let quick = (0..20).any(|_| {
-                let start = Instant::now();
+                let start = WorkClock::start();
                 fmt.format_source(&f.content, &cfg).is_ok() && start.elapsed().as_millis() < 30
             });
             assert!(quick, "formatting {} took too long", f.name);

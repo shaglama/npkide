@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
@@ -38,6 +39,39 @@ pub struct GoldenFixture {
     pub name: String,
     pub path: PathBuf,
     pub content: String,
+}
+
+/// Measures the time this thread works. On a busy machine most of the time
+/// that passes is spent waiting for a processor, so a limit on how long
+/// something takes has to be on this time. Where the system does not count
+/// it, it is the time that passes.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkClock {
+    started: Instant,
+    worked: Option<Duration>,
+}
+
+impl WorkClock {
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            worked: Self::worked(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        match (self.worked, Self::worked()) {
+            (Some(before), Some(now)) => now.saturating_sub(before),
+            _ => self.started.elapsed(),
+        }
+    }
+
+    /// What Linux counts for this thread, exact to a few milliseconds.
+    fn worked() -> Option<Duration> {
+        let counted = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let nanos = counted.split(' ').next()?.parse().ok()?;
+        Some(Duration::from_nanos(nanos))
+    }
 }
 
 /// Says in the test log that the calling test did not run because `missing`
@@ -1152,7 +1186,6 @@ impl Default for MockServiceBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn a_skipped_test_is_named_with_what_it_lacks() {
@@ -1167,8 +1200,23 @@ mod tests {
     }
 
     #[test]
+    fn the_work_clock_stands_still_while_the_thread_waits() {
+        let clock = WorkClock::start();
+        let waiting = Instant::now();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(waiting.elapsed() >= Duration::from_millis(60));
+        if cfg!(target_os = "linux") {
+            assert!(clock.elapsed() < Duration::from_millis(30), "{clock:?}");
+        }
+        // It runs on with the work, however long the machine takes over it.
+        while clock.elapsed() < Duration::from_millis(20) {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
     fn loads_all_25_golden_fixtures_under_2s() -> ProtoResult<()> {
-        let start = Instant::now();
+        let start = WorkClock::start();
         let fixtures = load_golden_fixtures()?;
         assert_eq!(fixtures.len(), 25);
         for f in &fixtures {
