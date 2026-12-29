@@ -76,6 +76,7 @@ pub struct AppState {
     pub wb: Arc<WorkbenchStateStore>,
     pub chat: Arc<SqliteChatStore>,
     pub outbound: Arc<OutboundHarnessService>,
+    pub terminal: Arc<crate::terminal::TerminalManager>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -167,6 +168,9 @@ impl AppState {
             names: Arc::default(),
             drafts: Arc::new(DraftStore::new(&state_dir)),
             state_dir,
+            terminal: Arc::new(crate::terminal::TerminalManager::new(
+                workspace_root.clone(),
+            )),
             wb: Arc::new(WorkbenchStateStore::new(workspace_root)),
             chat: Arc::new(chat),
             outbound: Arc::new(OutboundHarnessService::default()),
@@ -342,11 +346,31 @@ pub fn build_router(state: AppState) -> Router {
                 get(api_config_get).post(api_config_post),
             )
             .route("/api/workbench/ollama", get(api_ollama_models))
+            .route(
+                "/api/workbench/terminal/sessions",
+                get(crate::terminal::api_list_sessions).post(crate::terminal::api_create_session),
+            )
+            .route(
+                "/api/workbench/terminal/sessions/:id/attach",
+                post(crate::terminal::api_attach_session),
+            )
+            .route(
+                "/api/workbench/terminal/sessions/:id",
+                axum::routing::delete(crate::terminal::api_delete_session),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 check_page,
             ));
-        app = app.merge(api).fallback(handle_static_ui);
+        // WebSocket terminal endpoint authenticates with a single-use ticket
+        // issued by the check_page-protected POST routes above (browsers cannot
+        // attach custom headers to WebSocket upgrades) and stays behind
+        // loopback_only (validating Host and Origin) and ui_dist.is_some().
+        let terminal_ws = Router::new().route(
+            "/api/workbench/terminal/ws/:id",
+            get(crate::terminal::api_terminal_ws),
+        );
+        app = app.merge(api).merge(terminal_ws).fallback(handle_static_ui);
     }
     app.layer(axum::middleware::from_fn(loopback_only))
         .layer(axum::middleware::from_fn(browser_guards))
