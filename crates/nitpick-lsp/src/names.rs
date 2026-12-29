@@ -124,7 +124,8 @@ pub(crate) fn rename(state: &LspState, params: &Value) -> Result<Value, (i32, St
     let Some(at) = state.asked(params) else {
         return Ok(Value::Null);
     };
-    let new = params["newName"].as_str().unwrap_or_default();
+    // As it was typed: a blank around it is a slip and no part of the name.
+    let new = params["newName"].as_str().unwrap_or_default().trim();
     let editor = state.editor(&at.folders);
     let places = editor
         .rename(&at.path, at.offset, new)

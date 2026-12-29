@@ -1462,6 +1462,9 @@ mod tests {
             changes["changes"].as_object().map(serde_json::Map::len),
             Some(3)
         );
+        // Clients send the name as it was typed, with blanks around it too.
+        let blanks = rename("raw t|wice(a)", " double ").result;
+        assert_eq!(blanks.unwrap_or_default(), changes);
 
         // A client that compares versions is told which texts these are for, so
         // that it does not make them in one that was typed in since.

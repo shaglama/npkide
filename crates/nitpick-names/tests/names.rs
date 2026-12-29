@@ -535,6 +535,19 @@ fn a_rename_that_would_change_the_program_is_refused() {
             "two words",
             "`two words` cannot be a name in Nitpick",
         ),
+        // `n` is taken, and a blank behind it does not hide that.
+        (
+            "main.npk",
+            "int32:|a = p",
+            "n ",
+            "`n ` cannot be a name in Nitpick",
+        ),
+        (
+            "main.npk",
+            "int32:|a = p",
+            "z // y",
+            "`z // y` cannot be a name in Nitpick",
+        ),
         (
             "main.npk",
             "int32:|a = p",

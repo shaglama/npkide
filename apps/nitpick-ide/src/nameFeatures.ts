@@ -302,7 +302,8 @@ const rename: monaco.languages.RenameProvider = {
   },
   async provideRenameEdits(model, position, newName) {
     const bench = workbench;
-    const outcome = await renameTo(model, position, newName);
+    // As it was typed: a blank around it is a slip and no part of the name.
+    const outcome = await renameTo(model, position, newName.trim());
     bench?.say(outcome);
     // The edits are made, or refused: the editor itself can change only the
     // file it shows, and shows a refusal to nobody. A reason keeps it from

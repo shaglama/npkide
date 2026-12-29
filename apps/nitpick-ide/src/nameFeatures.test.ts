@@ -90,8 +90,9 @@ const range = (line: number, from: number, to: number) => ({
 const never = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
 
 describe("a rename", () => {
-  const rename = (newName: string) => {
+  const rename = (typed: string) => {
     const doc = documents.get("a.npk") ?? documents.add("a.npk", "raw twice(1);\ntwice", "1");
+    const newName = typed.trim();
     answers.renameable = { range: range(1, 5, 10), name: "twice" };
     answers.rename = {
       files: [
@@ -106,7 +107,7 @@ describe("a rename", () => {
       ],
     };
     const at = new monaco.Position(1, 6);
-    return provider("registerRenameProvider").provideRenameEdits(doc.model, at, newName, never);
+    return provider("registerRenameProvider").provideRenameEdits(doc.model, at, typed, never);
   };
   const text = (path: string) => documents.get(path)?.model.getValue();
 
@@ -118,6 +119,14 @@ describe("a rename", () => {
     expect(documents.drafts().map((d) => d.path)).toEqual(["a.npk", "b.npk"]);
     expect(said).toEqual(["Renamed twice to double in 3 places, 2 files · not saved yet"]);
     expect(result).toEqual({ edits: [], rejectReason: said[0] });
+  });
+
+  it("leaves out blanks typed around the new name", async () => {
+    disk = { "b.npk": "func:twice = 1;" };
+    await rename(" double ");
+    expect(text("a.npk")).toBe("raw double(1);\ndouble");
+    expect(said[0]).toMatch(/^Renamed twice to double in/);
+    expect(asked.at(-1)).toMatchObject({ newName: "double" });
   });
 
   it("changes nothing when one of the files cannot be opened", async () => {
