@@ -33,7 +33,9 @@ BINARIES = ("nitpickd", "npkfmt", "nitpick-mcp-stdio", "npkdb")
 
 ANVIL_WRAPPER = """#!/usr/bin/env sh
 set -eu
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# A link to this file, as in ~/.local/bin, is followed to the real folder.
+SELF="$(readlink -f -- "$0")"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
 UI_DIST="$SELF_DIR/../share/nitpick-ide/ui-dist"
 exec "$SELF_DIR/nitpickd" --serve-ui --ui-dist "$UI_DIST" "$@"
 """

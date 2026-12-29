@@ -821,18 +821,23 @@ impl DiffOptRunnerPort for MockDiffOptRunner {
     ) -> ProtoResult<DualLegDiffReport> {
         Ok(DualLegDiffReport {
             identical_behavior: true,
+            differs_in: Vec::new(),
             leg_o0: OptLegOutcome {
                 opt_label: "-O0".to_owned(),
                 exit_code: 0,
                 stdout: "ok\n".to_owned(),
+                stdout_bytes: 3,
                 stderr: String::new(),
+                stderr_bytes: 0,
                 trapped_failsafe_error: None,
             },
             leg_o2: OptLegOutcome {
                 opt_label: "-O2".to_owned(),
                 exit_code: 0,
                 stdout: "ok\n".to_owned(),
+                stdout_bytes: 3,
                 stderr: String::new(),
+                stderr_bytes: 0,
                 trapped_failsafe_error: None,
             },
             ir_diff_unified: String::new(),

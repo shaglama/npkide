@@ -114,6 +114,53 @@ fn io_error(what: &str, path: &Path, e: &std::io::Error) -> NitpickProtoError {
     }
 }
 
+/// Only source is ever read, and only from a regular file: a pipe would never
+/// end.
+fn read_source(path: &Path) -> Option<Vec<u8>> {
+    let is_source = path.extension().is_some_and(|e| e == "npk")
+        && fs::metadata(path).is_ok_and(|m| m.is_file());
+    is_source.then(|| fs::read(path).ok()).flatten()
+}
+
+/// A file of a program, as it is on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+/// The files the program rooted at `entry` is made of: the entry first, then
+/// what it imports, directly or not. A file that cannot be read is left out.
+pub fn program_files(entry: &Path) -> Vec<SourceFile> {
+    let Ok(entry) = std::path::absolute(entry).map(|p| normalise(&p)) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::from([entry.clone()]);
+    let mut queue = VecDeque::from([entry]);
+    while let Some(path) = queue.pop_front() {
+        let Some(bytes) = read_source(&path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        for import in imports(&text, path.parent().unwrap_or(Path::new("/"))) {
+            if seen.insert(import.path.clone()) {
+                queue.push_back(import.path);
+            }
+        }
+        files.push(SourceFile { path, text });
+    }
+    files
+}
+
+/// The folder npkc names files from when it compiles `entry` where it is.
+pub fn names_from(entry: &Path) -> PathBuf {
+    std::path::absolute(entry).map_or_else(
+        |_| PathBuf::from("/"),
+        |entry| shown_from(&normalise(&entry)),
+    )
+}
+
 /// A file the run reads: where it really is, and the path npkc opens.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Opened {
@@ -192,20 +239,13 @@ impl Stage {
         while let Some(file) = queue.pop_front() {
             let in_place = file.at == file.real;
             let draft = drafts.get(&file.real).filter(|_| !in_place);
-            let bytes = match draft {
-                Some(text) => text.as_bytes().to_vec(),
-                // Only source is ever copied, and only from a regular file: a
-                // pipe would never end. What cannot be read is left out, and
-                // the compiler says so at the import.
-                None if file.real.extension().is_some_and(|e| e == "npk")
-                    && fs::metadata(&file.real).is_ok_and(|m| m.is_file()) =>
-                {
-                    match fs::read(&file.real) {
-                        Ok(bytes) => bytes,
-                        Err(_) => continue,
-                    }
-                }
-                None => continue,
+            // What cannot be read is left out, and the compiler says so at
+            // the import.
+            let Some(bytes) = draft
+                .map(|text| text.as_bytes().to_vec())
+                .or_else(|| read_source(&file.real))
+            else {
+                continue;
             };
             let folder = file.real.parent().unwrap_or(Path::new("/")).to_path_buf();
             if !in_place {

@@ -1236,9 +1236,25 @@ async fn api_trap(State(state): State<AppState>, Json(req): Json<SavedRunReq>) -
         Ok(on) => on,
         Err(err) => return err.into_response(),
     };
-    match nitpick_dap::trap::trap_backtrace(&full.display().to_string(), &req.args, no_wildx).await
-    {
-        Ok(report) => Json(report).into_response(),
+    let root = state.wb.workspace_root();
+    let options = nitpick_dap::trap::TraceOptions {
+        no_wildx,
+        folder: Some(root.to_path_buf()),
+    };
+    let entry = full.display().to_string();
+    match nitpick_dap::trap::trap_backtrace(&entry, &req.args, &options).await {
+        Ok(mut report) => {
+            report.rename_files(|file| {
+                Path::new(file)
+                    .strip_prefix(root)
+                    .map_or_else(|_| file.to_owned(), |rel| rel.display().to_string())
+            });
+            // Keep the result where a connected agent can read it too.
+            let mut report = serde_json::to_value(report).unwrap_or_default();
+            report["relPath"] = json!(req.rel_path);
+            state.wb.set_pane_snapshot("trap", report.clone());
+            Json(report).into_response()
+        }
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
 }

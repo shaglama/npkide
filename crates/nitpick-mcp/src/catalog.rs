@@ -146,7 +146,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             "The data behind one Anvil pane as of its last run. A pane that has not run yet returns `status: empty`.",
             object(
                 json!({
-                    "pane": { "type": "string", "enum": ["diagnostics", "failsafe", "borrows", "limits", "z3", "diffopt"], "description": "Which pane. Defaults to `failsafe`. `diffopt` holds the last O0/O2 comparison the person ran." },
+                    "pane": { "type": "string", "enum": ["diagnostics", "failsafe", "borrows", "limits", "z3", "diffopt", "trap"], "description": "Which pane. Defaults to `failsafe`. `diffopt` holds the last O0/O2 comparison the person ran, and `trap` the last program they traced to its first trap: the error, the lines it went through and the call chain." },
                 }),
                 &[],
             ),

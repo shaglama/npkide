@@ -5,9 +5,9 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use nitpick_dap::trap::{trap_backtrace, TrapReport};
+use nitpick_dap::trap::{trap_backtrace, TraceOptions, TrapFrame, TrapReport};
 use nitpick_dap::{ir_map, launcher, repl};
-use serde_json::json;
+use tokio::signal::unix::{signal, SignalKind};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,8 +25,9 @@ fn main() -> ExitCode {
         println!("  npkdb --map-ir <file.ll>");
         println!("  npkdb --format-value <hex> <type>");
         println!("  npkdb --trap <file.npk> [--json] [-- <program arguments>]");
-        println!("      Build the program, run it under lldb and print the call chain at the");
-        println!("      first trap. Runs the program: use it on code you trust.");
+        println!("      Build the program, run it under lldb and print the error, the line that");
+        println!("      raised it and the call chain at the first trap. Runs the program: use it");
+        println!("      on code you trust.");
         return ExitCode::SUCCESS;
     }
     // The user's own [toolchain] paths, applied before any thread starts.
@@ -110,16 +111,23 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let report = tokio::runtime::Builder::new_current_thread()
+            let options = TraceOptions {
+                no_wildx,
+                folder: None,
+            };
+            let outcome = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
-                .and_then(|runtime| runtime.block_on(trap_backtrace(path, program_args, no_wildx)));
-            match report {
-                Ok(report) => {
+                .and_then(|runtime| {
+                    runtime.block_on(trace_unless_stopped(path, program_args, &options))
+                });
+            match outcome {
+                Ok(Outcome::Done(report)) => {
                     print_trap_report(path, &report, as_json);
                     ExitCode::SUCCESS
                 }
+                Ok(Outcome::Stopped(signal)) => ExitCode::from(128 + signal),
                 Err(detail) => {
                     eprintln!("{detail}");
                     ExitCode::FAILURE
@@ -133,12 +141,34 @@ fn main() -> ExitCode {
     }
 }
 
+enum Outcome {
+    Done(TrapReport),
+    Stopped(u8),
+}
+
+/// The debugger and the program under it are in process groups of their own,
+/// so Ctrl-C reaches neither. Leaving the trace ends them both.
+async fn trace_unless_stopped(
+    path: &str,
+    program_args: &[String],
+    options: &TraceOptions,
+) -> Result<Outcome, String> {
+    let caught = |kind| signal(kind).map_err(|e| format!("cannot catch stop signals: {e}"));
+    let mut interrupt = caught(SignalKind::interrupt())?;
+    let mut terminate = caught(SignalKind::terminate())?;
+    let mut hangup = caught(SignalKind::hangup())?;
+    tokio::select! {
+        report = trap_backtrace(path, program_args, options) => report.map(Outcome::Done),
+        _ = interrupt.recv() => Ok(Outcome::Stopped(2)),
+        _ = terminate.recv() => Ok(Outcome::Stopped(15)),
+        _ = hangup.recv() => Ok(Outcome::Stopped(1)),
+    }
+}
+
 fn print_trap_report(path: &str, report: &TrapReport, as_json: bool) {
     if as_json {
-        let doc = json!({
-            "file": path, "trapped": report.trapped, "exitStatus": report.exit_status, "frames": report.frames,
-            "omittedFrames": report.omitted_frames, "outerFrames": report.outer_frames,
-        });
+        let mut doc = serde_json::to_value(report).unwrap_or_default();
+        doc["file"] = path.into();
         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         return;
     }
@@ -149,27 +179,66 @@ fn print_trap_report(path: &str, report: &TrapReport, as_json: bool) {
         println!("{path} ran to the end without a trap and exited with {status}.");
         return;
     }
-    println!("{path} trapped. The call chain, innermost first:");
-    let width = report
-        .frames
+    let error = match (&report.error_name, report.error_code) {
+        (Some(name), _) => format!(" with {name}"),
+        (None, Some(number)) => format!(" with error number {number}"),
+        (None, None) => String::new(),
+    };
+    let signal = report
+        .signal
+        .as_ref()
+        .map(|signal| format!(" ({signal})"))
+        .unwrap_or_default();
+    println!("{path} trapped{error}{signal}.");
+    let steps: Vec<(String, &str)> = report
+        .error_path
         .iter()
-        .chain(&report.outer_frames)
-        .map(|f| f.function.len())
-        .max()
-        .unwrap_or(0);
-    let print = |frame: &nitpick_dap::trap::TrapFrame| {
-        let place = match (frame.declared_at_line, &frame.module) {
-            (Some(line), _) => format!("{path}:{line}"),
-            (None, Some(module)) => format!("module {module}"),
-            (None, None) => String::new(),
+        .map(|step| {
+            let file = step.file.as_ref().unwrap_or(&step.module);
+            let source = step.source.as_deref().unwrap_or_default();
+            (format!("{file}:{}", step.line), source)
+        })
+        .collect();
+    if let [(at, source)] = steps.as_slice() {
+        println!("Raised at {at}: {source}");
+    } else if !steps.is_empty() {
+        println!("The lines the failure went through, first to last:");
+        let width = steps.iter().map(|(at, _)| at.len()).max().unwrap_or(0);
+        for (at, source) in &steps {
+            println!("{}", format!("  {at:width$}  {source}").trim_end());
+        }
+    }
+    if report.omitted_steps > 0 {
+        println!("  ... {} more lines ...", report.omitted_steps);
+    }
+    let frames = || report.frames.iter().chain(&report.outer_frames);
+    let Some(width) = frames().map(|f| f.function.len()).max() else {
+        println!("The debugger found no function of the program on the stack.");
+        return;
+    };
+    println!("The call chain, innermost first, with the line each function is declared on:");
+    let print = |frame: &TrapFrame| {
+        let place = match (
+            frame.declared_at_line,
+            &frame.declared_in_file,
+            frame.module_line,
+        ) {
+            (Some(line), _, _) => format!("{path}:{line}"),
+            (None, Some(file), Some(line)) => format!("{file}:{line}"),
+            _ => frame
+                .module
+                .as_ref()
+                .map(|module| format!("module {module}"))
+                .unwrap_or_default(),
         };
-        println!("  {:width$}  {place}", frame.function);
+        println!(
+            "{}",
+            format!("  {:width$}  {place}", frame.function).trim_end()
+        );
     };
     report.frames.iter().for_each(print);
     if report.omitted_frames > 0 {
         println!("  ... {} more frames ...", report.omitted_frames);
         report.outer_frames.iter().for_each(print);
     }
-    println!("Lines are where each function is declared: npkc emits no debug information yet,");
-    println!("so the line inside the function is not known.");
 }

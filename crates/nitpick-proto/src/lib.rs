@@ -833,8 +833,14 @@ pub mod domain {
         /// signal (a segfault reports -11), so different crashes never
         /// compare as identical.
         pub exit_code: i32,
+        /// The start of the output, up to 256 KiB.
         pub stdout: String,
+        /// The size of the whole output.
+        pub stdout_bytes: u64,
+        /// The start of the error output, up to 256 KiB.
         pub stderr: String,
+        /// The size of the whole error output.
+        pub stderr_bytes: u64,
         /// The `failsafe` arm the exit status belongs to, spelled as the arm's
         /// pattern (`lesson_01.EBadInput`, or `*` for the catch-all). Read from
         /// source: `None` for a clean exit, or when another `exit` in the
@@ -842,10 +848,22 @@ pub mod domain {
         pub trapped_failsafe_error: Option<String>,
     }
 
+    /// Something two builds of one program did differently.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub enum BehaviorDifference {
+        ExitCode,
+        Stdout,
+        Stderr,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct DualLegDiffReport {
         pub identical_behavior: bool,
+        /// What the runs do not have in common; empty when they behaved
+        /// alike. The outputs are compared whole, past what the legs show.
+        pub differs_in: Vec<BehaviorDifference>,
         pub leg_o0: OptLegOutcome,
         pub leg_o2: OptLegOutcome,
         pub ir_diff_unified: String,

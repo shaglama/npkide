@@ -3,7 +3,12 @@ export { BorrowSwimlanePane, type BorrowSwimlanePaneProps } from "./BorrowSwimla
 export { LimitStudioPane, SubsumptionResult, type LimitStudioPaneProps, type SubsumptionOutcome } from "./LimitStudioPane.js";
 export { Z3CockpitPane, type Z3CockpitPaneProps } from "./Z3CockpitPane.js";
 export { DiffOptLocksPane, type DiffOptLocksPaneProps } from "./DiffOptLocksPane.js";
-export { DebugTrapPane, type DebugTrapPaneProps } from "./DebugTrapPane.js";
+export {
+  DebugTrapPane,
+  trapError,
+  trapPlace,
+  type DebugTrapPaneProps,
+} from "./DebugTrapPane.js";
 export {
   OfflineDocsPane,
   type OfflineDocsExample,

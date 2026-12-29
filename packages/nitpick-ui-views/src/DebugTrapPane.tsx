@@ -1,5 +1,6 @@
-import type { TrapFrame, TrapReport } from "@nitpick/protocol";
+import type { TrapErrorStep, TrapFrame, TrapReport } from "@nitpick/protocol";
 import { useState } from "react";
+import { ARGS_PLACEHOLDER, programArgs } from "./args.js";
 import { type LiteralBase, NO_LITERAL, literalIn, parseSignedNitpickInt } from "./literals.js";
 
 export interface DebugTrapPaneProps {
@@ -26,6 +27,44 @@ export function literalRows(value: bigint): readonly (readonly [string, string])
   ];
 }
 
+/** A file of the workspace, which the editor can open. */
+const inWorkspace = (file: string | null | undefined): file is string =>
+  !!file && !file.startsWith("/");
+
+/** The error in words: its name, or its number when nothing here is called that. */
+export function trapError(report: TrapReport): string {
+  if (report.errorName) return report.errorName;
+  return report.errorCode != null ? `error number ${report.errorCode}` : "an unknown error";
+}
+
+/** Where the program stopped, as `file:line`; empty when that is not known. */
+export function trapPlace(report: TrapReport): string {
+  const last = report.errorPath?.at(-1);
+  return last && !report.omittedSteps ? `${last.file ?? last.module}:${last.line}` : "";
+}
+
+function errorStep(
+  step: TrapErrorStep,
+  index: number,
+  onJumpToFile: ((relPath: string, line: number) => void) | undefined,
+) {
+  const { file, line } = step;
+  const place = `${file ?? step.module}:${line}`;
+  return (
+    <div className="npk-inline-row npk-mono" key={index}>
+      <span className="npk-sub">{index === 0 ? "raised" : "passed on"}</span>
+      {inWorkspace(file) && onJumpToFile ? (
+        <button type="button" className="npk-link-btn" onClick={() => onJumpToFile(file, line)}>
+          {place}
+        </button>
+      ) : (
+        <span>{place}</span>
+      )}
+      {step.source ? <span className="npk-sub">{step.source}</span> : null}
+    </div>
+  );
+}
+
 function frameRow(
   frame: TrapFrame,
   index: number,
@@ -43,7 +82,7 @@ function frameRow(
         <button type="button" className="npk-link-btn" onClick={() => onJumpToLine(line)}>
           {name}:{line}
         </button>
-      ) : extFile && extLine && onJumpToFile ? (
+      ) : inWorkspace(extFile) && extLine && onJumpToFile ? (
         <button
           type="button"
           className="npk-link-btn"
@@ -81,14 +120,7 @@ export function DebugTrapPane({
             className="npk-btn npk-btn-primary"
             type="button"
             disabled={!source || tracing}
-            onClick={() =>
-              onRun(
-                argsInput
-                  .trim()
-                  .split(/\s+/)
-                  .filter(Boolean),
-              )
-            }
+            onClick={() => onRun(programArgs(argsInput))}
           >
             {tracing ? "Tracing…" : "Trace first trap"}
           </button>
@@ -102,13 +134,13 @@ export function DebugTrapPane({
             aria-label="Program arguments for trap trace"
             value={argsInput}
             onChange={(e) => setArgsInput(e.target.value)}
-            placeholder="Optional program arguments (space-separated)"
+            placeholder={ARGS_PLACEHOLDER}
           />
         </div>
       ) : null}
       <div className="npk-sub">
-        LLDB runs the saved program and stops at the first trap. Links point to function
-        declarations in the entry file.
+        LLDB runs the saved program in the project folder and stops at the first trap. The
+        error&apos;s own lines are exact; in the call chain, links point to function declarations.
       </div>
       {report &&
         ("error" in report ? (
@@ -117,6 +149,24 @@ export function DebugTrapPane({
           </div>
         ) : report.trapped ? (
           <div className="npk-section">
+            <div className="npk-alert npk-alert-err">
+              Trapped with <code className="npk-code">{trapError(report)}</code>
+              {report.signal ? ` (${report.signal})` : ""}
+              {report.errorPath?.length ? "." : ". The runtime names no source line for it."}
+            </div>
+            {report.errorPath?.length ? (
+              <>
+                <div className="npk-section-label">
+                  Lines the failure went through · first to last
+                </div>
+                {report.errorPath.map((step, index) => errorStep(step, index, onJumpToFile))}
+                {(report.omittedSteps ?? 0) > 0 && (
+                  <div className="npk-inline-row npk-sub">
+                    … {report.omittedSteps!.toLocaleString("en-US")} more lines …
+                  </div>
+                )}
+              </>
+            ) : null}
             <div className="npk-section-label">Call chain · innermost first</div>
             {report.frames.length === 0 && <p>LLDB stopped without named Nitpick frames.</p>}
             {report.frames.map((frame, index) =>

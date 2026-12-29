@@ -9,6 +9,7 @@ import importlib.util
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -184,6 +185,42 @@ class ReadmeVersion(unittest.TestCase):
                 found = self.problems(self.README.replace(current, stale))
                 self.assertEqual(len(found), 1, found)
                 self.assertIn("1.2.2", found[0])
+
+
+class ShippedScripts(unittest.TestCase):
+    def test_anvil_starts_through_a_link(self) -> None:
+        """`ln -s .../bin/anvil ~/.local/bin/anvil` looked for nitpickd beside the link."""
+        with tempfile.TemporaryDirectory(prefix="a folder ") as tmp:
+            bin_dir = Path(tmp) / "npkide" / "bin"
+            bin_dir.mkdir(parents=True)
+            for name, text in (
+                ("anvil", package_release.ANVIL_WRAPPER),
+                ("nitpickd", "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n"),
+            ):
+                (bin_dir / name).write_text(text, encoding="utf-8")
+                (bin_dir / name).chmod(0o755)
+            links = Path(tmp) / "links"
+            links.mkdir()
+            (links / "anvil").symlink_to(Path("..") / "npkide" / "bin" / "anvil")
+            (links / "again").symlink_to("anvil")
+            for start in (bin_dir / "anvil", links / "anvil", links / "again"):
+                with self.subTest(start=start.name):
+                    run = subprocess.run(
+                        [str(start), "--workspace", "my project"],
+                        capture_output=True, text=True, check=True,
+                    )
+                    real = bin_dir.resolve()
+                    self.assertEqual(run.stdout.splitlines(), [
+                        str(real / "nitpickd"), "--serve-ui",
+                        "--ui-dist", f"{real}/../share/nitpick-ide/ui-dist",
+                        "--workspace", "my project",
+                    ])
+
+    def test_the_lldb_formatters_pass_their_own_checks(self) -> None:
+        subprocess.run(
+            [sys.executable, "-B", str(REPO / "tools" / "lldb" / "npk_lldb_formatters.py"), "--self-test"],
+            check=True, capture_output=True,
+        )
 
 
 if __name__ == "__main__":

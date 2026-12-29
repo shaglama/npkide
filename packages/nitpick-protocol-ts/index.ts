@@ -426,8 +426,14 @@ export interface DualOptDiffParams {
 export interface OptLegOutcome {
   readonly optLabel: "-O0" | "-O2";
   readonly exitCode: number;
+  /** The start of the output, up to 256 KiB. */
   readonly stdout: string;
+  /** The size of the whole output. */
+  readonly stdoutBytes: number;
+  /** The start of the error output, up to 256 KiB. */
   readonly stderr: string;
+  /** The size of the whole error output. */
+  readonly stderrBytes: number;
   /**
    * The `failsafe` arm the exit status belongs to, such as `lesson_01.EBadInput`
    * or `*` for the catch-all. Read from source; `null` for a clean exit or when
@@ -440,14 +446,43 @@ export interface TrapFrame {
   readonly symbol: string;
   readonly function: string;
   readonly module: string | null;
+  /** Where the function is declared, when that is the traced file (one based). */
   readonly declaredAtLine: number | null;
+  /**
+   * The file that declares a function of another module, by its workspace path,
+   * or by its absolute path when it lies outside.
+   */
   readonly declaredInFile?: string | null;
   readonly moduleLine?: number | null;
 }
 
-/** First trap in a saved build. Lines are entry-file declarations (one based). */
+/** A line that raised an error or passed it on. */
+export interface TrapErrorStep {
+  readonly module: string;
+  /** Named like `TrapFrame.declaredInFile`; `null` for the compiler's own prelude. */
+  readonly file: string | null;
+  readonly line: number;
+  /** What the line says. */
+  readonly source: string | null;
+}
+
+/** First trap in a saved build. */
 export interface TrapReport {
   readonly trapped: boolean;
+  /** The error as a `failsafe` arm names it, such as `DivByZero` or `app.EBadInput`. */
+  readonly errorName?: string | null;
+  /** Its number at run time. */
+  readonly errorCode?: number | null;
+  /**
+   * The runtime's record of the error, oldest first: the line that raised it,
+   * then each `relay` and `?!` it went through. The last is where the program
+   * stopped. Empty when the runtime itself raised the error.
+   */
+  readonly errorPath?: readonly TrapErrorStep[];
+  /** Later lines the runtime did not keep. */
+  readonly omittedSteps?: number;
+  /** The signal behind a machine fault, as the debugger describes it. */
+  readonly signal?: string | null;
   readonly exitStatus: number | null;
   /** Innermost first. A very deep stack keeps only its innermost frames here. */
   readonly frames: readonly TrapFrame[];
@@ -457,8 +492,13 @@ export interface TrapReport {
   readonly outerFrames?: readonly TrapFrame[];
 }
 
+/** Something two builds of one program did differently. */
+export type BehaviorDifference = "exitCode" | "stdout" | "stderr";
+
 export interface DualOptDiffResponse {
   readonly identicalBehavior: boolean;
+  /** Empty when the runs behaved alike. Outputs are compared whole, past what the legs show. */
+  readonly differsIn: readonly BehaviorDifference[];
   readonly legO0: OptLegOutcome;
   readonly legO2: OptLegOutcome;
   readonly irDiffUnified: string;

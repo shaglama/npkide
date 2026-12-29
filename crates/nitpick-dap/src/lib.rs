@@ -3,6 +3,7 @@
 
 pub mod ir_map;
 pub mod launcher;
+mod places;
 pub mod repl;
 pub mod trap;
 

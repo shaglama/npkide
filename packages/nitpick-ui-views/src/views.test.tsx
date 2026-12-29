@@ -11,7 +11,9 @@ import {
 } from "@nitpick/ui-mocks";
 import type { ProofObligationRow } from "@nitpick/protocol";
 import { messageTime } from "./InvertedChatDock.js";
-import { literalRows } from "./DebugTrapPane.js";
+import { programArgs } from "./args.js";
+import { literalRows, trapError, trapPlace } from "./DebugTrapPane.js";
+import { firstDifferentLine } from "./DiffOptLocksPane.js";
 import { evalClause, parseSimpleLiteral, SubsumptionResult, type SubsumptionOutcome } from "./LimitStudioPane.js";
 import { literalIn, parseNitpickInt, parseSignedNitpickInt } from "./literals.js";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -104,6 +106,7 @@ describe("Optimization comparison", () => {
         diffOpt={{
           ...MOCK_DUAL_OPT_DIFF,
           identicalBehavior: false,
+          differsIn: ["exitCode", "stderr"],
           legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stderr: "trap: IntOverflow", exitCode: 93 },
         }}
       />,
@@ -112,6 +115,45 @@ describe("Optimization comparison", () => {
     expect(noisy).toContain("The two builds differ in exit code, stderr.");
     expect(noisy).toContain("trap: IntOverflow");
     expect(noisy).not.toContain("failsafe arm");
+  });
+
+  it("shows where two outputs part ways", () => {
+    expect(firstDifferentLine("a\nb\nc", "a\nb\nc")).toBeNull();
+    expect(firstDifferentLine("a\nb\nc", "a\nx\nc")).toEqual({ line: 2, a: "b", b: "x" });
+    expect(firstDifferentLine("a", "a\nmore")).toEqual({ line: 2, a: null, b: "more" });
+    const differing = (stdout: string) =>
+      renderToStaticMarkup(
+        <DiffOptLocksPane
+          diffOpt={{
+            ...MOCK_DUAL_OPT_DIFF,
+            identicalBehavior: false,
+            differsIn: ["stdout"],
+            legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stdout },
+          }}
+        />,
+      );
+    expect(differing("ok\nand more")).toContain("stdout first differs in line 2");
+    expect(differing("ok\nand more")).toContain("-O2 and more");
+    // The runs are compared whole; the pane has the first 256 KiB.
+    expect(differing(MOCK_DUAL_OPT_DIFF.legO0.stdout)).toContain("The outputs differ after them");
+  });
+
+  it("splits program arguments as a shell does", () => {
+    expect(programArgs("")).toEqual([]);
+    expect(programArgs("  one\ttwo ")).toEqual(["one", "two"]);
+    expect(programArgs(`"two words" 'and "more"' x"y z"`)).toEqual([
+      "two words",
+      'and "more"',
+      "xy z",
+    ]);
+    expect(programArgs(String.raw`a\ b "q\"\\\n" '\n' "" \\`)).toEqual([
+      "a b",
+      String.raw`q"\\n`,
+      String.raw`\n`,
+      "",
+      "\\",
+    ]);
+    expect(programArgs(`*  $HOME "open`)).toEqual(["*", "$HOME", "open"]);
   });
 
   it("names the failsafe arm a leg ended in", () => {
@@ -462,7 +504,7 @@ describe("Proof and trap reports", () => {
     );
     expect(deep).toContain("… 39,858 more frames …");
     expect(deep).toContain("#39859</span><span>main</span>");
-    expect(html).toContain("Links point to function declarations");
+    expect(html).toContain("links point to function declarations");
 
     const crossFile = renderToStaticMarkup(
       <DebugTrapPane
@@ -485,7 +527,49 @@ describe("Proof and trap reports", () => {
       />,
     );
     expect(crossFile).toContain("lib.helper (lib.npk:4)</button>");
+    expect(crossFile).toContain("The runtime names no source line for it.");
     expect(crossFile).toContain("Balanced nonary");
+  });
+
+  it("shows the error, the line that raised it and the lines that passed it on", () => {
+    const report = {
+      trapped: true,
+      errorName: "app.EStart",
+      errorCode: 812,
+      errorPath: [
+        { module: "input", file: "lib/input.npk", line: 7, source: "fail EEmpty;" },
+        { module: "vendor", file: "/opt/vendor.npk", line: 3, source: null },
+        { module: "prelude", file: null, line: 2308, source: null },
+        { module: "app", file: "src/app.npk", line: 13, source: "int32:v = load(n) ?! EStart;" },
+      ],
+      exitStatus: null,
+      frames: [],
+    };
+    const html = renderToStaticMarkup(
+      <DebugTrapPane report={report} onJumpToFile={() => undefined} />,
+    );
+    expect(html).toContain('Trapped with <code class="npk-code">app.EStart</code>.');
+    expect(html).toContain("lib/input.npk:7</button>");
+    expect(html).toContain("fail EEmpty;");
+    // Only a file of the project can be opened.
+    expect(html).toContain("<span>/opt/vendor.npk:3</span>");
+    expect(html).toContain("<span>prelude:2308</span>");
+    expect(trapPlace(report)).toBe("src/app.npk:13");
+    expect(trapPlace({ ...report, omittedSteps: 2 })).toBe("");
+    expect(trapPlace({ trapped: true, exitStatus: null, frames: [] })).toBe("");
+    expect(trapError({ ...report, errorName: null })).toBe("error number 812");
+    const fault = renderToStaticMarkup(
+      <DebugTrapPane
+        report={{
+          trapped: true,
+          errorName: "MachineFault",
+          signal: "SIGSEGV: address not mapped to object (fault address=0x0)",
+          exitStatus: null,
+          frames: [],
+        }}
+      />,
+    );
+    expect(fault).toContain("(SIGSEGV: address not mapped to object (fault address=0x0))");
   });
 
   it("asks a module without main for no arms", () => {

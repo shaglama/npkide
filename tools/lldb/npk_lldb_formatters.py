@@ -92,21 +92,31 @@ def npk_handle_summary(valobj: object, _internal_dict: dict[str, object]) -> str
     return f"Handle(slot={idx}, gen={gen})"
 
 
+def _is_err(valobj: object, value: int) -> bool:
+    """The smallest number a balanced type's carrier holds stands for ERR."""
+    getter = getattr(valobj, "GetByteSize", None)
+    size = getter() if callable(getter) else 0
+    return size > 0 and value == -(1 << (8 * size - 1))
+
+
 def npk_tryte_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
     if not _is_valid(valobj):
         return "<unavailable>"
-    return format_balanced_ternary(valobj.GetValueAsSigned(0))  # type: ignore[attr-defined]
+    value = valobj.GetValueAsSigned(0)  # type: ignore[attr-defined]
+    return "ERR" if _is_err(valobj, value) else format_balanced_ternary(value)
 
 
 def npk_nyte_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
     if not _is_valid(valobj):
         return "<unavailable>"
-    return format_balanced_nonary(valobj.GetValueAsSigned(0))  # type: ignore[attr-defined]
+    value = valobj.GetValueAsSigned(0)  # type: ignore[attr-defined]
+    return "ERR" if _is_err(valobj, value) else format_balanced_nonary(value)
 
 
 def npk_string_summary(valobj: object, _internal_dict: dict[str, object]) -> str:
-    len_child = _child(valobj, "len")
-    data_child = _child(valobj, "data") or _child(valobj, "ptr")
+    # The names in docs/compiler-handoffs/DWARF-V5-SPEC.md, section 2.
+    len_child = _child(valobj, "byte_len")
+    data_child = _child(valobj, "ptr")
     if len_child is None:
         return "string(<unavailable>)"
     length = len_child.GetValueAsUnsigned(0)  # type: ignore[attr-defined]
@@ -184,10 +194,16 @@ def _self_test() -> int:
             return str(self._s) if self._valid else None
 
     class _FakeObj:
-        def __init__(self, fields: dict[str, _FakeChild], s: int = 0, valid: bool = True) -> None:
+        def __init__(
+            self, fields: dict[str, _FakeChild], s: int = 0, valid: bool = True, size: int = 2
+        ) -> None:
             self._fields = fields
             self._s = s
             self._valid = valid
+            self._size = size
+
+        def GetByteSize(self) -> int:
+            return self._size
 
         def IsValid(self) -> bool:
             return self._valid
@@ -226,8 +242,11 @@ def _self_test() -> int:
     )
     assert npk_tryte_summary(_FakeObj({}, s=5), {}) == "1TTtri (5)"
     assert npk_nyte_summary(_FakeObj({}, s=-2), {}) == "0Bnon (-2)"
+    assert npk_tryte_summary(_FakeObj({}, s=-(1 << 15)), {}) == "ERR"
+    assert npk_nyte_summary(_FakeObj({}, s=-128, size=1), {}) == "ERR"
+    assert npk_tryte_summary(_FakeObj({}, s=-128), {}) == format_balanced_ternary(-128)
     assert (
-        npk_string_summary(_FakeObj({"len": _FakeChild(u=5), "data": _FakeChild(summary='"hello"')}), {})
+        npk_string_summary(_FakeObj({"byte_len": _FakeChild(u=5), "ptr": _FakeChild(summary='"hello"')}), {})
         == 'string(len=5, "hello")'
     )
     assert (

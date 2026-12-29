@@ -17,6 +17,8 @@ import {
   SettingsPane,
   Z3CockpitPane,
   type DoctorEntry,
+  trapError,
+  trapPlace,
   type OfflineDocsExample,
 } from "@nitpick/ui-views";
 import { DockviewReact, type DockviewReadyEvent, type IDockviewPanelProps } from "dockview-react";
@@ -661,8 +663,10 @@ export function App() {
     if (request !== traceRevision.current) return;
     setTracing(false);
     setTrap(report);
-    setStatus("error" in report ? report.error : report.trapped
-      ? `Trap · ${report.frames.length} frames` : `No trap · exit ${report.exitStatus}`);
+    if ("error" in report) return setStatus(report.error);
+    const place = trapPlace(report);
+    setStatus(report.trapped
+      ? `Trap · ${trapError(report)}${place && ` at ${place}`}` : `No trap · exit ${report.exitStatus}`);
   }
 
   async function compare(args: readonly string[] = []) {

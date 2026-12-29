@@ -269,18 +269,23 @@ export const MOCK_NIKOS_REPORT: NikosReportResponse = {
 
 export const MOCK_DUAL_OPT_DIFF: DualOptDiffResponse = {
   identicalBehavior: true,
+  differsIn: [],
   legO0: {
     optLabel: "-O0",
     exitCode: 0,
     stdout: "ok\n",
+    stdoutBytes: 3,
     stderr: "",
+    stderrBytes: 0,
     trappedFailsafeError: null,
   },
   legO2: {
     optLabel: "-O2",
     exitCode: 0,
     stdout: "ok\n",
+    stdoutBytes: 3,
     stderr: "",
+    stderrBytes: 0,
     trappedFailsafeError: null,
   },
   irDiffUnified: "",

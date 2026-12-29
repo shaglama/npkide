@@ -6,7 +6,9 @@ them and are listed as skipped otherwise, so a green run says what it covered.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -46,6 +48,52 @@ def http_req(
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")
+
+
+def running(mark: str) -> list[str]:
+    """The command lines of every process started with `mark` in an argument."""
+    found = []
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            line = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if mark in line:
+            found.append(line)
+    return found
+
+
+def wait_for(done: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + 30
+    while not done():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.05)
+
+
+def check_abandoned_runs(base_url: str, ws: Path) -> None:
+    """A program without an end stops with the request that started it."""
+    text = (REPO_ROOT / "packaging" / "onboarding" / "trapdemo.npk").read_text(encoding="utf-8")
+    text = text.replace("mod:trapdemo;", "mod:endless;").replace(
+        "int32:r = second(zero) ?| 0i32;",
+        "int32:r = second(1i32) ?| 0i32;\n    while (zero < 99i32) unbounded { r = 1i32; }",
+    )
+    (ws / "endless.npk").write_text(text, encoding="utf-8")
+    mark = f"abandoned-{ws.name}"
+    body = json.dumps({
+        "relPath": "endless.npk", "args": [mark],
+        "expectedBaseSha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    })
+    host = base_url.removeprefix("http://")
+    for action in ("trap", "diffopt"):
+        conn = http.client.HTTPConnection(host, timeout=30)
+        conn.request("POST", f"/api/workbench/{action}", body,
+                     {"Content-Type": "application/json", "x-nitpick-ui-token": UI_TOKEN})
+        # The program itself, not the debugger that is given its arguments.
+        wait_for(lambda: any("prog_-O0\0" + mark in line for line in running(mark)),
+                 f"{action} never ran the program")
+        conn.close()
+        wait_for(lambda: not running(mark), f"{action} left a process: {running(mark)}")
+    (ws / "endless.npk").unlink()
 
 
 def check_transports() -> None:
@@ -477,6 +525,26 @@ def main() -> None:
                 assert [(f["function"], f["declaredAtLine"]) for f in report["frames"]] == [
                     ("third", 3), ("second", 7), ("main", 12)
                 ], report
+                assert report["errorName"] == "DivByZero", report
+                assert [(s["file"], s["line"], s["source"]) for s in report["errorPath"]] == [
+                    ("trapdemo.npk", 4, "pass 100i32 / d;")
+                ], report
+                # Files are named from the workspace, wherever the program lies.
+                (ws / "deep" / "lib").mkdir(parents=True)
+                library = "mod:helper;\npub func:third = int32(int32:d) {\n    pass 100i32 / d;\n};\n"
+                (ws / "deep" / "lib" / "helper.npk").write_text(library, encoding="utf-8")
+                nested = src.read_text(encoding="utf-8").replace("mod:trapdemo;", "mod:app;")
+                start, end = nested.index("func:third"), nested.index("func:second")
+                nested = nested[:start] + 'use "./lib/helper.npk".*;\n' + nested[end:]
+                (ws / "deep" / "app.npk").write_text(nested, encoding="utf-8")
+                st, response = http_req(f"{base_url}/api/workbench/trap", "POST", {
+                    "relPath": "deep/app.npk",
+                    "expectedBaseSha256": hashlib.sha256(nested.encode("utf-8")).hexdigest(),
+                })
+                report = json.loads(response)
+                assert st == 200 and report["errorPath"][0]["file"] == "deep/lib/helper.npk", report
+                assert report["frames"][0]["declaredInFile"] == "deep/lib/helper.npk", report
+                assert report["frames"][0]["moduleLine"] == 2, report
                 # Passing program args ["one"] exercises trapdemo's clean exit 101.
                 st, clean_resp = http_req(f"{base_url}/api/workbench/trap", "POST", {
                     "relPath": "trapdemo.npk",
@@ -485,6 +553,7 @@ def main() -> None:
                 })
                 clean_rep = json.loads(clean_resp)
                 assert st == 200 and not clean_rep["trapped"] and clean_rep["exitStatus"] == 101, clean_rep
+                check_abandoned_runs(base_url, ws)
             else:
                 skipped.append("trap backtrace (no compiler, runtime, LLVM or LLDB)")
 
@@ -507,7 +576,9 @@ def main() -> None:
                     method="POST",
                     body={"relPath": "hello.npk"},
                 )
-                assert st == 200 and json.loads(diff_txt)["identicalBehavior"] is True
+                same = json.loads(diff_txt)
+                assert st == 200 and same["identicalBehavior"] is True and same["differsIn"] == [], same
+                assert same["legO0"]["stdoutBytes"] == len(same["legO0"]["stdout"]), same
 
             # 6. Full MCP 2026-07-28 security & chat/diff tests
             st, _ = http_req(f"{base_url}/mcp", method="GET")
@@ -724,6 +795,9 @@ def main() -> None:
             assert json.loads(ctx_txt)["reveal"] == {"seq": 1, "relPath": "draft.npk", "line": 1, "col": 3}
             if have_llvm:
                 assert call("ide.pane.get_snapshot", {"pane": "diffopt"})["relPath"] == "hello.npk"
+            if have_llvm and doctor["lldb"]["ok"]:
+                traced = call("ide.pane.get_snapshot", {"pane": "trap"})
+                assert traced["relPath"] == "trapdemo.npk" and traced["exitStatus"] == 101, traced
 
             if have_npkc:
                 # 8. A file in a subfolder: the compiler names it `main.npk`, the workbench by its path.

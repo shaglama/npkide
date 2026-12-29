@@ -608,6 +608,7 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "nitpick-diffopt",
+ "nitpick-oracle",
  "nitpick-proto",
  "nitpick-syntax",
  "nitpick-testkit",
@@ -626,6 +627,7 @@ dependencies = [
  "nitpick-oracle",
  "nitpick-proto",
  "nitpick-testkit",
+ "sha2",
  "similar",
  "tempfile",
  "tokio",
@@ -895,7 +897,9 @@ name = "npkdb"
 version = "0.1.1"
 dependencies = [
  "nitpick-dap",
+ "nitpick-diffopt",
  "nitpick-hir",
+ "nitpick-testkit",
  "serde_json",
  "tempfile",
  "tokio",

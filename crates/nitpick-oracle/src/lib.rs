@@ -18,10 +18,13 @@ use nitpick_proto::domain::{
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::CompilerOraclePort;
 
+mod process;
 mod sidecars;
 mod stage;
+pub use process::ProcessTree;
 pub use sidecars::{parse_obligations_dir, parse_reach_file};
 use stage::Stage;
+pub use stage::{names_from, program_files, SourceFile};
 
 /// How long one compiler run may take: `NITPICK_NPKC_TIMEOUT_SECS`, else two minutes.
 fn compiler_deadline() -> Duration {
@@ -31,20 +34,6 @@ fn compiler_deadline() -> Duration {
         .filter(|&s| s > 0)
         .unwrap_or(120);
     Duration::from_secs(secs)
-}
-
-/// Kills the child's whole process group. The child leads its own group
-/// (see below), so its pid is the group id. Goes through `/bin/kill` because
-/// the workspace forbids `unsafe`, which a direct `killpg` would need.
-#[cfg(unix)]
-fn kill_process_group(child: &mut std::process::Child) {
-    let pgid = child.id();
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// Asks a run that is under way to stop. Every clone is the same request.
@@ -136,8 +125,7 @@ pub fn run_until(
         }
         let remaining = deadline.saturating_sub(started.elapsed());
         if remaining.is_zero() || stop.is_stopped() {
-            #[cfg(unix)]
-            kill_process_group(&mut child);
+            ProcessTree::new(Some(child.id())).kill();
             let _ = child.kill();
             let _ = child.wait();
             return Ok(None);
