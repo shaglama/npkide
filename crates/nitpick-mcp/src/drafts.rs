@@ -137,6 +137,40 @@ impl DraftStore {
             _ => Ok(()),
         }
     }
+
+    /// Removes any stored draft for `rel_path`, used when a file is deleted.
+    pub fn remove_any(&self, rel_path: &str) -> ProtoResult<()> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        match fs::remove_file(self.file_of(rel_path)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(storage(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Moves a stored draft from `from_rel` to `to_rel` when a file is renamed
+    /// or moved, keeping its unsaved text and base hash.
+    pub fn move_path(&self, from_rel: &str, to_rel: &str) -> ProtoResult<()> {
+        if from_rel == to_rel {
+            return Ok(());
+        }
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let old_file = self.file_of(from_rel);
+        let Some(mut draft) = Self::read(&old_file)? else {
+            return Ok(());
+        };
+        draft.rel_path = to_rel.to_owned();
+        let new_file = self.file_of(to_rel);
+        fs::create_dir_all(&self.folder).map_err(storage)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.folder).map_err(storage)?;
+        serde_json::to_writer(&mut tmp, &draft).map_err(storage)?;
+        tmp.flush().map_err(storage)?;
+        tmp.as_file().sync_data().map_err(storage)?;
+        tmp.persist(&new_file).map_err(storage)?;
+        match fs::remove_file(&old_file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(storage(e)),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
