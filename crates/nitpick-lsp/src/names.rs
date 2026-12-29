@@ -40,7 +40,7 @@ impl LspState {
         })
     }
 
-    fn editor<'a>(&'a self, folders: &'a [PathBuf]) -> Editor<'a> {
+    pub(crate) fn editor<'a>(&'a self, folders: &'a [PathBuf]) -> Editor<'a> {
         Editor::new(&self.store, &self.open, folders)
     }
 

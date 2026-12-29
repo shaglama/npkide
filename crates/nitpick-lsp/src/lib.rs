@@ -2,7 +2,7 @@
 #![deny(missing_debug_implementations)]
 
 mod names;
-pub mod quickfixes;
+mod quickfixes;
 pub mod workspace;
 
 use std::collections::BTreeMap;
@@ -504,7 +504,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
         "textDocument/codeAction" => {
             let uri = uri_of(&req.params);
             let text = state.text(uri);
-            let fixes = quickfixes::collect_quickfixes(text);
+            let fixes = quickfixes::collect_quickfixes(state, uri);
             let selection = req
                 .params
                 .get("range")
@@ -513,11 +513,11 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .into_iter()
                 .filter_map(|f| {
                     let edits: Vec<_> = f.edits.into_iter().map(to_lsp_text_edit).collect();
-                    if selection.is_some_and(|sel| {
-                        !edits
-                            .iter()
-                            .any(|e| e.range.start <= sel.end && e.range.end >= sel.start)
-                    }) {
+                    // A fix may change something in front of an expression and
+                    // something behind it, and is about all of it.
+                    let start = edits.iter().map(|e| e.range.start).min()?;
+                    let end = edits.iter().map(|e| e.range.end).max()?;
+                    if selection.is_some_and(|sel| start > sel.end || end < sel.start) {
                         return None;
                     }
                     Some(CodeActionOrCommand::CodeAction(CodeAction {
@@ -939,7 +939,7 @@ mod tests {
             .unwrap_or_default();
         let edit = &fixes[0]["edit"]["changes"][uri][0];
         assert_eq!(edit["range"]["start"]["character"], 7);
-        assert_eq!(edit["newText"], "0FFhexu8");
+        assert_eq!(edit["newText"], "0FFhex");
         assert_eq!(position_at("a\r\n🌍", 7), Position::new(1, 2));
         assert!(handle_request_sync(&state, &request(LSP_DUAL_OPT_DIFF))
             .error
@@ -1360,6 +1360,43 @@ mod tests {
             answer(&state, "textDocument/signatureHelp", uri, "NIL() { |drop"),
             Value::Null
         );
+    }
+
+    #[test]
+    fn a_fix_is_offered_anywhere_in_the_call_it_is_about() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        let text = "mod:a;\nerror:E;\nfunc:put = NIL(int32:at) { if (at > 3i32) { fail E; } pass; };\nfunc:f = NIL() {\n    /*🌍*/ put(1i32); put(2i32);\n    pass;\n};\n";
+        state.open_document(uri, text);
+        let offered = |line: u32, character: u32| -> Vec<Value> {
+            let at = json!({"line": line, "character": character});
+            let params = json!({"textDocument":{"uri":uri}, "range":{"start":at,"end":at}});
+            let request = make_test_request(1, "textDocument/codeAction", params);
+            let found = handle_request_sync(&state, &request).result;
+            found
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+        };
+        // In the middle of the first call.
+        let actions = offered(4, 15);
+        let titles: Vec<_> = actions.iter().map(|a| a["title"].clone()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Hand its error on: `relay put(1i32);`",
+                "Go on after an error: `put(1i32) ?| NIL;`"
+            ]
+        );
+        let place = |character| json!({"line": 4, "character": character});
+        assert_eq!(
+            actions[1]["edit"]["changes"][uri],
+            json!([{
+                "range": {"start": place(11), "end": place(20)},
+                "newText": "put(1i32) ?| NIL",
+            }])
+        );
+        assert_eq!(offered(4, 25).len(), 2);
+        assert_eq!(offered(5, 6), Vec::<Value>::new());
     }
 
     #[test]

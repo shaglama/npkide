@@ -12,8 +12,12 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nitpick-proto = { workspace = true }
 nitpick-syntax = { path = "../nitpick-syntax" }
 serde = { workspace = true }
 
 [dev-dependencies]
+nitpick-oracle = { path = "../nitpick-oracle" }
+nitpick-testkit = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }

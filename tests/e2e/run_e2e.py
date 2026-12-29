@@ -448,7 +448,7 @@ def main() -> None:
                 assert bad_json["failsafe"] is None and not bad_json["armEdits"]
                 assert "before reporting reachability" in bad_json["sectionErrors"]["failsafe"]
                 assert bad_json["diagnostics"][0]["relPath"] == "hello.npk"
-                assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhexu8"
+                assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhex"
 
                 # Open sibling drafts, including brand-new modules, participate
                 # only in this analysis. Neither the disk nor MCP sees a write.
@@ -460,6 +460,12 @@ def main() -> None:
                 st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", req)
                 assert st == 200 and json.loads(response)["cleanExit"], response
                 assert not (ws / "helper.npk").exists()
+                # A call whose result is left over is written as its function
+                # needs, which is declared in another draft.
+                left_over = with_import.replace("exit raw answer();", "answer();\n    exit 0i32;")
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {**req, "content": left_over})
+                titles = [fix["title"] for fix in json.loads(response)["quickfixes"]]
+                assert st == 200 and titles == ["Throw its value away: `discard(raw answer());`"], titles
                 st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
                     "relPath": "hello.npk", "content": with_import,
                 })

@@ -214,6 +214,9 @@ pub struct FileNames {
     casts: BTreeMap<usize, Type>,
     /// The types in `list_init::<Point>(…)`, by the function's token.
     type_arguments: BTreeMap<usize, Vec<Type>>,
+    /// The first and the last token of each statement that starts with a name
+    /// and ends with a call.
+    bare_calls: Vec<(usize, usize)>,
     by_name: HashMap<String, Vec<usize>>,
 }
 
@@ -254,6 +257,10 @@ impl FileNames {
     /// The type a cast gives, by the token of its operator.
     pub(crate) fn cast(&self, operator: usize) -> Option<&Type> {
         self.casts.get(&operator)
+    }
+
+    pub(crate) fn bare_calls(&self) -> &[(usize, usize)] {
+        &self.bare_calls
     }
 
     pub(crate) fn type_arguments(&self, function: usize) -> Option<&[Type]> {
@@ -1274,9 +1281,20 @@ impl<'a> Reader<'a> {
             }
             _ if self.is(self.at, SyntaxKind::LBrace) => self.block(),
             _ => {
+                let first = self.at;
                 if self.binding(from, false, DeclKind::Local).is_none() {
                     self.expression();
-                    self.skip(SyntaxKind::Semi);
+                    let last = self.at.saturating_sub(1);
+                    let opens = self.is(first, SyntaxKind::Ident)
+                        || self.is(first, SyntaxKind::LParen)
+                        || self.word(first) == "Self";
+                    if self.skip(SyntaxKind::Semi)
+                        && first < last
+                        && opens
+                        && self.is(last, SyntaxKind::RParen)
+                    {
+                        self.out.bare_calls.push((first, last));
+                    }
                 }
             }
         }

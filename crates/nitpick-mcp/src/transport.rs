@@ -38,7 +38,7 @@ use crate::auth::{
     generate_ephemeral_token_hex, validate_mcp_header_parity, verify_bearer_constant_time,
     verify_origin_allowed, verify_token_constant_time, MCP_VERSIONS,
 };
-use crate::names::{api_names, range, Asked, Names, Window};
+use crate::names::{api_names, fixes_by_name, range, Asked, Names, Window};
 use crate::tools::{
     dispatch_tool_call, get_prompt, list_prompts_payload, list_resource_templates_payload,
     list_resources_payload, list_tools_payload, path_to_file_uri, read_resource,
@@ -874,7 +874,7 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
     let semantic_tokens = req
         .include_semantic_tokens
         .then(|| state.syntax.semantic_tokens(&cst));
-    let quickfixes = state.syntax.syntax_quickfixes(&cst);
+    let mut quickfixes = state.syntax.syntax_quickfixes(&cst);
 
     let root = state.wb.workspace_root().display().to_string();
     let config = match state.manifest.load_ide_config(&root).await {
@@ -899,6 +899,8 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         )
             .into_response();
     }
+    let window = Window::new(&req.rel_path, &req.content, &req.module_drafts);
+    quickfixes.extend(fixes_by_name(&state, window).await);
     let mut unsaved = state.wb.unsaved_buffers();
     unsaved.extend(req.module_drafts);
     unsaved.insert(req.rel_path.clone(), req.content.clone());

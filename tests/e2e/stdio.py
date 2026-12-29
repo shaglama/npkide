@@ -79,7 +79,7 @@ def lsp() -> None:
     assert len(replies) == 11
     assert diagnostics[0][0]["code"] == "NITPICK-LEX-003" and diagnostics[1:] == [[], []]
     edit = replies[2][0]["edit"]["changes"][uri][0]
-    assert edit["newText"] == "0FFhexu8" and edit["range"] == diagnostics[0][0]["range"]
+    assert edit["newText"] == "0FFhex" and edit["range"] == diagnostics[0][0]["range"]
     assert replies[3][0]["name"] == "main" and replies[3][0]["selectionRange"]["start"]["line"] == 1
     assert replies[4][0]["range"]["end"] == {"line": 4, "character": 2}
     assert isinstance(replies[10], list) and replies[10]

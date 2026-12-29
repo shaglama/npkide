@@ -243,7 +243,7 @@ try {
   await shows("src/new_mod.npk");
   await waitForText("0xFF");
   await page.locator(".quickfix").first().click();
-  await waitForText("0FFhexu8");
+  await waitForText("int32:bad = 0FFhex;");
   await page.keyboard.press("Control+z");
   await waitForText("0xFF");
   await page.setViewportSize({ width: 960, height: 720 });

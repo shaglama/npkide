@@ -1715,7 +1715,7 @@ fn type_parameters(file: &FileNames, decl: usize) -> impl Iterator<Item = String
         .map(|d| d.name.clone())
 }
 
-fn enclosing_function(file: &FileNames, scope: usize) -> Option<usize> {
+pub(crate) fn enclosing_function(file: &FileNames, scope: usize) -> Option<usize> {
     let mut next = Some(scope);
     while let Some(index) = next {
         let scope = file.scopes.get(index)?;
@@ -1914,7 +1914,7 @@ fn open_before(file: &FileNames, i: usize) -> Option<usize> {
 }
 
 /// The token that opens the bracket closed at `close`.
-fn opening(file: &FileNames, close: usize) -> Option<usize> {
+pub(crate) fn opening(file: &FileNames, close: usize) -> Option<usize> {
     let mut depth = 0usize;
     for i in (0..=close).rev() {
         match file.token(i)?.0 {
@@ -1932,7 +1932,7 @@ fn opening(file: &FileNames, close: usize) -> Option<usize> {
 }
 
 /// The name of the function whose arguments open at `open`.
-fn callee(file: &FileNames, open: usize) -> Option<usize> {
+pub(crate) fn callee(file: &FileNames, open: usize) -> Option<usize> {
     let before = open.checked_sub(1)?;
     match file.token(before)?.0 {
         SyntaxKind::Ident => Some(before),

@@ -278,10 +278,10 @@ impl SyntaxEnginePort for MockSyntaxEngine {
         }
         vec![CodeFix {
             code: "NITPICK-LEX-003".to_owned(),
-            title: "Convert `0xFF` to Nitpick suffix literal `0FFhexu8`".to_owned(),
+            title: "Convert `0xFF` to `0FFhex`".to_owned(),
             edits: vec![TextEditHunk {
                 range: default_line_col(1, 1, 5),
-                new_text: "0FFhexu8".to_owned(),
+                new_text: "0FFhex".to_owned(),
             }],
         }]
     }

@@ -154,19 +154,15 @@ export function ensureNitpickMonacoRegistered(): void {
           return { actions: [], dispose() {} };
         }
         const actions: monaco.languages.CodeAction[] = publishedFixes.fixes
-          .filter((fix) =>
-            fix.edits.some((e) =>
-              monaco.Range.areIntersectingOrTouching(
-                range,
-                new monaco.Range(
-                  e.range.startLine,
-                  e.range.startCol,
-                  e.range.endLine,
-                  e.range.endCol,
-                ),
-              ),
-            ),
-          )
+          .filter((fix) => {
+            // A fix may change something in front of an expression and
+            // something behind it, and is about all of it.
+            const about = fix.edits
+              .map((e) => e.range)
+              .map((r) => new monaco.Range(r.startLine, r.startCol, r.endLine, r.endCol))
+              .reduce((whole, part) => monaco.Range.plusRange(whole, part));
+            return monaco.Range.areIntersectingOrTouching(range, about);
+          })
           .map((fix) => ({
             title: fix.title,
             kind: "quickfix",

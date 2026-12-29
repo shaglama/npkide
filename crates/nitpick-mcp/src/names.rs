@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use nitpick_names::{normalise, Candidate, Editor, Entry, OpenFiles, Place, Span, Store};
+use nitpick_proto::domain::CodeFix;
 use nitpick_syntax::LineIndex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -103,6 +104,20 @@ pub(crate) struct Asked {
     root: PathBuf,
     open: OpenFiles,
     path: PathBuf,
+}
+
+impl Window {
+    pub(crate) fn new(
+        rel_path: &str,
+        content: &str,
+        module_drafts: &BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            rel_path: rel_path.to_owned(),
+            content: content.to_owned(),
+            module_drafts: module_drafts.clone(),
+        }
+    }
 }
 
 impl Asked {
@@ -301,6 +316,20 @@ impl Asked {
         let found = self.editor().describe(&self.path, offset)?;
         Some((found.markdown(), found.span))
     }
+
+    /// The fixes for calls whose result is left over.
+    fn unused_results(&self) -> Vec<CodeFix> {
+        self.editor().unused_results(&self.path)
+    }
+}
+
+/// The quick fixes that depend on how what a file calls is declared.
+pub(crate) async fn fixes_by_name(state: &AppState, window: Window) -> Vec<CodeFix> {
+    let state = state.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        Asked::new(&state, window).map(|asked| asked.unused_results())
+    });
+    found.await.ok().flatten().unwrap_or_default()
 }
 
 fn outline(lines: &LineIndex<'_>, entries: Vec<Entry>) -> Vec<Value> {

@@ -13,6 +13,7 @@ mod project;
 mod rename;
 mod store;
 mod types;
+mod unused;
 
 pub use crate::editor::{
     Candidate, Coloured, Completion, Description, Editor, Entry, Found, Kind, Signature,

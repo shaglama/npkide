@@ -33,6 +33,14 @@ pub func:six = int32() {
 `;
 
 const MESSY = "mod:messy;\n\nfunc:g=int32(){\nint32:a=1i32;\n   pass a;\n};\n";
+const FIXES = `mod:fixes;
+use "./util.npk".*;
+
+func:f = NIL() {
+    thrice(2i32);
+    int32:sum = thrice(2i32) ?! E9 + 1i32;
+};
+`;
 const LONG = `mod:long;
 use "./util.npk".*;
 ${"// one more line\n".repeat(60)}
@@ -48,6 +56,7 @@ for (const [name, text] of Object.entries({
   "main.npk": MAIN,
   "other.npk": OTHER,
   "messy.npk": MESSY,
+  "fixes.npk": FIXES,
   "long.npk": LONG,
 }))
   await writeFile(on(name), text);
@@ -278,6 +287,30 @@ try {
   page.once("dialog", (d) => d.accept());
   await button("Reload").click();
   await waitForText("func:g=int32");
+  await openFile("other.npk");
+  await waitForText("mod:other");
+
+  // --- A quick fix is offered anywhere in what it is about --------------------
+  await openFile("fixes.npk");
+  await waitForText("mod:fixes");
+  await button("Analyze").click();
+  await page.locator(".quickfix").first().waitFor({ timeout: 30000 });
+  const menu = page.locator(".action-widget");
+  await goTo(5, 12);
+  await keys.press("Control+.");
+  // What `thrice` needs is known from its declaration in the other file.
+  const relayed = menu.getByText("discard(relay thrice(2i32));");
+  await relayed.waitFor();
+  await keys.press("Escape");
+  await relayed.waitFor({ state: "hidden" });
+  await goTo(6, 29);
+  await keys.press("Control+.");
+  await menu.getByText("Parenthesize").waitFor();
+  await keys.press("Enter");
+  await waitForText("int32:sum = (thrice(2i32) ?! E9) + 1i32;");
+  page.once("dialog", (d) => d.accept());
+  await button("Reload").click();
+  await waitForText("int32:sum = thrice(2i32)");
   await openFile("other.npk");
   await waitForText("mod:other");
 

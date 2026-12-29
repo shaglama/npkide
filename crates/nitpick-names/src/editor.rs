@@ -259,6 +259,10 @@ impl<'a> Editor<'a> {
         }
     }
 
+    pub(crate) fn view(&self) -> &View<'a> {
+        &self.view
+    }
+
     /// The files whose names can be asked for or changed, and whether some
     /// were left out: those below the open folders, what `path` is compiled
     /// with that is also there, and `path`.
@@ -938,7 +942,7 @@ fn shortened(text: &str, chars: usize) -> String {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

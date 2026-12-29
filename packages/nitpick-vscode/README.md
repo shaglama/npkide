@@ -19,7 +19,7 @@ The extension starts `nitpickd --lsp` over stdio. If startup fails, the message 
 - Use **Ctrl+Shift+O** (**Cmd+Shift+O** on macOS) for the current file's outline, with fields, variants and methods below their type, and code folding on braced blocks and block comments.
 - Completion offers what fits the place: the members of a value after a dot, the remaining fields of a struct literal, the variants or errors of a `pick`, labels after `break`, and otherwise every name in reach, the prelude and built-in functions, and the keywords. A name of another file is offered from its third letter and brings its `use` line with it. In a `use "./…"` path, the files and folders there are offered.
 - Inside the brackets of a call, the signature shows with the current parameter marked.
-- Use **Quick Fix** (`Ctrl+.`) to apply suggested edits, including replacing `0x`/`0b`/`0o` prefixes with Nitpick base suffixes and inserting missing `func:failsafe` arms.
+- Use **Quick Fix** (`Ctrl+.`) to apply suggested edits, including replacing `0x`/`0b`/`0o` prefixes with Nitpick base suffixes, writing a call whose result is left over the way its function needs, and inserting missing `func:failsafe` arms.
 - **Nitpick: Format with npkfmt** (and selection range formatting) uses the project's formatter settings.
 - Semantic tokens colour each name by what it is, and mark `wildMemory`, `fixedBinding`, `limitGuarded`, `neverFails` and `trappingSite` as modifiers that a theme can style.
 
