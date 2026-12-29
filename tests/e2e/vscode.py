@@ -65,9 +65,15 @@ def run() -> None:
         window = root / "both.code-workspace"
         window.write_text(json.dumps({"folders": [{"path": "project"}, {"path": "other"}]}))
         vsix_path = build_vsix(version, root)
-        # Do not let the CLI redirect to an already-open editor window.
+        # Do not let the CLI redirect to an already-open editor window, and
+        # keep the files that VS Code writes beside its profile out of the
+        # home folder of whoever runs this.
         env = os.environ.copy()
         env.pop("VSCODE_IPC_HOOK_CLI", None)
+        env["HOME"] = str(root / "home")
+        for name in ("CONFIG", "STATE", "DATA", "CACHE"):
+            env.pop(f"XDG_{name}_HOME", None)
+        (root / "home").mkdir()
         env["NITPICK_E2E_NPKC"] = "1" if npkc else ""
         # Install the built .vsix directly into the isolated extensions directory
         # to validate OPC packaging, manifest metadata, and CLI installation.

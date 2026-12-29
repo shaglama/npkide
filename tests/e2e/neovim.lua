@@ -7,6 +7,10 @@ local have_npkc = vim.fn.executable(vim.env.NPKC or "npkc") == 1
 local folder = vim.uv.fs_realpath(vim.fs.dirname(vim.fn.tempname())) .. "/nitpick-e2e"
 vim.fn.mkdir(folder .. "/project", "p")
 vim.fn.mkdir(folder .. "/other", "p")
+-- Neovim's log of what the server says, and the server's settings, are not
+-- the ones of whoever runs this.
+vim.env.XDG_STATE_HOME = folder .. "/state"
+vim.env.XDG_CONFIG_HOME = folder .. "/config"
 for name in vim.fs.dir("tests/e2e/editors") do
   assert(vim.uv.fs_copyfile("tests/e2e/editors/" .. name, folder .. "/project/" .. name))
 end
