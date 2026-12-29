@@ -506,6 +506,28 @@ mod tests {
         Ok(())
     }
 
+    /// With a range, formatting answers what to change in those lines and
+    /// leaves the others alone.
+    #[tokio::test]
+    async fn a_selection_is_formatted_on_its_own() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, _dist, app, token) = served_workbench()?;
+        let content = "mod:a;\nint32:x=1i32;\nint32:y=2i32;\n";
+        let ask = |line: u32| {
+            let range = json!({"startLine": line, "startCol": 1, "endLine": line, "endCol": 13});
+            json!({"content": content, "range": range}).to_string()
+        };
+        let (status, answer) = post_json(&app, &token, "/api/workbench/format", ask(2)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let around = |col: u32| {
+            json!({"newText": " ", "range":
+                {"startLine": 2, "startCol": col, "endLine": 2, "endCol": col}})
+        };
+        assert_eq!(answer["edits"], json!([around(8), around(9)]));
+        let (status, answer) = post_json(&app, &token, "/api/workbench/format", ask(1)).await?;
+        assert_eq!((status, &answer["edits"]), (StatusCode::OK, &json!([])));
+        Ok(())
+    }
+
     /// The editor of the workbench asks what a language server is asked, of
     /// the text in its window, its other drafts and the project's files.
     #[tokio::test]

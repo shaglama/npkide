@@ -630,7 +630,6 @@ dependencies = [
  "nitpick-syntax",
  "nitpick-testkit",
  "rowan",
- "similar",
 ]
 
 [[package]]

@@ -6,7 +6,8 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::FormatterPort;
-use nitpick_syntax::{lex, LexToken, SyntaxKind};
+use nitpick_syntax::{lex, LexToken, LineIndex, SyntaxKind};
+use std::ops::{Range, RangeInclusive};
 
 /// Wadler-Lindig document IR primitives (`O(n)` strictly-pretty layout).
 #[derive(Debug, Clone)]
@@ -19,33 +20,36 @@ pub enum Doc {
     Verbatim(String),
 }
 
-fn non_trivia_signature(source: &str) -> Vec<(SyntaxKind, &str)> {
-    let (tokens, _) = lex(source);
+/// The tokens and comments of `source`: all but the space between them. The
+/// blanks a comment ends in count as space.
+fn solid_tokens(source: &str) -> Vec<LexToken<'_>> {
+    let (mut tokens, _) = lex(source);
+    tokens.retain(|t| t.kind != SyntaxKind::Whitespace);
+    for t in tokens.iter_mut().filter(|t| t.kind.is_trivia()) {
+        t.text = t.text.trim_end();
+    }
     tokens
-        .into_iter()
-        .filter(|t| !t.kind.is_trivia())
-        .map(|t| (t.kind, t.text))
-        .collect()
 }
 
+/// Checks that `output` holds the tokens and the comments of `input`, each as
+/// it was and in the same order, and returns the number of tokens.
 pub fn verify_token_stream_equivalence(input: &str, output: &str) -> ProtoResult<usize> {
-    let before = non_trivia_signature(input);
-    let after = non_trivia_signature(output);
-    let min_len = before.len().min(after.len());
-    for i in 0..min_len {
-        if before[i] != after[i] {
+    let before = solid_tokens(input);
+    let after = solid_tokens(output);
+    for (token_index, (a, b)) in before.iter().zip(&after).enumerate() {
+        if (a.kind, a.text) != (b.kind, b.text) {
             return Err(NitpickProtoError::FormatTokenDrift {
-                token_index: i,
+                token_index,
                 detail: format!(
                     "expected {:?} {:?}, found {:?} {:?}",
-                    before[i].0, before[i].1, after[i].0, after[i].1
+                    a.kind, a.text, b.kind, b.text
                 ),
             });
         }
     }
     if before.len() != after.len() {
         return Err(NitpickProtoError::FormatTokenDrift {
-            token_index: min_len,
+            token_index: before.len().min(after.len()),
             detail: format!(
                 "token count changed from {} to {}",
                 before.len(),
@@ -53,7 +57,15 @@ pub fn verify_token_stream_equivalence(input: &str, output: &str) -> ProtoResult
             ),
         });
     }
-    Ok(before.len())
+    Ok(before.iter().filter(|t| !t.kind.is_trivia()).count())
+}
+
+/// The line end of a file: that of its first line.
+fn line_end(source: &str) -> &'static str {
+    match source.find('\n') {
+        Some(at) if source[..at].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 fn count_newlines(text: &str) -> usize {
@@ -125,7 +137,6 @@ fn is_space_after_kw(text: &str) -> bool {
             | "pick"
             | "defer"
             | "pub"
-            | "prot"
             | "hidden"
             | "async"
             | "fixed"
@@ -297,12 +308,19 @@ struct Role {
     no_left_operand: bool,
     /// `{` or `}` of a one-line literal written flush, as in `Point{x: 1}`.
     tight_brace: bool,
-    /// `}` that ends a multi-line literal on its last line, as in
-    /// `Config{ name: "a",` ... `ok: true };`. It stays where the author put it.
+    /// `{` of an `else` that holds nothing but another `if`, written flat. The
+    /// language has no `else if`, so a chain of them would go ever further in.
+    chain: bool,
+    /// `{` of a multi-line literal with its first field on the same line, as in
+    /// `Config{ name: "a",`. Its other lines are laid out like those of a call.
+    hanging_open: bool,
+    /// `}` that ends a multi-line literal on its last line, as in `ok: true };`,
+    /// or a block that has text beside both of its braces. It stays where the
+    /// author put it.
     hanging_close: bool,
     /// An opening bracket that shares both its opening line and its closing
-    /// line with the bracket around it, as in `push(@v, Item{` ... `});`. The
-    /// pair of them indents its contents once.
+    /// line with the bracket around it, as in `impl:X = { func:f = NIL() {` ...
+    /// `}; };`. The pair of them indents its contents once.
     fused: bool,
     /// The closing bracket of a pair that has a fused bracket inside it.
     fused_close: bool,
@@ -404,7 +422,7 @@ fn mark_inline_braces(tokens: &[LexToken<'_>], roles: &mut [Role]) {
                         roles[i].tight_brace = true;
                     }
                 }
-                Some((start, true, _)) => {
+                Some((start, true, has_statement)) => {
                     // Text follows the `{` on its line and precedes the `}` on its line.
                     let opens_hanging = tokens[start + 1..]
                         .iter()
@@ -415,7 +433,8 @@ fn mark_inline_braces(tokens: &[LexToken<'_>], roles: &mut [Role]) {
                         .rev()
                         .find(|t| t.kind != SyntaxKind::Whitespace || t.text.contains('\n'))
                         .is_some_and(|t| !breaks_line(t));
-                    roles[i].hanging_close = opens_hanging && closes_hanging;
+                    roles[start].hanging_open = opens_hanging && !has_statement;
+                    roles[i].hanging_close = closes_hanging && (opens_hanging || !has_statement);
                 }
                 None => {}
             },
@@ -423,6 +442,58 @@ fn mark_inline_braces(tokens: &[LexToken<'_>], roles: &mut [Role]) {
             SyntaxKind::LineComment => open.iter_mut().for_each(|o| o.1 = true),
             _ if tok.text.contains('\n') => open.iter_mut().for_each(|o| o.1 = true),
             _ => {}
+        }
+    }
+}
+
+/// Finds each `else {` that holds nothing but an `if`, where the author did not
+/// indent that `if`: it is on the same line, or no deeper than that line.
+fn mark_else_chains(tokens: &[LexToken<'_>], code: &[usize], roles: &mut [Role]) {
+    // For each opening bracket, by position in `code`, the one that closes it.
+    let mut closed_by: Vec<Option<usize>> = vec![None; code.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (pos, &i) in code.iter().enumerate() {
+        if is_opener(tokens[i].kind) {
+            open.push(pos);
+        } else if is_closer(tokens[i].kind) {
+            if let Some(start) = open.pop() {
+                closed_by[start] = Some(pos);
+            }
+        }
+    }
+    let word = |pos: usize, text: &str| {
+        code.get(pos)
+            .is_some_and(|&i| tokens[i].kind == SyntaxKind::Keyword && tokens[i].text == text)
+    };
+    // The position after the block or the parentheses that open at `pos`.
+    let past = |pos: usize, kind: SyntaxKind| {
+        let opens = code.get(pos).is_some_and(|&i| tokens[i].kind == kind);
+        closed_by.get(pos).copied().flatten().filter(|_| opens)
+    };
+    let mut line_indent = 0;
+    let mut line = 0;
+    for (pos, &i) in code.iter().enumerate() {
+        if tokens[i].line != line {
+            (line, line_indent) = (tokens[i].line, tokens[i].col);
+        }
+        if !word(pos, "else") || !word(pos + 2, "if") {
+            continue;
+        }
+        let Some(end) = past(pos + 1, SyntaxKind::LBrace) else {
+            continue;
+        };
+        let mut next = past(pos + 3, SyntaxKind::LParen)
+            .and_then(|p| past(p + 1, SyntaxKind::LBrace))
+            .map(|p| p + 1);
+        if next.is_some_and(|p| word(p, "else")) {
+            next = next
+                .and_then(|p| past(p + 1, SyntaxKind::LBrace))
+                .map(|p| p + 1);
+        }
+        let inner = &tokens[code[pos + 2]];
+        if next == Some(end) && (inner.line == line || inner.col <= line_indent) {
+            roles[code[pos + 1]].chain = true;
+            roles[code[end]].hanging_close = true;
         }
     }
 }
@@ -461,6 +532,7 @@ fn token_roles(tokens: &[LexToken<'_>]) -> Vec<Role> {
         .collect();
     mark_generic_angles(tokens, &code, &mut roles);
     mark_inline_braces(tokens, &mut roles);
+    mark_else_chains(tokens, &code, &mut roles);
     mark_fused_brackets(tokens, &mut roles);
     for (pos, &i) in code.iter().enumerate() {
         if matches!(
@@ -746,17 +818,24 @@ fn stay_distinct_when_joined(prev: &LexToken<'_>, curr: &LexToken<'_>) -> bool {
     )
 }
 
-/// An open bracket and whether lines inside it take one more indent step. A
-/// bracket fused with the one around it adds none, so `call(arg, {` ... `})`
-/// indents its body once.
+/// An open bracket and where the lines in it go when nothing else places them.
 #[derive(Debug, Clone, Copy)]
 struct OpenBracket {
-    kind: SyntaxKind,
-    indents: bool,
+    /// Holds statements, arms or fields that each start a line at `inner`. In
+    /// any other bracket, the author's own indentation stands.
+    block: bool,
+    /// Output column of a line that starts with the closing bracket.
+    outer: usize,
+    /// Output column of the lines inside: one step further in. Brackets that
+    /// open on one line take that step together, so `call(arg, {` indents what
+    /// follows once.
+    inner: usize,
     /// A `{` whose `}` is on the same source line.
     inline: bool,
     /// Source and output indentation of the line the bracket opens on.
     line_indent: Option<(usize, usize)>,
+    /// That line hangs from a bracket itself.
+    line_hangs: bool,
     /// Source and output column of the first token after the bracket, when it
     /// shares the bracket's line. Lines the author aligned under it stay aligned.
     anchor: Option<(usize, usize)>,
@@ -785,7 +864,8 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
     if source.is_empty() {
         return String::new();
     }
-    let indent_unit = " ".repeat(cfg.indent_spaces as usize);
+    let indent = cfg.indent_spaces as usize;
+    let line_end = line_end(source);
     let max_width = cfg.max_width as usize;
     let (tokens, _) = lex(source);
     let roles = token_roles(&tokens);
@@ -827,31 +907,35 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
     // current statement starts on. `None` when the formatter made the break.
     let mut line_indent: Option<(usize, usize)> = None;
     let mut statement_indent: Option<(usize, usize)> = None;
+    // Its output indentation again, when that and not the depth places what the
+    // line opens. It holds until the line closes a bracket it started in.
+    let mut line_places: Option<usize> = None;
+    let mut line_hangs = false;
+    // How many of the open brackets are not from the current line.
+    let mut line_floor = 0usize;
+    // Source and output column of the comment above that is beside code, or
+    // goes on under one that is.
+    let mut comment_col: Option<(usize, usize)> = None;
 
     for (i, tok) in tokens.iter().enumerate() {
         // Respect `// npkfmt: off` .. `// npkfmt: on` verbatim regions. A
         // directive that changes nothing, such as `on` with no region open, is
         // an ordinary comment.
-        if tok.kind == SyntaxKind::LineComment {
-            let directive = tok.text.trim();
-            let switches = if verbatim_off {
-                directive == "// npkfmt: on"
-            } else {
-                directive == "// npkfmt: off"
-            };
-            if switches {
-                if directive.ends_with("off") && !out.is_empty() && !line_start {
-                    out.push('\n');
-                }
-                out.push_str(tok.text);
-                current_col = tok.text.len();
-                line_start = false;
-                pending_newlines = 0;
-                after_line_comment = true;
-                after_block_comment = false;
-                verbatim_off = directive.ends_with("off");
-                continue;
-            }
+        let directive = match tok.kind {
+            SyntaxKind::LineComment => tok.text.trim(),
+            _ => "",
+        };
+        if verbatim_off && directive == "// npkfmt: on" {
+            verbatim_off = false;
+            let text = tok.text.trim_end();
+            out.push_str(text);
+            current_col += text.len();
+            line_start = false;
+            pending_newlines = 0;
+            after_line_comment = true;
+            after_block_comment = false;
+            comment_col = None;
+            continue;
         }
         if verbatim_off {
             out.push_str(tok.text);
@@ -863,11 +947,14 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                 line_start = false;
             }
             if is_opener(tok.kind) {
+                let outer = open.last().map_or(0, |o| o.inner);
                 open.push(OpenBracket {
-                    kind: tok.kind,
-                    indents: true,
+                    block: tok.kind == SyntaxKind::LBrace,
+                    outer,
+                    inner: outer + indent,
                     inline: false,
                     line_indent: None,
+                    line_hangs: false,
                     anchor: None,
                     awaiting_anchor: false,
                 });
@@ -913,17 +1000,18 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
         if wants_break && !line_start && !out.is_empty() {
             let count = pending_newlines.clamp(1, 2);
             for _ in 0..count {
-                out.push('\n');
+                out.push_str(line_end);
             }
             line_start = true;
         }
+        let comment_above = comment_col.take().filter(|_| pending_newlines < 2);
         pending_newlines = 0;
         let was_after_line_comment = std::mem::take(&mut after_line_comment);
 
         if line_start {
             // Leading closers leave their own brackets before the line is indented.
             // A block's `}` starts its own line, so it ends the run.
-            let mut closers = (i..tokens.len())
+            let closers = (i..tokens.len())
                 .filter(|&j| {
                     tokens[j].kind != SyntaxKind::Whitespace || tokens[j].text.contains('\n')
                 })
@@ -936,16 +1024,9 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                             || roles[j].fused_close)
                 })
                 .count();
-            // A fused bracket closes on the line its partner closes on, even
-            // with a `;` between them as in `}; };`.
-            while closers > 0 && closers < open.len() && !open[open.len() - closers].indents {
-                closers += 1;
-            }
-            let enclosing = &open[..open.len().saturating_sub(closers)];
-            let mut level = enclosing.iter().filter(|o| o.indents).count();
-            let in_block = enclosing
-                .last()
-                .is_none_or(|o| o.kind == SyntaxKind::LBrace);
+            let (enclosing, closed) = open.split_at(open.len().saturating_sub(closers));
+            let authored = !forced_break;
+            let in_block = enclosing.last().is_none_or(|o| o.block);
             let statement_done = prev_tok.is_none_or(|p| {
                 matches!(
                     p.kind,
@@ -956,44 +1037,70 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                         | SyntaxKind::LParen
                         | SyntaxKind::LBracket
                 ) || (attribute_line && p.kind == SyntaxKind::RBracket)
+                    || (p.kind == SyntaxKind::Keyword && p.text == "pub")
             });
-            if in_block && !statement_done && closers == 0 && tok.kind != SyntaxKind::LBrace {
-                level += 1;
-            }
-            let aligned = enclosing
-                .last()
-                .filter(|_| closers == 0)
-                .and_then(|o| o.anchor)
-                .filter(|&(anchor_src, _)| anchor_src == src_col[i])
-                .map(|(_, anchor_out)| anchor_out)
-                .or_else(|| {
-                    contract_anchor
-                        .filter(|&(anchor_src, _)| {
-                            is_contract_kw(tok) && in_fn_sig && anchor_src == src_col[i]
-                        })
-                        .map(|(_, anchor_out)| anchor_out)
-                });
+            // Brackets that close together go with the line that opened the
+            // outermost, or with that of another which they stand right under.
+            let under = closed
+                .iter()
+                .rev()
+                .find(|o| authored && o.line_indent == Some((src_col[i], o.outer)));
+            let depth_col = match (under.or(closed.first()), enclosing.last()) {
+                (Some(o), _) => o.outer,
+                (None, Some(o)) => o.inner,
+                (None, None) => 0,
+            };
+            let continues = in_block && !statement_done && tok.kind != SyntaxKind::LBrace;
+            let in_line_with = |anchor: Option<(usize, usize)>| {
+                anchor
+                    .filter(|&(anchor_src, _)| closers == 0 && anchor_src == src_col[i])
+                    .map(|(_, anchor_out)| anchor_out)
+            };
+            let hangs = in_line_with(enclosing.last().and_then(|o| o.anchor));
+            let goes_on =
+                in_line_with(comment_above.filter(|_| tok.kind == SyntaxKind::LineComment));
+            let aligned = goes_on.or(hangs).or_else(|| {
+                in_line_with(contract_anchor.filter(|_| is_contract_kw(tok) && in_fn_sig))
+            });
             // A line the author indented deeper than the line it continues
             // keeps that extra depth, whatever the surrounding code moved by.
-            let authored = !forced_break;
-            let deeper = |base: Option<(usize, usize)>| {
-                base.filter(|&(base_src, _)| authored && src_col[i] > base_src)
-                    .map(|(base_src, base_out)| base_out + (src_col[i] - base_src))
+            // One that stands right under a line inside a call, which it goes
+            // on from, stays there.
+            let deeper = |base: Option<(usize, usize)>, or_level: bool| {
+                base.filter(|&(base_src, _)| {
+                    authored && (src_col[i] > base_src || (or_level && src_col[i] == base_src))
+                })
+                .map(|(base_src, base_out)| base_out + (src_col[i] - base_src))
             };
             let continued = if closers > 0 {
                 None
             } else if !in_block {
-                deeper(enclosing.last().and_then(|o| o.line_indent))
-            } else if !statement_done && tok.kind != SyntaxKind::LBrace {
-                deeper(statement_indent)
+                enclosing
+                    .last()
+                    .and_then(|o| deeper(o.line_indent, o.line_hangs))
+            } else if continues || (!statement_done && roles[i].inline_brace) {
+                deeper(statement_indent, false)
             } else {
                 None
             };
-            current_col = aligned.or(continued).unwrap_or(level * indent_unit.len());
+            current_col = aligned
+                .or(continued)
+                .unwrap_or(if continues && closers == 0 {
+                    depth_col + indent
+                } else {
+                    depth_col
+                });
             for _ in 0..current_col {
                 out.push(' ');
             }
             line_indent = authored.then_some((src_col[i], current_col));
+            // What a line in parentheses or under a literal's first field opens
+            // goes with that line, wherever the author put it. A continued
+            // statement may open its body instead, which goes with the statement.
+            line_hangs = closers == 0 && (!in_block || hangs.is_some());
+            line_places = (line_hangs || closers > 0).then_some(current_col);
+            line_floor = enclosing.len();
+            comment_col = comment_above.filter(|_| goes_on.is_some());
             if statement_done && !tok.kind.is_trivia() {
                 statement_indent = line_indent;
             }
@@ -1011,24 +1118,29 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                 out.push(' ');
             }
             current_col += pad;
+            comment_col = Some((src_col[i], current_col));
         } else if tok.kind == SyntaxKind::BlockComment {
             if gap {
                 out.push(' ');
                 current_col += 1;
             }
-        } else if let Some(p) = prev_tok {
-            let space = if after_block_comment {
-                gap && !matches!(
-                    tok.kind,
-                    SyntaxKind::RParen
-                        | SyntaxKind::RBracket
-                        | SyntaxKind::Comma
-                        | SyntaxKind::Semi
-                )
-            } else {
-                let had_space = gap && !was_after_line_comment;
-                needs_space_between(p, roles[prev.unwrap_or(i)], tok, roles[i], had_space)
-                    || !stay_distinct_when_joined(p, tok)
+        } else {
+            let space = match prev_tok {
+                _ if after_block_comment => {
+                    gap && !matches!(
+                        tok.kind,
+                        SyntaxKind::RParen
+                            | SyntaxKind::RBracket
+                            | SyntaxKind::Comma
+                            | SyntaxKind::Semi
+                    )
+                }
+                Some(p) => {
+                    let had_space = gap && !was_after_line_comment;
+                    needs_space_between(p, roles[prev.unwrap_or(i)], tok, roles[i], had_space)
+                        || !stay_distinct_when_joined(p, tok)
+                }
+                None => false,
             };
             if space {
                 // Two or more spaces are the author's column alignment; keep them.
@@ -1049,7 +1161,8 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
             }
         }
 
-        let text = if tok.kind == SyntaxKind::LineComment {
+        verbatim_off = directive == "// npkfmt: off";
+        let text = if tok.kind == SyntaxKind::LineComment && !verbatim_off {
             tok.text.trim_end()
         } else {
             tok.text
@@ -1087,18 +1200,34 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
         }
 
         if is_opener(tok.kind) {
+            let on_this_line = open.len() > line_floor;
+            let outer = match (open.last(), line_places) {
+                (Some(o), _) if on_this_line && (!o.block || roles[i].fused) => o.outer,
+                (_, Some(col)) if !on_this_line => col,
+                (around, _) => around.map_or(0, |o| o.inner),
+            };
             open.push(OpenBracket {
-                kind: tok.kind,
-                indents: !roles[i].fused,
+                block: tok.kind == SyntaxKind::LBrace && !roles[i].hanging_open,
+                outer,
+                inner: if roles[i].chain {
+                    outer
+                } else {
+                    outer + indent
+                },
                 inline: roles[i].inline_brace,
                 line_indent,
+                line_hangs,
                 anchor: None,
                 awaiting_anchor: true,
             });
         } else if is_closer(tok.kind) {
             open.pop();
+            if open.len() < line_floor {
+                line_floor = open.len();
+                line_places = None;
+            }
         }
-        let in_parens = open.last().is_some_and(|o| o.kind != SyntaxKind::LBrace);
+        let in_parens = open.last().is_some_and(|o| !o.block);
         if tok.kind == SyntaxKind::Keyword && tok.text == "func" {
             in_fn_sig = true;
             contract_anchor = None;
@@ -1109,10 +1238,9 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
     }
 
     // Ensure single trailing newline
-    let trimmed = out.trim_end_matches('\n');
-    let mut final_out = trimmed.to_owned();
-    final_out.push('\n');
-    final_out
+    out.truncate(out.trim_end_matches(['\r', '\n']).len());
+    out.push_str(line_end);
+    out
 }
 
 /// One formatting pass with neither safety gate. For tools that study the
@@ -1173,136 +1301,111 @@ impl FormatterPort for NitpickFormatter {
         range: LineColRange,
         cfg: &FormatConfig,
     ) -> ProtoResult<Vec<TextEditHunk>> {
-        let full = self.format_source(&cst.lossless_text, cfg)?;
+        let source = cst.lossless_text.as_str();
+        let full = self.format_source(source, cfg)?;
         if !full.changed {
             return Ok(Vec::new());
         }
-        // Edits come from a line diff in *original* coordinates. Indexing the
-        // formatted text by original line numbers misaligns as soon as
-        // formatting splits or joins a line above the range (`}}` becoming
-        // two lines), which used to drop text at the range's end.
-        let orig_lines: Vec<&str> = cst.lossless_text.lines().collect();
-        let new_lines: Vec<&str> = full.formatted_text.lines().collect();
-        let start = range.start_line.saturating_sub(1) as usize;
-        let end = (range.end_line as usize).min(orig_lines.len());
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        let diff = similar::TextDiff::from_lines(&cst.lossless_text, &full.formatted_text);
-        let mut edits = Vec::new();
-        for op in diff.ops() {
-            if op.tag() == similar::DiffTag::Equal {
-                continue;
-            }
-            let old = op.old_range();
-            let new = op.new_range();
-            // Keep hunks that overlap the requested original lines; a pure
-            // insertion counts when its anchor line is inside the range.
-            let touches = old.start < end && (old.end > start || old.start == old.end);
-            if !touches {
-                continue;
-            }
-            let replacement = new_lines.get(new.start..new.end).unwrap_or(&[]).join("\n");
-            let (end_line, end_col) = if old.end > old.start {
-                (
-                    u32::try_from(old.end).unwrap_or(1),
-                    orig_lines
-                        .get(old.end.saturating_sub(1))
-                        .map_or(1, |l| u32::try_from(l.len() + 1).unwrap_or(1)),
-                )
-            } else {
-                // Insertion before original line `old.start + 1`.
-                (u32::try_from(old.start + 1).unwrap_or(1), 1)
-            };
-            let new_text = if old.end == old.start && !replacement.is_empty() {
-                format!("{replacement}\n")
-            } else {
-                replacement
-            };
-            edits.push(TextEditHunk {
-                range: LineColRange {
-                    start_line: u32::try_from(old.start + 1).unwrap_or(1),
-                    start_col: 1,
-                    end_line,
-                    end_col,
-                },
-                new_text,
-            });
-        }
-        // A line diff can pair alike lines wrongly, and keeping only the
-        // hunks in the range can then split a deletion from its insertion.
-        // The chosen edits must keep every token and every comment, as
-        // whole-file formatting does; when they do not, the whole file is
-        // formatted instead.
-        let patched = apply_line_col_edits(&cst.lossless_text, &edits);
-        if verify_token_stream_equivalence(&cst.lossless_text, &patched).is_err()
-            || comments(&cst.lossless_text) != comments(&patched)
-        {
-            return Ok(vec![whole_document_edit(
-                &cst.lossless_text,
-                full.formatted_text,
-            )]);
-        }
-        Ok(edits)
+        // A selection that ends in front of a line's first column leaves that
+        // line out.
+        let past_line = range.end_col <= 1 && range.end_line > range.start_line;
+        let last = range.end_line - u32::from(past_line);
+        let lines = LineIndex::new(source);
+        let edits = space_edits(source, &full.formatted_text, range.start_line..=last);
+        Ok(edits
+            .into_iter()
+            .map(|(at, new_text)| {
+                let (start_line, start_col) = lines.line_col(at.start);
+                let (end_line, end_col) = lines.line_col(at.end);
+                TextEditHunk {
+                    range: LineColRange {
+                        start_line,
+                        start_col,
+                        end_line,
+                        end_col,
+                    },
+                    new_text,
+                }
+            })
+            .collect())
     }
 }
 
-/// The comments of `source` in order, without the space around each line.
-fn comments(source: &str) -> Vec<String> {
-    let (tokens, _) = nitpick_syntax::lex(source);
-    tokens
-        .iter()
-        .filter(|t| t.text.starts_with("//") || t.text.starts_with("/*"))
-        .map(|t| t.text.lines().map(str::trim).collect::<Vec<_>>().join("\n"))
-        .collect()
-}
-
-/// Applies `edits` (1-based lines, 1-based byte columns, in the coordinates
-/// of `source`) to `source`, as an editor would.
-fn apply_line_col_edits(source: &str, edits: &[TextEditHunk]) -> String {
-    let offset = |line: u32, col: u32| {
-        let mut start = 0usize;
-        for (n, text) in source.split('\n').enumerate() {
-            if n + 1 == line as usize {
-                return start + (col.max(1) as usize - 1).min(text.len());
-            }
-            start += text.len() + 1;
-        }
-        source.len()
+/// The edits that give the lines `selected` of `source` the space they have in
+/// `formatted`, first to last. Both texts hold the same tokens and comments,
+/// so the k-th space of one is the k-th of the other, whatever lines were
+/// split. Space is all that is ever replaced.
+fn space_edits(
+    source: &str,
+    formatted: &str,
+    selected: RangeInclusive<u32>,
+) -> Vec<(Range<usize>, String)> {
+    let span = |t: &LexToken<'_>| t.start as usize..t.start as usize + t.text.len();
+    let last_line = |t: &LexToken<'_>| {
+        t.line
+            .saturating_add(u32::try_from(count_newlines(t.text)).unwrap_or(u32::MAX))
     };
-    let mut spans: Vec<(usize, usize, &str)> = edits
-        .iter()
-        .map(|e| {
-            (
-                offset(e.range.start_line, e.range.start_col),
-                offset(e.range.end_line, e.range.end_col),
-                e.new_text.as_str(),
-            )
-        })
-        .collect();
-    spans.sort_by_key(|span| std::cmp::Reverse(span.0));
-    let mut out = source.to_owned();
-    for (start, end, text) in spans {
-        if start <= end && end <= out.len() {
-            out.replace_range(start..end, text);
+    let (old, new) = (solid_tokens(source), solid_tokens(formatted));
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut replace = |at: Range<usize>, text: &str| {
+        if source[at.clone()] == *text {
+            return;
+        }
+        match edits.last_mut() {
+            Some((done, new_text)) if done.end == at.start => {
+                done.end = at.end;
+                new_text.push_str(text);
+            }
+            _ => edits.push((at, text.to_owned())),
+        }
+    };
+    for k in 0..=old.len() {
+        let before = k.checked_sub(1).and_then(|p| old.get(p).zip(new.get(p)));
+        let after = old.get(k).zip(new.get(k));
+        let (from, new_from) = before.map_or((0, 0), |(a, b)| (span(a).end, span(b).end));
+        let (to, new_to) = after.map_or((source.len(), formatted.len()), |(a, b)| {
+            (span(a).start, span(b).start)
+        });
+        let (space, wanted) = (&source[from..to], &formatted[new_from..new_to]);
+        if space == wanted {
+            continue;
+        }
+        let ends_on = before.map_or(0, |(a, _)| last_line(a));
+        if !space.contains('\n') {
+            if selected.contains(&ends_on.max(1)) {
+                replace(from..to, wanted);
+            }
+            continue;
+        }
+        // The end of a line, blank lines, and the indentation of the line the
+        // next token is on. Only the lines selected change.
+        let parts = |space: &str| {
+            let end = match (before, space.find('\n')) {
+                (Some(_), Some(at)) => at + 1,
+                _ => 0,
+            };
+            let indent = match (after, space.rfind('\n')) {
+                (Some(_), Some(at)) => at + 1,
+                (Some(_), None) => end,
+                (None, _) => space.len(),
+            };
+            (end, indent)
+        };
+        let ((end, indent), (new_end, new_indent)) = (parts(space), parts(wanted));
+        let blank = &space[end..indent];
+        let blank_lines = u32::try_from(blank.lines().count()).unwrap_or(u32::MAX);
+        let last_blank = ends_on.saturating_add(blank_lines);
+        if selected.contains(&ends_on) {
+            replace(from..from + end, &wanted[..new_end]);
+        }
+        if blank_lines > 0 && selected.contains(&(ends_on + 1)) && selected.contains(&last_blank) {
+            replace(from + end..from + indent, &wanted[new_end..new_indent]);
+        }
+        if after.is_some_and(|(a, _)| selected.contains(&a.line)) {
+            replace(from + indent..to, &wanted[new_indent..]);
         }
     }
-    out
-}
-
-/// One edit that replaces all of `source` with `formatted`.
-fn whole_document_edit(source: &str, formatted: String) -> TextEditHunk {
-    let last = source.split('\n').count();
-    let last_len = source.rsplit('\n').next().map_or(0, str::len);
-    TextEditHunk {
-        range: LineColRange {
-            start_line: 1,
-            start_col: 1,
-            end_line: u32::try_from(last).unwrap_or(u32::MAX),
-            end_col: u32::try_from(last_len + 1).unwrap_or(u32::MAX),
-        },
-        new_text: formatted,
-    }
+    edits
 }
 
 #[cfg(test)]
@@ -1319,121 +1422,169 @@ mod tests {
         }
     }
 
-    fn apply_edits(source: &str, edits: &[TextEditHunk]) -> String {
-        apply_line_col_edits(source, edits)
-    }
-
-    #[test]
-    fn format_range_survives_line_splits_above_the_range() -> ProtoResult<()> {
-        use nitpick_proto::ports::{FormatterPort, SyntaxEnginePort};
-        let fmt = NitpickFormatter::new();
-        let cfg = default_cfg();
-        // Line 4 formats into three lines; indexing formatted lines by the
-        // original numbering used to truncate the closing braces away.
-        let src = "mod:t;\nfunc:main = int32() {\n    if (true) {\n        exit 0i32; }};\n";
-        let engine = nitpick_syntax::SyntaxEngine::new();
-        let cst = engine.parse_cst(src);
-        let edits = fmt.format_range(
-            &cst,
-            LineColRange {
-                start_line: 4,
-                start_col: 1,
-                end_line: 4,
-                end_col: 30,
-            },
-            &cfg,
-        )?;
-        assert_eq!(
-            apply_edits(src, &edits),
-            fmt.format_source(src, &cfg)?.formatted_text,
-            "range edits must reproduce the full format on the touched lines"
-        );
-        // A range the formatter leaves alone gets no edits, even though
-        // lines below it change count.
-        let edits = fmt.format_range(
-            &cst,
-            LineColRange {
-                start_line: 1,
-                start_col: 1,
-                end_line: 2,
-                end_col: 30,
-            },
-            &cfg,
-        )?;
-        assert!(
-            edits.is_empty(),
-            "untouched range must stay empty: {edits:?}"
-        );
-        Ok(())
-    }
-
-    /// Two lines that are alike after formatting can pair up wrongly in a
-    /// line diff, and a range then keeps a deletion without the insertion it
-    /// belongs with. Whatever the range, the edits must keep every token.
-    #[test]
-    fn format_range_never_drops_or_repeats_a_statement() -> ProtoResult<()> {
-        use nitpick_proto::ports::{FormatterPort, SyntaxEnginePort};
-        let fmt = NitpickFormatter::new();
-        let cfg = default_cfg();
-        let src = "func:f = NIL() {\nint32:a=1i32;\n    x += 1i32;\n    x+=1i32;\n};\n";
+    /// Formats the lines from `first` to `last` as an editor would: the edits
+    /// and the text they make.
+    fn on_lines(src: &str, first: u32, last: u32) -> ProtoResult<(Vec<TextEditHunk>, String)> {
+        use nitpick_proto::ports::SyntaxEnginePort;
         let cst = nitpick_syntax::SyntaxEngine::new().parse_cst(src);
-        for line in 1..=5u32 {
-            let edits = fmt.format_range(
-                &cst,
-                LineColRange {
-                    start_line: line,
-                    start_col: 1,
-                    end_line: line,
-                    end_col: 40,
-                },
-                &cfg,
-            )?;
-            let patched = apply_edits(src, &edits);
-            assert!(
-                verify_token_stream_equivalence(src, &patched).is_ok(),
-                "range on line {line} changed the program:\n{patched}"
+        let selected = LineColRange {
+            start_line: first,
+            start_col: 1,
+            end_line: last,
+            end_col: 200,
+        };
+        let edits = NitpickFormatter::new().format_range(&cst, selected, &default_cfg())?;
+        let lines = nitpick_syntax::LineIndex::new(src);
+        let mut out = src.to_owned();
+        for edit in edits.iter().rev() {
+            let at = |line: u32, col: u32| lines.offset_utf16(line - 1, col - 1);
+            let r = edit.range;
+            out.replace_range(
+                at(r.start_line, r.start_col)..at(r.end_line, r.end_col),
+                &edit.new_text,
             );
         }
+        Ok((edits, out))
+    }
+
+    #[test]
+    fn a_selection_changes_its_own_lines_and_no_others() -> ProtoResult<()> {
+        // Indented by two, so that every line of it would change.
+        let src = "mod:t;\nfunc:f = NIL() {\n  int32:a=1i32;\n\n\n\n  int32:b=2i32;\n  if (a>b) {\n    a+=b;\n  }\n  pass;\n};\n";
+        let (_, out) = on_lines(src, 7, 7)?;
+        assert_eq!(out, src.replace("  int32:b=2i32;", "    int32:b = 2i32;"));
+        let (_, out) = on_lines(src, 8, 10)?;
+        assert_eq!(
+            out,
+            src.replace(
+                "  if (a>b) {\n    a+=b;\n  }\n",
+                "    if (a > b) {\n        a += b;\n    }\n"
+            )
+        );
+        // The blank lines between two selected ones belong to the selection.
+        let (_, out) = on_lines(src, 3, 7)?;
+        assert_eq!(
+            out,
+            src.replace(
+                "  int32:a=1i32;\n\n\n\n  int32:b=2i32;",
+                "    int32:a = 1i32;\n\n    int32:b = 2i32;"
+            )
+        );
+        // One that ends before the first column of a line leaves it out.
+        use nitpick_proto::ports::SyntaxEnginePort;
+        let cst = nitpick_syntax::SyntaxEngine::new().parse_cst(src);
+        let to_next_line = LineColRange {
+            start_line: 2,
+            start_col: 1,
+            end_line: 3,
+            end_col: 1,
+        };
+        let edits = NitpickFormatter::new().format_range(&cst, to_next_line, &default_cfg())?;
+        assert_eq!(edits, []);
+        assert_eq!(on_lines(src, 4, 5)?.0, [], "blank lines");
+        assert_eq!(on_lines(src, 12, 12)?.0, [], "a line that is right");
+        assert_eq!(on_lines(src, 40, 50)?.0, [], "past the end");
         Ok(())
     }
 
-    /// Comments are not tokens of the program, so they need a check of their
-    /// own: two alike comments can pair up wrongly as two statements can.
     #[test]
-    fn format_range_never_drops_or_repeats_a_comment() -> ProtoResult<()> {
-        use nitpick_proto::ports::{FormatterPort, SyntaxEnginePort};
-        let fmt = NitpickFormatter::new();
-        let cfg = default_cfg();
-        for (src, comment) in [
-            (
-                "func:f = NIL() {\n    int32:a = 1i32;\n  //step\n    //step\n};\n",
-                "//step",
-            ),
-            (
-                "func:f = NIL() {\n    int32:a = 1i32;\n  /* step */\n    /* step */\n};\n",
-                "/* step */",
-            ),
+    fn a_selected_line_may_become_several() -> ProtoResult<()> {
+        let src =
+            "mod:t;\nfunc:main = int32() {\n    if (true) {\n        exit 0i32; }};\n\nint32:x=1i32;\n";
+        let (_, out) = on_lines(src, 4, 4)?;
+        assert_eq!(
+            out,
+            "mod:t;\nfunc:main = int32() {\n    if (true) {\n        exit 0i32;\n    }\n};\n\nint32:x=1i32;\n"
+        );
+        assert_eq!(on_lines(src, 1, 3)?.0, []);
+        Ok(())
+    }
+
+    /// A comment or a block string that ends on a selected line began above
+    /// it, and what stands on that line in front of the first token is its.
+    #[test]
+    fn a_selection_may_start_or_end_inside_a_long_token() -> ProtoResult<()> {
+        let src =
+            "/* one\n   two */ int32:x=1i32;\nint32:y=2i32; /* three\n  four */ int32:z=3i32;\n";
+        let (_, out) = on_lines(src, 2, 2)?;
+        assert_eq!(out, src.replace("int32:x=1i32;", "int32:x = 1i32;"));
+        let (_, out) = on_lines(src, 3, 3)?;
+        assert_eq!(out, src.replace("int32:y=2i32;", "int32:y = 2i32;"));
+        let (_, out) = on_lines(src, 4, 4)?;
+        assert_eq!(out, src.replace("int32:z=3i32;", "int32:z = 3i32;"));
+        // Columns are UTF-16 code units, as an editor counts them.
+        let src = "string:s=\"\u{1F30D}\";string:t=\"\u{1F30D}\";   \nint32:x=1i32;\n";
+        let (_, out) = on_lines(src, 1, 1)?;
+        assert_eq!(
+            out,
+            "string:s = \"\u{1F30D}\"; string:t = \"\u{1F30D}\";\nint32:x=1i32;\n"
+        );
+        Ok(())
+    }
+
+    /// Selecting each line on its own, and every pair of lines, keeps every
+    /// token and every comment, and doing it line by line formats the file.
+    #[test]
+    fn selections_never_drop_or_repeat_anything() -> ProtoResult<()> {
+        for src in [
+            "func:f = NIL() {\nint32:a=1i32;\n    x += 1i32;\n    x+=1i32;\n};\n",
+            "func:f = NIL() {\n    int32:a = 1i32;\n  //step\n    //step\n};\n",
+            "func:f = NIL() {\n    int32:a = 1i32;\n  /* step */\n    /* step */\n};\n",
+            "func:f = NIL() { x=1i32; }; func:g = NIL() {\n\n\n\nif (a) { b(); }};\n// end",
         ] {
-            let cst = nitpick_syntax::SyntaxEngine::new().parse_cst(src);
-            for line in 1..=5u32 {
-                let edits = fmt.format_range(
-                    &cst,
-                    LineColRange {
-                        start_line: line,
-                        start_col: 1,
-                        end_line: line,
-                        end_col: 40,
-                    },
-                    &cfg,
-                )?;
-                let patched = apply_edits(src, &edits);
-                assert_eq!(
-                    patched.matches(comment).count(),
-                    2,
-                    "range on line {line} changed the comments:\n{patched}"
-                );
+            let count = u32::try_from(src.lines().count()).unwrap_or(0);
+            for first in 1..=count {
+                for last in first..=count {
+                    let (_, out) = on_lines(src, first, last)?;
+                    assert_eq!(solid(&out), solid(src), "lines {first} to {last}:\n{out}");
+                }
             }
+            let mut text = src.to_owned();
+            for line in (1..=count).rev() {
+                text = on_lines(&text, line, line)?.1;
+            }
+            let whole = NitpickFormatter::new().format_source(src, &default_cfg())?;
+            let lines = |s: &str| -> Vec<String> {
+                let full = s.lines().filter(|l| !l.trim().is_empty());
+                full.map(str::to_owned).collect()
+            };
+            assert_eq!(lines(&text), lines(&whole.formatted_text));
         }
+        Ok(())
+    }
+
+    /// Every token and comment of a text.
+    fn solid(source: &str) -> Vec<String> {
+        let (tokens, _) = lex(source);
+        let solid = tokens.iter().filter(|t| t.kind != SyntaxKind::Whitespace);
+        solid.map(|t| t.text.trim_end().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_file_keeps_its_line_ends() -> ProtoResult<()> {
+        let messy = "mod:t;\r\nfunc:f=NIL() {   \r\n  /* a\r\n     b */\r\n\r\n\r\n\r\n  x=1i32; // c  \r\n  y=2i32; }\r\n";
+        let tidy = "mod:t;\r\nfunc:f = NIL() {\r\n    /* a\r\n     b */\r\n\r\n    x = 1i32; // c\r\n    y = 2i32;\r\n}\r\n";
+        assert_eq!(fmt(messy)?, tidy);
+        let again = NitpickFormatter::new().format_source(tidy, &default_cfg())?;
+        assert!(!again.changed, "a tidy file with CR LF is left alone");
+        // As with the other line ends, but for the ends themselves.
+        let plain = |s: &str| s.replace("\r\n", "\n");
+        assert_eq!(fmt(&plain(messy))?, plain(tidy));
+        // The first line end counts in a file that has both.
+        assert_eq!(fmt("a;\r\nb;\nc;\n")?, "a;\r\nb;\r\nc;\r\n");
+        assert_eq!(fmt("a;\nb;\r\nc;")?, "a;\nb;\nc;\n");
+        // What is left alone is left alone.
+        let off = "// npkfmt: off\r\n  a;\r\n// npkfmt: on\r\nb;\r\n";
+        assert_eq!(fmt(off)?, off);
+        // A selection has the ends of its file too.
+        let (_, out) = on_lines(messy, 8, 9)?;
+        assert_eq!(
+            out,
+            messy.replace(
+                "  x=1i32; // c  \r\n  y=2i32; }",
+                "    x = 1i32; // c\r\n    y = 2i32;\r\n}"
+            )
+        );
         Ok(())
     }
 
@@ -1601,6 +1752,218 @@ impl:<T: Printable>:T:Loggable = {
         Ok(())
     }
 
+    /// What stands in a bracket on a line that hangs from another bracket goes
+    /// where that line goes.
+    #[test]
+    fn literals_inside_aligned_literals_stay_with_their_line() -> ProtoResult<()> {
+        let aligned = "func:f = Parser() {
+    pass Parser{ state: 1i32,
+                 items: [
+                     1i32, 2i32,
+                 ],
+                 titles: Titles{ first: 1i32,
+                     next: [0u8, 0u8],
+                     last: Point{
+                         x: 1i32,
+                         y: raw other(1i32,
+                                      2i32)
+                             + 3i32,
+                     },
+                 }, more: [
+                     3i32,
+                 ],
+                 done: true };
+};
+";
+        assert_eq!(fmt(aligned)?, aligned);
+        // The same with everything two columns further left.
+        let moved: String = aligned
+            .lines()
+            .map(|l| format!("{}\n", l.strip_prefix("  ").unwrap_or(l)))
+            .collect();
+        assert_eq!(fmt(&moved)?, aligned);
+        // Lines that stand left of the bracket they are in are taken along.
+        let left = "func:f = NIL() {
+    call(first,
+         Point{
+  x: 1i32,
+  y: 2i32 +
+  3i32,
+  }, [
+4i32,
+]);
+};
+";
+        let right = "func:f = NIL() {
+    call(first,
+         Point{
+             x: 1i32,
+             y: 2i32 +
+                 3i32,
+         }, [
+             4i32,
+    ]);
+};
+";
+        assert_eq!(fmt(left)?, right);
+        assert_eq!(fmt(right)?, right);
+        // Several brackets may close under the line that opened any of them.
+        let under = right.replace("\n    ]);", "\n         ]);");
+        assert_eq!(fmt(&under)?, under);
+        // The body of a function is no part of the line its `{` stands on.
+        let body = "func:f = NIL(int32:a,
+             int32:b) {
+    a = b;
+};
+";
+        assert_eq!(fmt(body)?, body);
+        Ok(())
+    }
+
+    /// Layouts found in real programs that formatting used to pull apart.
+    #[test]
+    fn layouts_made_by_hand_stay() -> ProtoResult<()> {
+        for source in [
+            // A comment that goes on under the one beside the code.
+            "struct:Tok = {
+    CtxRef;         // a name in the current context
+    CtxParentRef;   // a name in the context below; `num` says how
+                    // many contexts below
+    Paste;          // joins its two neighbours
+};
+",
+            // Fields that start on the line of the `{`, and go on nearly
+            // under the first.
+            "func:f = NIL() {
+    Cplx:r = Cplx{ re: (a + (b * ratio)) / den,
+                    im: (b - (a * ratio)) / den };
+    drop list_push(@boot, Member{ id: i + 1i32, voting: true,
+                  active: true });
+    Driver:d = Driver{ report: Report{ ok: true, code: 0i32,
+        ticks: 0i64 }, nodes: raw list_init::<Status>(n),
+        tickets: raw list_init::<Ticket>(0i64) };
+};
+",
+            // Fields on their own lines, and a `}` behind the last of them.
+            "func:f = Out() {
+    pass Out{ value: r, flags: Flags{
+        z: r == 0u8, n: true,
+        c: take } };
+};
+",
+            // A one-line body set apart from its condition.
+            "func:f = NIL() {
+    if (!(raw string_eq(raw code_at(@d3, 0i64), raw BAD_DIGIT())))
+                                                   { exit 20i32; }
+};
+",
+            // Calls in calls, one under the other.
+            "func:f = NIL() {
+    string:msg = string_concat(\"hi=\", string_concat(raw text(hi),
+        string_concat(\", lo=\", string_concat(raw text(lo),
+        string_concat(\", hi=\", string_concat(raw text(acc),
+        \".\"))))));
+};
+",
+            "pub // What the function does.
+func:f = prot(prot:x) never fails { pass x; };
+",
+            // A call indents what is in it once, however many brackets open on
+            // its line.
+            "func:f = NIL() {
+    relay await inbox.send(SmIn{ from: 1i32, msg: SmMsg.Restore(Snap{
+        last_idx: 2i64, last_term: 7i64 }) },
+        raw duration_ms(2000i64));
+    call(first, [
+        1i32,
+    ], pick (x) {
+        (1i32) { give 1i32; },
+    });
+};
+",
+            // The language has no `else if`, so a chain of them is written flat.
+            "func:f = NIL() {
+    if (x == 1i32) {
+        a();
+    } else { if (x == 2i32) {
+        if (y) { b(); } else { c(); }
+    } else { if (x == 3i32) {
+        if (y) {
+            b();
+        } else {
+            if (z) { c(); }
+        }
+    } else {
+        d();
+    }}}
+    if (x == 1i32) {
+        a();
+    } else {
+    if (x == 2i32) {
+        b();
+    } else {
+    // The last one.
+    if (x == 3i32) {
+        c();
+    }
+    }
+    }
+};
+",
+        ] {
+            assert_eq!(fmt(source)?, source);
+        }
+        // A comment keeps its place under the other when that moves, but not
+        // across a blank line.
+        let source = "struct:Tok = {
+  int32:a;// one
+          // two
+          // three
+
+          // four
+};
+";
+        let expected = "struct:Tok = {
+    int32:a; // one
+             // two
+             // three
+
+    // four
+};
+";
+        assert_eq!(fmt(source)?, expected);
+        assert_eq!(fmt(expected)?, expected);
+        Ok(())
+    }
+
+    /// A region that is left alone changes nothing around it either.
+    #[test]
+    fn the_off_comment_is_laid_out_like_any_other() -> ProtoResult<()> {
+        let source = "func:f = NIL() {
+    int32:a = 1i32;
+
+  // npkfmt: off
+    x  =  1i32;
+      // npkfmt: on
+
+    y=2i32;
+};
+";
+        let expected = "func:f = NIL() {
+    int32:a = 1i32;
+
+    // npkfmt: off
+    x  =  1i32;
+      // npkfmt: on
+
+    y = 2i32;
+};
+";
+        assert_eq!(fmt(source)?, expected);
+        assert_eq!(fmt(expected)?, expected);
+        Ok(())
+    }
+
     #[test]
     fn tidies_blank_lines_and_trailing_spaces() -> ProtoResult<()> {
         let source = "func:f = NIL() {   \n\n\n    pass NIL;   // done   \n\n};\n\n\n";
@@ -1613,8 +1976,8 @@ impl:<T: Printable>:T:Loggable = {
     fn closing_braces_sharing_a_line_stay_stable() -> ProtoResult<()> {
         // Blocks opened on different lines but closed on one: each `}` gets a
         // line, and a second pass agrees with the first.
-        let source = "func:f = NIL() {\n    if (a) {\n    } else {\n    if (b) {\n        pass NIL;\n    }}\n};\n";
-        let expected = "func:f = NIL() {\n    if (a) {\n    } else {\n        if (b) {\n            pass NIL;\n        }\n    }\n};\n";
+        let source = "func:f = NIL() {\n    if (a) {\n    } else {\n    c();\n    if (b) {\n        pass NIL;\n    }}\n};\n";
+        let expected = "func:f = NIL() {\n    if (a) {\n    } else {\n        c();\n        if (b) {\n            pass NIL;\n        }\n    }\n};\n";
         assert_eq!(fmt(source)?, expected);
         assert_eq!(fmt(expected)?, expected);
         Ok(())

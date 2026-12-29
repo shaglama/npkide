@@ -287,6 +287,18 @@ try {
   page.once("dialog", (d) => d.accept());
   await button("Reload").click();
   await waitForText("func:g=int32");
+  // A selection is formatted on its own.
+  await goTo(4, 1);
+  await keys.press("Shift+End");
+  await keys.press("Control+k");
+  await keys.press("Control+f");
+  await says("Formatted the selection");
+  // The editor puts the edits in a moment after the answer is there.
+  await waitForText("int32:a = 1i32;");
+  assert.match(await text(), /func:g=int32\(\)\{\n {4}int32:a = 1i32;\n {3}pass a;/);
+  page.once("dialog", (d) => d.accept());
+  await button("Reload").click();
+  await waitForText("int32:a=1i32;");
   await openFile("other.npk");
   await waitForText("mod:other");
 

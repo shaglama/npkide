@@ -6,6 +6,7 @@ import type {
   DualOptDiffResponse,
   FailsafePathsResponse,
   LimitInferenceResponse,
+  LineColRange,
   NitpickIdeConfigV1,
   PackageGraphResponse,
   ProofProgress,
@@ -269,20 +270,35 @@ export async function saveFile(
   }
 }
 
-export async function formatCode(
-  content: string,
-): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
+async function askFormatter<T>(body: {
+  content: string;
+  range?: LineColRange;
+}): Promise<T | { error: string }> {
   try {
     const res = await apiFetch("/api/workbench/format", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) return { error: await refusal(res, "Format failed") };
-    return (await res.json()) as { formattedText: string; changed: boolean };
+    return (await res.json()) as T;
   } catch {
     return { error: "nitpickd backend unreachable" };
   }
+}
+
+export function formatCode(
+  content: string,
+): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
+  return askFormatter({ content });
+}
+
+/** What formatting would change in the lines of `range`, and only there. */
+export function formatLines(
+  content: string,
+  range: LineColRange,
+): Promise<{ edits: readonly TextEditHunk[] } | { error: string }> {
+  return askFormatter({ content, range });
 }
 
 /** What the daemon has to say about the token at a place: an operator's

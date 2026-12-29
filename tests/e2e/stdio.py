@@ -25,6 +25,20 @@ def frame(message: dict) -> bytes:
     return f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
 
 
+def edited(text, edits):
+    """`text` as an editor makes it with `edits`, whose columns are UTF-16 code units."""
+    lines = text.split("\n")
+
+    def offset(at):
+        before = lines[at["line"]].encode("utf-16-le")[: 2 * at["character"]]
+        return sum(len(line) + 1 for line in lines[: at["line"]]) + len(before.decode("utf-16-le"))
+
+    for edit in reversed(edits):
+        start, end = (offset(edit["range"][side]) for side in ("start", "end"))
+        text = text[:start] + edit["newText"] + text[end:]
+    return text
+
+
 def lsp() -> None:
     uri = "file:///example.npk"
     doc = {"uri": uri}
@@ -81,8 +95,11 @@ def lsp() -> None:
     edit = replies[2][0]["edit"]["changes"][uri][0]
     assert edit["newText"] == "0FFhex" and edit["range"] == diagnostics[0][0]["range"]
     assert replies[3][0]["name"] == "main" and replies[3][0]["selectionRange"]["start"]["line"] == 1
-    assert replies[4][0]["range"]["end"] == {"line": 4, "character": 2}
-    assert isinstance(replies[10], list) and replies[10]
+    tidy_line = "    /* 🌍 */ int32:x = 0xFF;"
+    lines = text.split("\n")
+    assert edited(text, replies[4]) == "\n".join(
+        [*lines[:2], tidy_line, "    exit 0i32;", "};", ""])
+    assert edited(text, replies[10]) == "\n".join([*lines[:2], tidy_line, *lines[3:]])
     assert isinstance(replies[11], list) and len(replies[11]) >= 1
     assert isinstance(replies[12]["data"], list) and len(replies[12]["data"]) >= 5
     assert replies[13]["fnName"] == "main"

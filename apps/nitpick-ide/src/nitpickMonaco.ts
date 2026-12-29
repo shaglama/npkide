@@ -30,8 +30,8 @@ import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoLineQu
 import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoSymbolQuickAccess.js";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
 import type { TextEditHunk } from "@nitpick/protocol";
-import { fetchHover, formatCode, type AnalyzePayload } from "./apiClient.js";
-import { registerNameFeatures, tell, textsOf } from "./nameFeatures.js";
+import { fetchHover, formatCode, formatLines, type AnalyzePayload } from "./apiClient.js";
+import { rangeOf, registerNameFeatures, tell, textEdit, textsOf } from "./nameFeatures.js";
 import type { NameKind } from "./names.js";
 import { NITPICK_MONARCH } from "./nitpickMonarch.js";
 
@@ -119,11 +119,7 @@ export function ensureNitpickMonacoRegistered(): void {
       const texts = textsOf(model);
       const card = texts && (await fetchHover(texts, position.lineNumber, position.column));
       if (!card) return null;
-      const { startLine, startCol, endLine, endCol } = card.range;
-      return {
-        range: new monaco.Range(startLine, startCol, endLine, endCol),
-        contents: [{ value: card.markdown }],
-      };
+      return { range: rangeOf(card.range), contents: [{ value: card.markdown }] };
     },
   });
 
@@ -136,6 +132,25 @@ export function ensureNitpickMonacoRegistered(): void {
         return [{ range: model.getFullModelRange(), text: result.formattedText }];
       else tell("Already formatted");
       return [];
+    },
+  });
+  // Format Selection (Ctrl/Cmd+K Ctrl/Cmd+F) leaves every other line alone.
+  monaco.languages.registerDocumentRangeFormattingEditProvider("nitpick", {
+    async provideDocumentRangeFormattingEdits(model, range, _options, token) {
+      const result = await formatLines(model.getValue(), {
+        startLine: range.startLineNumber,
+        startCol: range.startColumn,
+        endLine: range.endLineNumber,
+        endCol: range.endColumn,
+      });
+      // Someone typed on in the meantime: the editor drops the answer.
+      if (token.isCancellationRequested) return [];
+      if ("error" in result) {
+        tell(`Format refused · ${result.error}`);
+        return [];
+      }
+      tell(result.edits.length > 0 ? "Formatted the selection" : "Already formatted");
+      return result.edits.map(textEdit);
     },
   });
   // On Linux, Monaco has only the key that opens a browser's developer tools.
@@ -153,57 +168,33 @@ export function ensureNitpickMonacoRegistered(): void {
         if (!publishedFixes || publishedFixes.model !== model) {
           return { actions: [], dispose() {} };
         }
+        const action = (
+          title: string,
+          edits: readonly TextEditHunk[],
+        ): monaco.languages.CodeAction => ({
+          title,
+          kind: "quickfix",
+          isPreferred: false,
+          edit: {
+            edits: edits.map((e) => ({
+              resource: model.uri,
+              versionId: model.getVersionId(),
+              textEdit: textEdit(e),
+            })),
+          },
+        });
         const actions: monaco.languages.CodeAction[] = publishedFixes.fixes
           .filter((fix) => {
             // A fix may change something in front of an expression and
             // something behind it, and is about all of it.
             const about = fix.edits
-              .map((e) => e.range)
-              .map((r) => new monaco.Range(r.startLine, r.startCol, r.endLine, r.endCol))
+              .map((e) => rangeOf(e.range))
               .reduce((whole, part) => monaco.Range.plusRange(whole, part));
             return monaco.Range.areIntersectingOrTouching(range, about);
           })
-          .map((fix) => ({
-            title: fix.title,
-            kind: "quickfix",
-            isPreferred: false,
-            edit: {
-              edits: fix.edits.map((e) => ({
-                resource: model.uri,
-                versionId: model.getVersionId(),
-                textEdit: {
-                  range: new monaco.Range(
-                    e.range.startLine,
-                    e.range.startCol,
-                    e.range.endLine,
-                    e.range.endCol,
-                  ),
-                  text: e.newText,
-                },
-              })),
-            },
-          }));
+          .map((fix) => action(fix.title, fix.edits));
         if (publishedFixes.armEdits.length > 0) {
-          actions.push({
-            title: "Add missing failsafe arm(s)",
-            kind: "quickfix",
-            isPreferred: false,
-            edit: {
-              edits: publishedFixes.armEdits.map((e) => ({
-                resource: model.uri,
-                versionId: model.getVersionId(),
-                textEdit: {
-                  range: new monaco.Range(
-                    e.range.startLine,
-                    e.range.startCol,
-                    e.range.endLine,
-                    e.range.endCol,
-                  ),
-                  text: e.newText,
-                },
-              })),
-            },
-          });
+          actions.push(action("Add missing failsafe arm(s)", publishedFixes.armEdits));
         }
         return { actions, dispose() {} };
       },

@@ -195,6 +195,16 @@ async function checks(project, other) {
   await config.update("serverPath", server, vscode.ConfigurationTarget.Global);
   await waitFor(hasDiagnostic, "diagnostics from the corrected server path");
 
+  // Formatting a selection leaves the other lines alone, and touches nothing
+  // but the space in its own.
+  const options = { tabSize: 4, insertSpaces: true };
+  const lineOf = (text) => document.lineAt(broken.place(text).line).range;
+  const inLine = await execute("vscode.executeFormatRangeProvider", uri, lineOf("int32:x"), options);
+  assert.deepEqual(inLine.map((e) => [document.getText(e.range), e.newText]), [["", " "], ["", " "]]);
+  assert.deepEqual(
+    await execute("vscode.executeFormatRangeProvider", uri, lineOf("func:main"), options) ?? [],
+    [],
+  );
   await execute("nitpick.format");
   await waitFor(() => document.getText().includes("int32:x = 0xFF"), "the formatter edit");
   await execute("workbench.action.revertAndCloseActiveEditor");

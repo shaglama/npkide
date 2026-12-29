@@ -61,7 +61,7 @@ import {
 } from "./apiClient.js";
 import { rewrite } from "./documents.js";
 import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
-import { connectWorkbench, onMac } from "./nameFeatures.js";
+import { connectWorkbench, onMac, textEdit } from "./nameFeatures.js";
 import { findNames, type Place } from "./names.js";
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { Trail, type Spot } from "./trail.js";
@@ -728,10 +728,7 @@ export function App() {
     model.pushStackElement();
     model.pushEditOperations(
       [],
-      edits.map(({ range: r, newText }) => ({
-        range: new monaco.Range(r.startLine, r.startCol, r.endLine, r.endCol),
-        text: newText,
-      })),
+      edits.map(textEdit),
       () => null,
     );
     model.pushStackElement();

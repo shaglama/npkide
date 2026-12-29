@@ -1,4 +1,4 @@
-import type { LineColRange } from "@nitpick/protocol";
+import type { LineColRange, TextEditHunk } from "@nitpick/protocol";
 import * as monaco from "monaco-editor/editor/editor.api.js";
 import type { Document } from "./documents.js";
 import {
@@ -58,8 +58,13 @@ function asked(model: monaco.editor.ITextModel) {
 export const textsOf = (model: monaco.editor.ITextModel): Texts | null =>
   asked(model)?.texts ?? null;
 
-const rangeOf = (r: LineColRange) =>
+export const rangeOf = (r: LineColRange): monaco.Range =>
   new monaco.Range(r.startLine, r.startCol, r.endLine, r.endCol);
+
+export const textEdit = (e: TextEditHunk): monaco.languages.TextEdit => ({
+  range: rangeOf(e.range),
+  text: e.newText,
+});
 
 const { CompletionItemKind, SymbolKind } = monaco.languages;
 
@@ -131,7 +136,7 @@ const completion: monaco.languages.CompletionItemProvider = {
       range,
       ...(c.comment ? { documentation: c.comment } : {}),
       ...(c.import
-        ? { additionalTextEdits: [{ range: rangeOf(c.import.range), text: c.import.newText }] }
+        ? { additionalTextEdits: [textEdit(c.import)] }
         : {}),
     });
     return { incomplete: done.incomplete, suggestions: done.candidates.map(item) };
@@ -238,7 +243,7 @@ async function renameTo(
     if (!doc) return `${file.relPath} could not be opened. Nothing was renamed.`;
     changes.push({
       doc,
-      edits: file.edits.map((e) => ({ range: rangeOf(e.range), text: e.newText })),
+      edits: file.edits.map(textEdit),
     });
   }
   // A text can have changed since the daemon read it.

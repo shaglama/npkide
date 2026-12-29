@@ -226,14 +226,24 @@ end)
 
 vim.cmd("enew")
 vim.bo.filetype = "nitpick"
-vim.api.nvim_buf_set_lines(0, 0, -1, false, { "mod:a;int32:x=1i32+2i32;" })
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "mod:a;int32:x=1i32+2i32;", "", "", "", "int32:y=x;", "int32:z=y;" })
 wait_for("a server for the unnamed buffer", function()
   return #vim.lsp.get_clients({ bufnr = 0, name = "nitpickd" }) == 1
 end)
+-- A selection changes on its own, and the marks stay with what they mark.
+local marks = vim.api.nvim_create_namespace("nitpick-e2e")
+local mark = vim.api.nvim_buf_set_extmark(0, marks, 5, 8, {})
+local function formatted(what, ...)
+  local lines = { ... }
+  wait_for(what .. " to apply its edits", function()
+    return vim.deep_equal(vim.api.nvim_buf_get_lines(0, 0, -1, false), lines)
+  end)
+end
+vim.lsp.buf.format({ range = { start = { 5, 0 }, ["end"] = { 5, 9 } } })
+formatted("formatting a line", "mod:a;int32:x=1i32+2i32;", "", "", "", "int32:y = x;", "int32:z=y;")
 vim.cmd("NitpickFormat")
-wait_for("NitpickFormat to apply its edit", function()
-  return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("1i32 + 2i32", 1, true) ~= nil
-end)
+formatted("NitpickFormat", "mod:a; int32:x = 1i32 + 2i32;", "", "int32:y = x;", "int32:z = y;")
+assert(vim.deep_equal(vim.api.nvim_buf_get_extmark_by_id(0, marks, mark, {}), { 3, 10 }), "the mark is elsewhere")
 -- Hover on an operator shows its row of the Operator Reference.
 local hover = ask("textDocument/hover", { position = place("+") })
 assert(hover and hover.contents.value:find("** — Add", 1, true), "no operator card on hover")

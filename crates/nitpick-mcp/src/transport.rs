@@ -21,11 +21,13 @@ use nitpick_pkg::PackageResolverService;
 use nitpick_proto::constants::{
     MCP_ERR_UNSUPPORTED_VERSION, MCP_VERSION_2025_11_25, MCP_VERSION_2026_07_28,
 };
-use nitpick_proto::domain::{CompilerDiagnostic, NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
+use nitpick_proto::domain::{
+    CompilerDiagnostic, LineColRange, NpkcAnalysisBundle, ShadowWorkspaceSnapshot,
+};
 use nitpick_proto::error::NitpickProtoError;
 use nitpick_proto::ports::{
-    BorrowModelPort, DiffOptRunnerPort, DocsIndexPort, FailsafeGraphPort, LimitRulePort,
-    OutboundHarnessPort, PackageResolverPort, SyntaxEnginePort, WorkbenchBridgePort,
+    BorrowModelPort, DiffOptRunnerPort, DocsIndexPort, FailsafeGraphPort, FormatterPort,
+    LimitRulePort, OutboundHarnessPort, PackageResolverPort, SyntaxEnginePort, WorkbenchBridgePort,
     WorkspaceManifestPort, Z3VerifierPort,
 };
 use nitpick_syntax::SyntaxEngine;
@@ -682,6 +684,8 @@ async fn api_write_file(State(state): State<AppState>, Json(req): Json<WriteFile
 struct FormatReq {
     content: String,
     max_width: Option<u32>,
+    /// Only the lines of a selection. The answer is then what to change.
+    range: Option<LineColRange>,
 }
 
 async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -> Response {
@@ -711,12 +715,19 @@ async fn api_format(State(state): State<AppState>, Json(req): Json<FormatReq>) -
         }
         cfg.max_width = width;
     }
-    match state.formatter.format_source(&req.content, &cfg) {
-        Ok(out) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(out).unwrap_or_default()),
-        )
-            .into_response(),
+    let answer = match req.range {
+        Some(range) => {
+            let cst = state.syntax.parse_cst(&req.content);
+            let edits = state.formatter.format_range(&cst, range, &cfg);
+            edits.map(|edits| json!({ "edits": edits }))
+        }
+        None => {
+            let whole = state.formatter.format_source(&req.content, &cfg);
+            whole.map(|out| serde_json::to_value(out).unwrap_or_default())
+        }
+    };
+    match answer {
+        Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
         Err(err) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": err.to_string() })),

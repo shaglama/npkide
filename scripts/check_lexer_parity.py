@@ -27,13 +27,16 @@ into the checkout. Exit status: 0 when every file agrees, 1 when any differs,
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parent.parent
 TEMPLATE = REPO / "tools" / "lexer-parity" / "lexdump.npk"
@@ -327,6 +330,78 @@ def written_cases(work: Path) -> list[Path]:
     return paths
 
 
+class Outcome(NamedTuple):
+    """What the comparison found for one file."""
+
+    path: Path
+    # Why there is nothing to compare: the file is not UTF-8 ("skipped"), or
+    # the compiler's lexer itself stopped ("stopped"). Empty when compared.
+    left_out: str = ""
+    note: str = ""
+    problems: tuple[str, ...] = ()
+    tokens: int = 0
+    diagnostics: int = 0
+    formatted: bool = False
+
+
+class Checker(NamedTuple):
+    """Everything one process needs to compare a batch of files on its own."""
+
+    work: Path
+    binary: Path
+    ide_lexdump: Path
+    npkfmt: Path | None
+    kinds: dict[int, str]
+    keep_failures: Path | None
+
+    def batch(self, paths: list[Path]) -> list[Outcome]:
+        scratch = Path(tempfile.mkdtemp(prefix="batch-", dir=self.work))
+        ide = ide_views(self.ide_lexdump, paths, scratch)
+        return [self.one(path, ide.get(str(path)), scratch) for path in paths]
+
+    def one(self, path: Path, ide_view, scratch: Path) -> Outcome:
+        if ide_view is None:
+            return Outcome(path, left_out="skipped")
+        view, error = compiler_view(self.binary, path, scratch / "out.txt", self.kinds)
+        # A written case or a damaged snippet: the folder it lies in goes away,
+        # so its text is shown in place of its path.
+        is_snippet = path.parent.parent == self.work
+        shown = repr(path.read_bytes().decode("utf-8", "replace")) if is_snippet else str(path)
+        if error:
+            # The compiler's lexer itself stopped (its `failsafe` ran) before it
+            # could answer. There is nothing to compare, and it is the
+            # compiler's to fix, so it is listed apart.
+            return Outcome(path, left_out="stopped", note=f"{shown} ({error})")
+        problems = compare_file(path, view, ide_view)
+        formatted = False
+        if self.npkfmt and not problems and not view[1] and not is_snippet:
+            problems = formatter_check(self.npkfmt, self.binary, path, scratch, self.kinds, view)
+            formatted = True
+        if problems and is_snippet:
+            problems.append(f"case: {shown}")
+            if self.keep_failures:
+                self.keep_failures.mkdir(parents=True, exist_ok=True)
+                shutil.copy(path, self.keep_failures / path.name)
+        return Outcome(path, "", "", tuple(problems), len(view[0]), len(view[1]), formatted)
+
+
+def check_all(checker: Checker, paths: list[Path], jobs: int) -> list[Outcome]:
+    """Every file's outcome, in the order of `paths`."""
+    size = 16
+    batches = [paths[at : at + size] for at in range(0, len(paths), size)]
+    if jobs <= 1 or len(batches) == 1:
+        results = map(checker.batch, batches)
+        return [outcome for batch in results for outcome in batch]
+    # The compiler's programs run on Linux only, so `fork` is there; it spares
+    # each process a start of its own.
+    with ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("fork")) as pool:
+        return [outcome for batch in pool.map(checker.batch, batches) for outcome in batch]
+
+
+def default_jobs() -> int:
+    return min(8, len(os.sched_getaffinity(0)))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--nitpick", type=Path, default=REPO.parent / "nitpick", help="a Nitpick checkout (default: ../nitpick)")
@@ -338,6 +413,7 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=1, help="seed for --fuzz (default 1)")
     parser.add_argument("--keep-failures", type=Path, metavar="DIR", help="copy each differing fuzz case into DIR")
     parser.add_argument("--max-report", type=int, default=25, help="how many differing files to print in full")
+    parser.add_argument("--jobs", type=int, default=default_jobs(), metavar="N", help="how many files to work on side by side (default: one per processor, at most 8)")
     args = parser.parse_args()
 
     try:
@@ -361,40 +437,25 @@ def main() -> int:
             fuzzed = fuzz_cases(paths, args.fuzz, args.seed, work) if args.fuzz else []
             generated = written_cases(work) + fuzzed
             paths = paths + generated
-            ide = ide_views(args.ide_lexdump, paths, work)
-            differing, stopped, skipped, formatted = [], [], 0, 0
-            token_total = diag_total = 0
-            for path in paths:
-                ide_view = ide.get(str(path))
-                if ide_view is None:
-                    skipped += 1
-                    continue
-                view, error = compiler_view(binary, path, work / "out.txt", kinds)
-                is_fuzz_case = path.parent.parent == work
-                if error:
-                    # The compiler's lexer itself stopped (its `failsafe` ran)
-                    # before it could answer. There is nothing to compare, and
-                    # it is the compiler's to fix, so it is listed apart.
-                    shown = repr(path.read_bytes().decode("utf-8", "replace")) if is_fuzz_case else str(path)
-                    stopped.append(f"{shown} ({error})")
-                    continue
-                problems = compare_file(path, view, ide_view)
-                token_total += len(view[0])
-                diag_total += len(view[1])
-                if not problems and args.formatter and not view[1] and not is_fuzz_case:
-                    problems = formatter_check(args.npkfmt, binary, path, work, kinds, view)
-                    formatted += 1
-                if problems:
-                    if is_fuzz_case:
-                        # The temporary folder goes away, so show the case itself.
-                        problems.append("case: " + repr(path.read_bytes().decode("utf-8", "replace")))
-                        if args.keep_failures:
-                            args.keep_failures.mkdir(parents=True, exist_ok=True)
-                            shutil.copy(path, args.keep_failures / path.name)
-                    differing.append((path, problems))
+            checker = Checker(
+                work=work,
+                binary=binary,
+                ide_lexdump=args.ide_lexdump,
+                npkfmt=args.npkfmt if args.formatter else None,
+                kinds=kinds,
+                keep_failures=args.keep_failures,
+            )
+            outcomes = check_all(checker, paths, args.jobs)
     except SetupError as err:
         print(f"check_lexer_parity: {err}", file=sys.stderr)
         return 2
+
+    differing = [(outcome.path, outcome.problems) for outcome in outcomes if outcome.problems]
+    stopped = [outcome.note for outcome in outcomes if outcome.left_out == "stopped"]
+    skipped = sum(outcome.left_out == "skipped" for outcome in outcomes)
+    formatted = sum(outcome.formatted for outcome in outcomes)
+    token_total = sum(outcome.tokens for outcome in outcomes)
+    diag_total = sum(outcome.diagnostics for outcome in outcomes)
 
     for path, problems in differing[: args.max_report]:
         print(path)

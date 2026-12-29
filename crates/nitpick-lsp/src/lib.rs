@@ -447,33 +447,10 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             Ok(names::workspace_symbols(state, query).into())
         }
         "textDocument/documentSymbol" => Ok(names::document_symbols(state, &req.params).into()),
-        "textDocument/formatting" => {
-            let uri = uri_of(&req.params);
-            let text = state.text(uri);
-            let cst = syntax.parse_cst(text);
-            let cfg = match format_config(state, uri) {
-                Ok(cfg) => cfg,
-                Err(e) => return Response::new_err(req.id.clone(), -32000, e),
-            };
-            match fmt.format_file(&cst, &cfg) {
-                Ok(out) if out.changed => {
-                    let edit = TextEdit {
-                        range: Range {
-                            start: Position {
-                                line: 0,
-                                character: 0,
-                            },
-                            end: position_at(text, text.len()),
-                        },
-                        new_text: out.formatted_text,
-                    };
-                    Ok(serde_json::to_value(vec![edit]).unwrap_or_default())
-                }
-                Ok(_) => Ok(json!([])),
-                Err(e) => Err((-32000, e.to_string())),
-            }
-        }
-        "textDocument/rangeFormatting" => {
+        // Without a range, all of the text. The edits are the spaces that
+        // change and nothing else, so an editor's marks and cursor stay with
+        // the code they are on.
+        "textDocument/formatting" | "textDocument/rangeFormatting" => {
             let uri = uri_of(&req.params);
             let text = state.text(uri);
             let cst = syntax.parse_cst(text);

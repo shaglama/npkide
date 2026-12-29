@@ -136,5 +136,5 @@ jobs:
       - run: cargo build --locked --workspace
       - run: cargo build --locked -p nitpick-syntax --example lexdump
       # Every .npk file of both repositories, then each one formatted and
-      # read again. This takes several minutes.
+      # read again.
       - run: python3 scripts/check_lexer_parity.py --nitpick "$PWD/nitpick" --formatter
