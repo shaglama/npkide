@@ -113,8 +113,9 @@ Old and new on the same machine, which was busy with other work at the time.
 | Verify `wp18_fse_huf.npk` of npkcompress, 1,475 checks | 82 to 89 s, with 37 to 96 over budget | 14 to 16 s, with the same 7 over budget each time |
 | A page that looks at a long chat for 12 s | 13.7 MB received | under 0.01 MB |
 
-- The language server, once it has read the compiler repository (5,177 files), answers a hover in about 30 ms, a definition in 1 ms, all uses of a name in 40 ms, a rename in 80 ms and a completion in 20 to 80 ms.
+- The language server was asked in the compiler repository (5,177 files), in a file of 6,227 lines, with a letter typed before each question. A hover, a definition and a completion take 15 to 30 ms, all 431 uses of a function 90 ms, and renaming them 270 ms, with the trial.
 - `npkfmt --check` goes through that repository in 1.5 s with eight threads.
 - For 56 files of 8 projects, Anvil's compile gave the diagnostics that plain `npkc` gives.
-- All names of 2,427 programs from the compiler's repository were renamed throughout, compiled again, and the generated code compared. It was the same but for constants that the compiler derives from the names themselves. One program, a test of a corner case of associated types, no longer compiled.
+- All names of 2,355 programs from the compiler's repository were renamed, and each program was compiled again. The generated code was the same, but for 6 programs in which the compiler makes constants from the names themselves.
+- Of 683 renames to a name that the program already uses, 282 were accepted, and the program stayed the same each time. Of the 401 that were refused, 394 would have broken or changed it.
 - Of 9,205 files in 12 projects, the formatter leaves 8,566 as they are, 94 more than before. It lost no token and no comment, and refused none.
