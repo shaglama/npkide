@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{
     generate_ephemeral_token_hex, validate_mcp_header_parity, verify_bearer_constant_time,
-    verify_origin_allowed, verify_token_constant_time, MCP_VERSIONS,
+    verify_origin_allowed, verify_token_constant_time, workspace_tag, MCP_VERSIONS,
 };
 use crate::names::{api_names, fixes_by_name, range, Asked, Names, Window};
 use crate::tools::{
@@ -49,6 +49,9 @@ use crate::tools::{
 /// Header the workbench UI sends its token in. Deliberately not the MCP
 /// bearer: an MCP client must not be able to approve its own diffs.
 pub const UI_TOKEN_HEADER: &str = "x-nitpick-ui-token";
+
+/// Names the project that a page of the workbench is of, once the page knows.
+pub(crate) const WORKSPACE_HEADER: &str = "x-nitpick-workspace";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -165,23 +168,35 @@ impl AppState {
     }
 }
 
-async fn require_ui_token(
+/// Lets a request of the workbench through when it has the token and is of a
+/// page of this project.
+async fn check_page(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let presented = req
-        .headers()
-        .get(UI_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok());
-    if !verify_token_constant_time(presented, &state.ui_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized: missing or wrong workbench token" })),
-        )
-            .into_response();
+    match page_refusal(&state, req.headers()) {
+        Some(refusal) => refusal,
+        None => next.run(req).await,
     }
-    next.run(req).await
+}
+
+fn page_refusal(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    if !verify_token_constant_time(header(UI_TOKEN_HEADER), &state.ui_token) {
+        let why = json!({ "error": "unauthorized: missing or wrong workbench token" });
+        return Some((StatusCode::UNAUTHORIZED, Json(why)).into_response());
+    }
+    // A page outlives the daemon it came from, and another project's daemon can
+    // have its address by then. What the page holds must not be written there.
+    let root = state.wb.workspace_root();
+    let page_of = header(WORKSPACE_HEADER)?;
+    (page_of != workspace_tag(root)).then(|| {
+        let root = root.display().to_string();
+        let error = format!("This page is of another project. This address now serves {root}.");
+        let why = json!({ "error": error, "workspaceRoot": root });
+        (StatusCode::PRECONDITION_FAILED, Json(why)).into_response()
+    })
 }
 
 fn mcp_routes() -> Router<AppState> {
@@ -310,7 +325,7 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/workbench/ollama", get(api_ollama_models))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
-                require_ui_token,
+                check_page,
             ));
         app = app.merge(api).fallback(handle_static_ui);
     }
@@ -612,6 +627,7 @@ fn is_gone(path: &Path) -> bool {
 /// one that is gone. One that cannot be read is left out.
 async fn api_watch_files(State(state): State<AppState>, Json(req): Json<WatchReq>) -> Json<Value> {
     let root = state.wb.workspace_root().display().to_string();
+    let workspace = workspace_tag(state.wb.workspace_root());
     let look = move || {
         let now = |rel: &str| match state.wb.read_buffer(rel, true) {
             Ok((_, _, sha256)) => Some(sha256.into()),
@@ -629,7 +645,8 @@ async fn api_watch_files(State(state): State<AppState>, Json(req): Json<WatchReq
     };
     let ((files, truncated), on_disk) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
     Json(json!({
-        "workspaceRoot": root, "files": files, "truncated": truncated, "onDisk": on_disk,
+        "workspaceRoot": root, "workspace": workspace,
+        "files": files, "truncated": truncated, "onDisk": on_disk,
     }))
 }
 

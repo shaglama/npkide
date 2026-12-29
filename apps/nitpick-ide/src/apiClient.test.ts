@@ -100,6 +100,41 @@ describe("files that other programs change", () => {
   });
 });
 
+describe("the project a page is of", () => {
+  it("goes with every request, so that a daemon of another one refuses it", async () => {
+    vi.resetModules();
+    const client = await import("./apiClient.js");
+    stubTab("http://127.0.0.1:4000/");
+    const sent: (string | null)[] = [];
+    let answer: { status: number; body: unknown } = {
+      status: 200,
+      body: { workspace: "aaaa0001", workspaceRoot: "/p/one", files: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        sent.push(new Headers(init.headers).get("x-nitpick-workspace"));
+        return new Response(JSON.stringify(answer.body), { status: answer.status });
+      }),
+    );
+    expect(await client.fetchFiles()).toHaveProperty("workspaceRoot", "/p/one");
+    await client.fetchFile("a.npk");
+    answer = {
+      status: 412,
+      body: { error: "This page is of another project.", workspaceRoot: "/p/two" },
+    };
+    expect(await client.fetchFiles()).toEqual({ otherProject: "/p/two" });
+    expect(await client.saveFile("a.npk", "x", "")).toEqual({
+      error: "This page is of another project.",
+    });
+    // What it is of does not change by asking again.
+    answer = { status: 200, body: { workspace: "bbbb0002", workspaceRoot: "/p/two", files: [] } };
+    await client.fetchFiles();
+    await client.fetchFiles();
+    expect(sent).toEqual([null, ...Array(5).fill("aaaa0001")]);
+  });
+});
+
 describe("the workbench token comes from the address, not the page", () => {
   it("keeps the token for the tab, clears it from the address, and sends it", async () => {
     const tab = stubTab("http://127.0.0.1:4000/?x=1#token=abc123");

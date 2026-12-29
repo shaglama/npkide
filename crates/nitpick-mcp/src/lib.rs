@@ -848,6 +848,63 @@ mod tests {
         Ok(())
     }
 
+    /// Another daemon can take over the address of one that has stopped. A page
+    /// that has files of the first project must not write them into the second.
+    #[tokio::test]
+    async fn a_page_of_another_project_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let (first, _first_dist, first_app, first_token) = served_workbench()?;
+        let (second, _second_dist, app, token) = served_workbench()?;
+        let (_, list) = get_json(&first_app, &first_token, "/api/workbench/files").await?;
+        let page_of = list["workspace"].as_str().ok_or("no name")?.to_owned();
+        let (_, list) = get_json(&app, &token, "/api/workbench/files").await?;
+        let own = list["workspace"].as_str().ok_or("no name")?.to_owned();
+        assert_ne!(page_of, own);
+
+        let save = |app: axum::Router, token: String, page_of: Option<String>| async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/workbench/file")
+                .header("content-type", "application/json")
+                .header(UI_TOKEN_HEADER, token);
+            if let Some(page_of) = page_of {
+                request = request.header(transport::WORKSPACE_HEADER, page_of);
+            }
+            let body = json!({
+                "relPath": "a.npk", "content": "mod:a;\n", "saveToDisk": true,
+                "expectedBaseSha256": "",
+            });
+            let res = app
+                .oneshot(request.body(Body::from(body.to_string()))?)
+                .await?;
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+            let answer: Value = serde_json::from_slice(&bytes)?;
+            Ok::<_, Box<dyn std::error::Error>>((status, answer))
+        };
+        let (status, answer) = save(app.clone(), token.clone(), Some(page_of.clone())).await?;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{answer}");
+        assert_eq!(
+            answer["workspaceRoot"],
+            second.path().canonicalize()?.display().to_string()
+        );
+        assert!(!second.path().join("a.npk").exists());
+        // Without a right token it is not said what is served here.
+        let (status, answer) =
+            save(app.clone(), first_token.clone(), Some(page_of.clone())).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(answer.get("workspaceRoot").is_none(), "{answer}");
+
+        for (app, token, page_of) in [
+            (app.clone(), token.clone(), Some(own)),
+            (first_app, first_token, Some(page_of)),
+        ] {
+            let (status, answer) = save(app, token, page_of).await?;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        assert!(first.path().join("a.npk").exists() && second.path().join("a.npk").exists());
+        Ok(())
+    }
+
     /// The workbench learns that another program wrote, or deleted, a file it
     /// shows, and a refused save says what is there now.
     #[tokio::test]

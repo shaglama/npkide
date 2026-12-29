@@ -26,8 +26,8 @@ Who did the work:
 ## Workbench
 
 - **Anvil's own editor has all of the above**, for your unsaved drafts too: suggestions, signatures, go to definition and back, every use of a name in the new **Find** pane, a search for files and declarations by a part of their name, and rename as one undo step in each file. Names are coloured by what they are.
-- **Files that another program changes are noticed.** A tab without edits takes the new text over; one with edits says **changed on disk** and offers both ways out. A save that would write over such a change asks first.
-- **A restart of `nitpickd` no longer costs you the open tab.** Start it on the same port, open its new address in the tab, and go on with your drafts.
+- **Files that another program changes are noticed.** A tab without edits takes the new text over; one with edits says **changed on disk** and offers both ways out. A save that would write over such a change asks first. A file that is away for a moment, as during a change of branch, is as before when it is back.
+- **A restart of `nitpickd` no longer costs you the open tab.** Start it on the same port, open its new address in the tab, and go on with your drafts. A page also keeps to its project: one that was left open used to go on with the files of whichever project was served next at its address.
 - **Formatting keeps your place.** Format and an agent's change replaced the whole text, which moved the cursor and took more than one undo to take back. Ctrl/Cmd+K Ctrl/Cmd+F formats only the selected lines, and Shift+Alt+F, which the README promised, works on Linux.
 - **Keywords are explained.** Resting the pointer on any of the 170 keywords shows what it does, and **Read on in the Docs pane** opens the section. For about two thirds of them the hover used to show the record of how a design came about.
 - Suggestions and hovers on the last visible lines were hidden behind the pane below. A pointer that an agent sets while you type is offered, not jumped to. A new file has the keyboard at once.

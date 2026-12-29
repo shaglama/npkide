@@ -60,6 +60,11 @@ for (const [name, text] of Object.entries({
   "long.npk": LONG,
 }))
   await writeFile(on(name), text);
+// Another project, which has a file of the same name.
+const second = await project();
+await mkdir(join(second.root, "src"));
+await writeFile(join(second.root, "src", "elsewhere.npk"), "mod:elsewhere;\n");
+await writeFile(join(second.root, "src", "other.npk"), "mod:other;\n");
 let daemon, browser, page;
 try {
   daemon = await serve(work);
@@ -290,6 +295,32 @@ try {
   await keys.press("Control+s");
   await says("Saved src/other.npk");
   assert.match(await disk("other.npk"), /mod:other/);
+  // One that was away for a moment, as while a branch is changed, is not.
+  const away = await disk("other.npk");
+  await rm(on("other.npk"));
+  await look();
+  await says("src/other.npk was deleted on disk");
+  await page.getByText("1 unsaved", { exact: true }).waitFor();
+  await writeFile(on("other.npk"), `${away}// from the branch\n`);
+  await look();
+  await waitForText("// from the branch");
+  assert.equal(await page.getByText("1 unsaved", { exact: true }).count(), 0);
+  // What was typed meanwhile is still an unsaved change to the file.
+  await rm(on("other.npk"));
+  await look();
+  await says("src/other.npk was deleted on disk");
+  await goTo(3, 1);
+  await keys.type("// meanwhile\n");
+  await writeFile(on("other.npk"), away);
+  await look();
+  await says("Your edits are kept");
+  await page.getByText("changed on disk", { exact: true }).waitFor();
+  page.once("dialog", (d) => d.accept());
+  await button("Reload").click();
+  await page.waitForFunction(
+    () => !document.querySelector(".view-lines")?.textContent?.includes("meanwhile"),
+  );
+  assert.equal(await page.getByText("1 unsaved", { exact: true }).count(), 0);
 
   // --- Reload takes back what was typed, and undo returns it ----------------
   await goTo(4, 1);
@@ -415,6 +446,38 @@ try {
   await says("Saved src/other.npk");
   assert.match(await disk("other.npk"), /my words/);
 
+  // --- Another project is served at this address ------------------------------
+  await goTo(3, 1);
+  await keys.type("// of the first\n");
+  await page.getByText("1 unsaved", { exact: true }).waitFor();
+  await daemon.stop();
+  daemon = await serve(second, port);
+  await page.evaluate((link) => void location.assign(link), daemon.link);
+  await says("This address now serves another project");
+  await page.getByText("Offline", { exact: true }).waitFor();
+  // Nothing of the first project gets into it, neither over a file of the
+  // same name nor as a new one.
+  await keys.press("Control+Alt+s");
+  await says("This page is of another project");
+  assert.equal(await readFile(join(second.root, "src", "other.npk"), "utf8"), "mod:other;\n");
+  assert.match(await text(), /of the first/);
+  await daemon.stop();
+  daemon = await serve(work, port);
+  await page.evaluate((link) => void location.assign(link), daemon.link);
+  await says("Connected to nitpickd");
+  await keys.press("Control+Alt+s");
+  await says("Saved 1 file");
+  assert.match(await disk("other.npk"), /of the first/);
+  // With nothing unsaved the page goes over to it.
+  await daemon.stop();
+  daemon = await serve(second, port);
+  await page.evaluate((link) => void location.assign(link), daemon.link);
+  await waitForText("mod:elsewhere");
+  assert.deepEqual(
+    await file.locator("option").allInnerTexts(),
+    ["src/elsewhere.npk", "src/other.npk"],
+  );
+
   assert.deepEqual(errors, []);
   console.log("Editing checks passed");
 } catch (error) {
@@ -424,4 +487,5 @@ try {
   await browser?.close();
   await daemon?.stop();
   await work.remove();
+  await second.remove();
 }

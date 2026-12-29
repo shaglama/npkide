@@ -15,6 +15,10 @@ export interface Document {
   sha256: string;
   /** Another program wrote the file while it had unsaved changes here. */
   overtaken: boolean;
+  /** What was known of the file before it disappeared from the disk. It can
+   *  come back: `git switch` and many programs delete a file and write it
+   *  again. */
+  away: { readonly sha256: string; readonly savedVersion: number } | null;
 }
 
 export interface OnDisk {
@@ -156,6 +160,7 @@ export class Documents {
       savedVersion: sha256 === null ? -1 : model.getAlternativeVersionId(),
       sha256: sha256 ?? "",
       overtaken: false,
+      away: null,
     };
     model.onDidChangeContent(() => {
       if (!this.replacing) this.edited(doc);
@@ -176,10 +181,30 @@ export class Documents {
     } finally {
       this.replacing = false;
     }
-    doc.savedVersion = model.getAlternativeVersionId();
-    doc.sha256 = disk.sha256;
-    doc.overtaken = false;
+    this.saved(doc, disk.sha256, model.getAlternativeVersionId());
     if (different) this.edited(doc);
+  }
+
+  /** The text of this version of the model is the one on disk. */
+  saved(doc: Document, sha256: string, version: number): void {
+    doc.savedVersion = version;
+    doc.sha256 = sha256;
+    doc.overtaken = false;
+    doc.away = null;
+  }
+
+  /** The file is not on disk any more. Its text exists only here, as that of
+   *  a new file does. */
+  lost(doc: Document): void {
+    const { sha256, savedVersion } = doc;
+    this.saved(doc, "", -1);
+    doc.away = { sha256, savedVersion };
+  }
+
+  /** The file is on disk again. What was unsaved in it before, or was typed
+   *  since, is so still, and nothing else. */
+  found(doc: Document): void {
+    if (doc.away) this.saved(doc, doc.away.sha256, doc.away.savedVersion);
   }
 
   /** The file has another name from now on. */

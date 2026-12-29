@@ -94,6 +94,36 @@ describe("Documents", () => {
     open.closeAll();
   });
 
+  it("is as before when a file was away for a moment", () => {
+    const open = new documents.Documents(() => {});
+    const clean = open.add("clean.npk", "mod:clean;\n", "1");
+    const before = open.add("before.npk", "mod:before;\n", "2");
+    const later = open.add("later.npk", "mod:later;\n", "3");
+    type(before, "// typed\n");
+    for (const doc of [clean, before, later]) open.lost(doc);
+    // The text is nowhere else now.
+    for (const doc of [clean, before, later]) {
+      expect(documents.changed(doc)).toBe(true);
+      expect(doc.sha256).toBe("");
+    }
+    type(later, "// typed\n");
+    for (const doc of [clean, before, later]) open.found(doc);
+    expect(documents.changed(clean)).toBe(false);
+    expect(documents.changed(before)).toBe(true);
+    expect(documents.changed(later)).toBe(true);
+    expect([clean, before, later].map((d) => d.sha256)).toEqual(["1", "2", "3"]);
+    expect(clean.away).toBeNull();
+    // One that was never away stays as it is.
+    open.found(clean);
+    expect(clean.sha256).toBe("1");
+    // Another text on disk ends it as well.
+    open.lost(clean);
+    open.replace(clean, { content: "mod:clean;\n// new\n", sha256: "4" });
+    expect(clean.away).toBeNull();
+    expect(documents.changed(clean)).toBe(false);
+    open.closeAll();
+  });
+
   it("takes over other line endings", () => {
     const open = new documents.Documents(() => {});
     const doc = open.add("a.npk", "a\nb\n", "1");

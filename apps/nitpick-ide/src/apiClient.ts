@@ -69,6 +69,11 @@ export async function needsWorkbenchLink(): Promise<boolean> {
   }
 }
 
+/** The project this page is of, as its daemon names it. It goes with every
+ *  request once it is known: the daemon can stop and that of another project
+ *  take its address, and that one then refuses what is meant for the first. */
+let workspace: string | null = null;
+
 /** `fetch` with the workbench token and a deadline, so one hung request
  *  cannot wedge the toolbar until the next keystroke. */
 export async function apiFetch(
@@ -78,6 +83,7 @@ export async function apiFetch(
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("x-nitpick-ui-token", uiToken());
+  if (workspace !== null) headers.set("x-nitpick-workspace", workspace);
   return fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) });
 }
 
@@ -197,6 +203,7 @@ export async function fetchDoctor(): Promise<Record<string, DoctorEntry> | null>
 
 export interface FileList {
   readonly workspaceRoot: string;
+  readonly workspace: string;
   readonly files: string[];
   /** The project has more files than the daemon lists. */
   readonly truncated?: boolean;
@@ -204,10 +211,11 @@ export interface FileList {
   readonly onDisk?: Readonly<Record<string, string | null>>;
 }
 
-/** The project's files, and what became of the ones being watched. */
+/** The project's files, and what became of the ones being watched. Or the
+ *  other project, by its folder, that is served at this address now. */
 export async function fetchFiles(
   watch: readonly string[] = [],
-): Promise<FileList | "refused" | "unreachable"> {
+): Promise<FileList | { readonly otherProject: string } | "refused" | "unreachable"> {
   try {
     const res = await apiFetch("/api/workbench/files", {
       method: "POST",
@@ -215,7 +223,12 @@ export async function fetchFiles(
       body: JSON.stringify({ watch }),
     });
     if (res.status === 401) return "refused";
-    return res.ok ? ((await res.json()) as FileList) : "unreachable";
+    if (res.status === 412)
+      return { otherProject: ((await res.json()) as FileList).workspaceRoot };
+    if (!res.ok) return "unreachable";
+    const list = (await res.json()) as FileList;
+    workspace ??= list.workspace;
+    return list;
   } catch {
     return "unreachable";
   }

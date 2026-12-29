@@ -184,8 +184,8 @@ fn write_private(path: &Path, data: &str) -> ProtoResult<()> {
 }
 
 /// The eight hex digits that name a workspace's files in the runtime
-/// directory, from the workspace's canonical path.
-fn workspace_tag(workspace_root: &Path) -> String {
+/// directory, and the workspace to its page, from its canonical path.
+pub(crate) fn workspace_tag(workspace_root: &Path) -> String {
     let mut hash = Sha256::new();
     hash.update(workspace_root.display().to_string().as_bytes());
     hex::encode(hash.finalize())[..8].to_owned()

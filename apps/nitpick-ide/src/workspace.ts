@@ -15,8 +15,8 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [drafts, setDrafts] = useState<string[]>([]);
   const [online, setOnline] = useState(false);
-  // Null until the daemon has answered or failed to.
-  const reached = useRef<boolean | null>(null);
+  // What came of the last question to the daemon; null before the first.
+  const contact = useRef<"reached" | "refused" | "unreachable" | "elsewhere" | null>(null);
   const [saving, setSaving] = useState(false);
   const [dialog, setDialog] = useState<"new" | "copy" | null>(null);
   // For what a document says of itself: where its file is, who wrote it last.
@@ -154,9 +154,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         ].sort());
         invalidate();
       }
-      doc.savedVersion = version;
-      doc.sha256 = result.sha256;
-      doc.overtaken = false;
+      documents.saved(doc, result.sha256, version);
       updateDrafts();
       return true;
     },
@@ -229,16 +227,18 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   );
 
   /** Another program changed a file that is open here: agents and compilers
-   *  write to the same folder. */
+   *  write to the same folder. `onDisk` is the hash it has now. */
   const follow = useCallback(
     async (doc: Document, onDisk: string | null) => {
+      const wasAway = doc.away !== null;
+      documents.found(doc);
       if (onDisk === null) {
-        // Its text exists only here now, as that of a new file does.
-        doc.sha256 = "";
-        doc.savedVersion = -1;
-        doc.overtaken = false;
-        updateDrafts();
+        documents.lost(doc);
         status(`${doc.path} was deleted on disk. Save writes it again.`);
+      } else if (onDisk === doc.sha256) {
+        // It is there again, or the other program took its change back.
+        doc.overtaken = false;
+        if (wasAway) status(`${doc.path} is back on disk.`);
       } else if (!changed(doc)) {
         const same = doc.sha256;
         if ((await load(doc.path)) && doc.sha256 !== same)
@@ -247,9 +247,10 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         doc.overtaken = true;
         status(`${doc.path} changed on disk. Your edits are kept; saving asks first.`);
       }
+      updateDrafts();
       redraw();
     },
-    [load, status, updateDrafts],
+    [documents, load, status, updateDrafts],
   );
 
   /** Reads the file list again, and what became of the open files. Returns
@@ -257,24 +258,35 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   const refreshFiles = useCallback(async (): Promise<boolean> => {
     const shown = current.current;
     const watched = [...new Set([...(shown ? [shown] : []), ...documents.drafts()])];
-    const before = new Map(watched.filter((d) => d.sha256).map((doc) => [doc, doc.sha256]));
+    const before = new Map(
+      watched.filter((d) => d.sha256 || d.away).map((doc) => [doc, doc.sha256]),
+    );
     const result = await fetchFiles([...before.keys()].map((doc) => doc.path));
-    const was = reached.current;
-    const answered = typeof result !== "string";
-    reached.current = answered;
-    setOnline(answered);
-    if (!answered) {
-      if (was !== false)
+    const was = contact.current;
+    if (typeof result === "string" || "otherProject" in result) {
+      const now = typeof result === "string" ? result : "elsewhere";
+      contact.current = now;
+      setOnline(false);
+      if (typeof result !== "string" && !documents.drafts().length) {
+        // Nothing here is lost with it: the page becomes the other project's.
+        window.location.reload();
+      } else if (now !== was) {
         status(
-          result === "refused"
-            ? "nitpickd was started again. Open its new address in this tab; unsaved changes stay."
-            : was
-              ? "Lost contact with nitpickd. Trying again…"
-              : "Cannot connect to nitpickd. Trying again…",
+          typeof result !== "string"
+            ? `This address now serves another project, ${result.otherProject}. ` +
+                "Your unsaved changes stay here until nitpickd serves theirs again."
+            : result === "refused"
+              ? "nitpickd was started again. Open its new address in this tab; unsaved changes stay."
+              : was
+                ? "Lost contact with nitpickd. Trying again…"
+                : "Cannot connect to nitpickd. Trying again…",
         );
+      }
       return false;
     }
-    if (was === false) status("Connected to nitpickd");
+    contact.current = "reached";
+    setOnline(true);
+    if (was && was !== "reached") status("Connected to nitpickd");
     setWorkspaceRoot(result.workspaceRoot);
     setFilesTruncated(result.truncated === true);
     setFiles((previous) => {
@@ -296,12 +308,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       // Saved, loaded or closed since the question was asked: it is settled.
       const settled = savePending.current || doc.sha256 !== sha256 || documents.get(doc.path) !== doc;
       if (settled || now === undefined) continue;
-      if (now !== sha256) await follow(doc, now);
-      else if (doc.overtaken) {
-        // The other program took its change back.
-        doc.overtaken = false;
-        redraw();
-      }
+      if (doc.overtaken || now !== (doc.away ? null : sha256)) await follow(doc, now);
     }
     return true;
   }, [documents, follow, open, status]);
