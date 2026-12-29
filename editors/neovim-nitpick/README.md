@@ -58,6 +58,6 @@ vim.api.nvim_create_autocmd("BufWritePre", {
 | `:NitpickFormat` | Format the current buffer asynchronously using `npkfmt`. |
 | `:NitpickRestart` | Stop and re-attach `nitpickd` on open Nitpick buffers. |
 
-Standard Neovim LSP actions are provided by `nitpickd --lsp`: `vim.lsp.buf.definition`, `references`, `document_highlight`, `rename`, `hover`, `signature_help`, `code_action`, `document_symbol` and `workspace_symbol`, completion, semantic tokens, and folding.
+Standard Neovim LSP actions are provided by `nitpickd --lsp`: `vim.lsp.buf.definition`, `references`, `document_highlight`, `rename`, `hover`, `signature_help`, `code_action`, `document_symbol` and `workspace_symbol`, completion, semantic tokens, and folding. With `npkc` available and `compiler_diagnostics = true`, the server compiles on open, on save, and after a pause while typing (`toolchain.shadow_debounce_ms`, default 350 ms; `0` checks only on open and save).
 
 Names are followed through imports, scopes and types. A rename covers every file of the project. It is tried out first, and refused with the reason when a name would then mean something else somewhere. Completion of a name from another file adds the `use` line it needs.

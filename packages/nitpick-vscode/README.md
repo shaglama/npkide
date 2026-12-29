@@ -27,9 +27,9 @@ Names are followed through imports, scopes and types, as the compiler does. All 
 
 ## Compiler diagnostics and inspection commands
 
-With `npkc` available, the language server runs the compiler when you open or save a Nitpick file, including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. They go when you edit such a file, and when you save it, the open programs that import it and had problems are compiled again. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
+With `npkc` available, the language server runs the compiler when you open a Nitpick file, when you save it, and after a pause while you type (`toolchain.shadow_debounce_ms` in `.nitpick/ide.toml` or user settings, default 350 ms; set `0` to check only on open and save), including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. They go when you edit such a file, and when you save it, the open programs that import it and had problems are compiled again. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
 
-The compiler reads the current workspace profile and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and save the source again to check a new setting. Lexical diagnostics update as you type.
+The compiler reads the current workspace profile, `[toolchain].shadow_debounce_ms`, and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and edit or save the source again to check a new setting. Lexical diagnostics update immediately as you type.
 
 Available commands (when editing a `.npk` file). The reports open in the Nitpick output channel, with the places in the code as links:
 

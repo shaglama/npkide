@@ -135,6 +135,153 @@ pub struct Published {
     /// The last finished compiler bundle per entry file, for requests that
     /// need more than diagnostics (failsafe reachability names its arms).
     bundles: BTreeMap<String, NpkcAnalysisBundle>,
+    /// How long the last compiler run for each entry file took, for adaptive
+    /// debounce and skipping live checks on slow programs.
+    last_duration: BTreeMap<String, Duration>,
+}
+
+/// A program whose compile takes longer than this is checked on open and save
+/// only, not while typing.
+const LONG_COMPILE: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct PendingDebounce {
+    due: Instant,
+    root: PathBuf,
+    out: ClientSink,
+}
+
+#[derive(Debug, Default)]
+struct DebounceQueue {
+    closing: bool,
+    started: bool,
+    pending: BTreeMap<String, PendingDebounce>,
+}
+
+#[derive(Debug, Default)]
+struct Debouncer {
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    queue: Mutex<DebounceQueue>,
+    cv: Condvar,
+}
+
+impl Debouncer {
+    fn schedule(
+        self: &Arc<Self>,
+        shared: &SharedWorkspace,
+        out: &ClientSink,
+        root: &Path,
+        uri: &str,
+        delay: Duration,
+    ) {
+        let mut handle_slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.closing {
+            return;
+        }
+        q.pending.insert(
+            uri.to_owned(),
+            PendingDebounce {
+                due: Instant::now() + delay,
+                root: root.to_path_buf(),
+                out: out.clone(),
+            },
+        );
+        let start = !q.started;
+        if start {
+            q.started = true;
+        }
+        self.cv.notify_one();
+        drop(q);
+        if start {
+            let worker = shared.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("npkc-debounce".to_owned())
+                .spawn(move || debouncer_loop(worker))
+            {
+                *handle_slot = Some(handle);
+            } else {
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                q.started = false;
+            }
+        }
+    }
+
+    fn cancel(&self, uri: &str) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.pending.remove(uri).is_some() {
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let handle = {
+            let mut handle_slot = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.closing = true;
+            q.pending.clear();
+            self.cv.notify_one();
+            drop(q);
+            handle_slot.take()
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn debouncer_loop(shared: SharedWorkspace) {
+    loop {
+        let ready = {
+            let mut q = shared
+                .debounce
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if q.closing {
+                    return;
+                }
+                let now = Instant::now();
+                let next = q.pending.values().map(|p| p.due).min();
+                match next {
+                    None => {
+                        q = shared
+                            .debounce
+                            .cv
+                            .wait(q)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    Some(due) if due > now => {
+                        let (guard, _) = shared
+                            .debounce
+                            .cv
+                            .wait_timeout(q, due - now)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        q = guard;
+                    }
+                    Some(_) => {
+                        let due_uris: Vec<String> = q
+                            .pending
+                            .iter()
+                            .filter(|(_, p)| p.due <= now)
+                            .map(|(u, _)| u.clone())
+                            .collect();
+                        let mut jobs = Vec::with_capacity(due_uris.len());
+                        for uri in due_uris {
+                            if let Some(job) = q.pending.remove(&uri) {
+                                jobs.push((uri, job));
+                            }
+                        }
+                        break jobs;
+                    }
+                }
+            }
+        };
+        for (uri, job) in ready {
+            shared.compile_in_background(&job.out, &job.root, &uri);
+        }
+    }
 }
 
 /// Bounds concurrent background `npkc` processes across distinct files so
@@ -184,6 +331,7 @@ impl Drop for CompilePermit {
 pub struct SharedWorkspace {
     state: Arc<Mutex<Published>>,
     permits: Arc<CompilePermitPool>,
+    debounce: Arc<Debouncer>,
     /// The unsaved text each compiler run was handed, in order (tests only).
     #[cfg(test)]
     compiled: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
@@ -194,6 +342,7 @@ impl Default for SharedWorkspace {
         Self {
             state: Arc::new(Mutex::new(Published::default())),
             permits: Arc::new(CompilePermitPool::new(2)),
+            debounce: Arc::new(Debouncer::default()),
             #[cfg(test)]
             compiled: Arc::default(),
         }
@@ -415,18 +564,25 @@ impl SharedWorkspace {
         } else {
             state.texts.remove(uri);
             state.versions.remove(uri);
+            state.last_duration.remove(uri);
             // A save made while a run was in flight asked for one more run.
             // Nobody is waiting for it once the document is closed, and its
             // report would be published for a file that is not open.
             state.run_again.remove(uri);
         }
+        let closed = text.is_none();
         for other in stale.keys().filter(|o| o.as_str() != uri) {
             publish(&state, out, other)?;
         }
         if let Some(v) = version {
             state.versions.insert(uri.to_owned(), v);
         }
-        publish(&state, out, uri)
+        let published = publish(&state, out, uri);
+        drop(state);
+        if closed {
+            self.debounce.cancel(uri);
+        }
+        published
     }
 
     /// The open files in which, or in what they import, the compiler found
@@ -440,11 +596,47 @@ impl SharedWorkspace {
             .collect()
     }
 
+    /// Schedules a background compile of `uri` after `shadow_debounce_ms`
+    /// (or longer when the previous run took longer), unless live checking is
+    /// disabled (`0`) or the file takes longer than [`LONG_COMPILE`].
+    pub fn schedule_after_change(&self, out: &ClientSink, root: &Path, uri: &str) {
+        if discover_npkc(None).is_none() {
+            return;
+        }
+        if file_uri_to_path(uri)
+            .and_then(|p| rel_path(root, &p))
+            .is_none()
+        {
+            return;
+        }
+        let Ok(cfg) = super::workspace_config(root) else {
+            return;
+        };
+        let pause = cfg.toolchain.shadow_debounce_ms;
+        if pause == 0 {
+            self.debounce.cancel(uri);
+            return;
+        }
+        let took = self
+            .lock()
+            .last_duration
+            .get(uri)
+            .copied()
+            .unwrap_or_default();
+        if took > LONG_COMPILE {
+            self.debounce.cancel(uri);
+            return;
+        }
+        let wait = Duration::from_millis(u64::from(pause)).max(took);
+        self.debounce.schedule(self, out, root, uri, wait);
+    }
+
     /// Compiles `uri` as the entry file in a private copy of the workspace, on
     /// its own thread, and publishes what the compiler says when it is done.
     /// Unsaved text of every open document, as it is when the run gets its
     /// turn, is used in place of what is on disk.
     pub fn compile_in_background(&self, out: &ClientSink, root: &Path, uri: &str) {
+        self.debounce.cancel(uri);
         let Some(entry_rel) = file_uri_to_path(uri).and_then(|p| rel_path(root, &p)) else {
             return;
         };
@@ -483,6 +675,7 @@ impl SharedWorkspace {
             state.run_again.clear();
             state.running.values().for_each(StopFlag::stop);
         }
+        self.debounce.close();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !self.lock().running.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -535,6 +728,7 @@ impl RunGuard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(unsaved.clone());
+        let started = Instant::now();
         let outcome = super::workspace_config(&root).and_then(|cfg| {
             let snapshot = ShadowWorkspaceSnapshot {
                 workspace_root: root.display().to_string(),
@@ -546,7 +740,14 @@ impl RunGuard {
                 .map(|(bundle, _)| bundle)
                 .map_err(|e| e.to_string())
         });
+        let elapsed = started.elapsed();
         let mut state = shared.lock();
+        if stop.is_stopped() {
+            let before = state.last_duration.get(&uri).copied().unwrap_or_default();
+            state.last_duration.insert(uri.clone(), before.max(elapsed));
+        } else {
+            state.last_duration.insert(uri.clone(), elapsed);
+        }
         self.ended = true;
         if state.finish_run(&uri) {
             // Saved again meanwhile: this result is about older text.
@@ -937,5 +1138,162 @@ mod tests {
         // Another file of the same name is not the entry file.
         assert_eq!(file("main.npk"), Some(PathBuf::from("/ws/main.npk")));
         assert_eq!(file("/opt/x.npk"), Some(PathBuf::from("/opt/x.npk")));
+    }
+
+    #[test]
+    fn typing_checks_after_pause_and_respects_zero_and_long_compile(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir_all(root.join(".nitpick"))?;
+        std::fs::write(
+            root.join(".nitpick/ide.toml"),
+            "[toolchain]\nshadow_debounce_ms = 60\n",
+        )?;
+        let main = root.join("main.npk");
+        let clean = "mod:main;\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit 0i32;\n};\n\nfunc:failsafe = int32(Error:e) {\n    exit 99i32;\n};\n";
+        std::fs::write(&main, clean)?;
+        let uri = path_to_file_uri(&main);
+
+        let workspace = SharedWorkspace::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let client = ClientSink::new(move |msg| sender.send(msg).map_err(|e| e.to_string()));
+
+        // Two rapid unsaved edits coalesce into a single debounced compile of
+        // the latest text, reporting the compiler diagnostic without a save.
+        let broken_first = clean.replace("exit 0i32;", "int32:a = missing_one;\n    exit a;");
+        let broken_second = clean.replace("exit 0i32;", "int32:a = missing_two;\n    exit a;");
+        workspace.document_changed(&client, &uri, Some(&broken_first), Some(json!(1)))?;
+        workspace.schedule_after_change(&client, &root, &uri);
+        workspace.document_changed(&client, &uri, Some(&broken_second), Some(json!(2)))?;
+        workspace.schedule_after_change(&client, &root, &uri);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut saw_second = false;
+        while Instant::now() < deadline && !saw_second {
+            if let Ok(Message::Notification(notif)) =
+                receiver.recv_timeout(Duration::from_millis(50))
+            {
+                let diags = notif.params["diagnostics"].as_array().into_iter().flatten();
+                if diags.into_iter().any(|d| {
+                    d["source"] == "npkc"
+                        && d["message"]
+                            .as_str()
+                            .is_some_and(|m| m.contains("missing_two"))
+                }) {
+                    saw_second = true;
+                }
+            }
+        }
+        assert!(saw_second, "debounced edit never produced npkc diagnostic");
+        assert_eq!(
+            workspace
+                .compiled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "rapid edits should coalesce into one compile"
+        );
+
+        // `shadow_debounce_ms = 0` disables checking while typing.
+        std::fs::write(
+            root.join(".nitpick/ide.toml"),
+            "[toolchain]\nshadow_debounce_ms = 0\n",
+        )?;
+        workspace.document_changed(&client, &uri, Some(clean), Some(json!(3)))?;
+        workspace.schedule_after_change(&client, &root, &uri);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            workspace
+                .debounce
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .is_empty(),
+            "zero debounce should not schedule live checks"
+        );
+
+        // A file that took longer than LONG_COMPILE waits for save.
+        std::fs::write(
+            root.join(".nitpick/ide.toml"),
+            "[toolchain]\nshadow_debounce_ms = 60\n",
+        )?;
+        workspace
+            .lock()
+            .last_duration
+            .insert(uri.clone(), LONG_COMPILE + Duration::from_secs(1));
+        workspace.document_changed(&client, &uri, Some(clean), Some(json!(4)))?;
+        workspace.schedule_after_change(&client, &root, &uri);
+        assert!(
+            workspace
+                .debounce
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .is_empty(),
+            "slow programs should not schedule live checks"
+        );
+
+        workspace.close();
+        Ok(())
+    }
+
+    #[test]
+    fn closing_document_or_server_cancels_pending_debounce() -> Result<(), String> {
+        let workspace = SharedWorkspace::default();
+        let client = ClientSink::new(|_| Ok(()));
+        let uri = "file:///ws/main.npk";
+        workspace.document_changed(&client, uri, Some("mod:main;"), Some(json!(1)))?;
+        workspace.debounce.schedule(
+            &workspace,
+            &client,
+            Path::new("/ws"),
+            uri,
+            Duration::from_secs(5),
+        );
+        assert!(workspace
+            .debounce
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .contains_key(uri));
+        workspace.document_changed(&client, uri, None, None)?;
+        assert!(workspace
+            .debounce
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .is_empty());
+
+        workspace.debounce.schedule(
+            &workspace,
+            &client,
+            Path::new("/ws"),
+            uri,
+            Duration::from_secs(5),
+        );
+        let started = Instant::now();
+        workspace.close();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "closing should stop the debouncer promptly"
+        );
+        assert!(workspace
+            .debounce
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .is_empty());
+        Ok(())
     }
 }

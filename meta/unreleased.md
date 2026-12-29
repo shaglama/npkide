@@ -5,12 +5,14 @@ A round of improvements after 0.1.1. Anvil now knows what a name in your program
 Who did the work:
 
 - **Claude Opus 5.6 (Anthropic)**: the review, the changes, their tests and this note.
+- **Gemini 4 Neon (Google)**: finishing checking while typing and verification triggers (in Anvil and `nitpickd --lsp`), fixing background-buffer catch-up and quick-reconnect recovery, and their tests and docs.
 
 ## Read this before you update
 
 - **An unknown table in a settings file is an error.** `[mcp]` with `enabled = false` was read as nothing at all, and the MCP server stayed on. A name at the top of `.nitpick/ide.toml` or of your own `config.toml` that is none of `profile`, `toolchain`, `formatter`, `verify` and `mcp_server` now stops `nitpickd` and `npkfmt`, as an unknown key inside those tables already did. The message names the file.
 - **`npkfmt` leaves a flat chain of `} else { if (...) {` flat.** It used to indent each further step. Chains that 0.1.1 indented that way are flattened again.
 - **Saving a file in Anvil formats it.** `formatter.format_on_save` was read and did nothing; it is on unless your settings say otherwise. A file that was laid out in another way when you opened it keeps its layout until you press **Format**, so a small change to it stays a small change.
+- **Programs are checked while you type and verified when you save.** `toolchain.shadow_debounce_ms` (default 350 ms; `0` turns live checks off) and `verify.trigger` (default `"on_save"`; also `"on_type"` and `"manual"`) now take effect. Programs that take more than 10 seconds to compile wait for a save. Both can be changed in **Settings**.
 - **The results of MCP tools are always objects.** A search with `nitpick.docs.lookup` returns its matches in `results`, and the `diagnostics` pane its list in `diagnostics`; both were bare lists. An error code that the reference has no section about gives `"found": false` instead of an unrelated section.
 - **The language server's colour modifiers have new names**: `wildMemory`, `fixedBinding`, `limitGuarded`, `neverFails` and `trappingSite`. They began with `nitpick.`, and VS Code ignores a modifier with a dot in its name.
 - **The Tree-sitter grammar was written anew.** Queries of your own need its new node names.
@@ -27,6 +29,7 @@ Who did the work:
 ## Workbench
 
 - **Anvil's own editor has all of the above**, for your unsaved drafts too: suggestions, signatures, go to definition and back, every use of a name in the new **Find** pane, a search for files and declarations by a part of their name, and rename as one undo step in each file. Names are coloured by what they are.
+- **Live checks and verification triggers.** Anvil checks the open `.npk` file on open and after `toolchain.shadow_debounce_ms` while typing (without stealing focus or switching panes), tracks diagnostic positions through edits until newer results arrive, watches imported files on disk for external changes, and runs Z3 automatically according to `verify.trigger` (`on_save`, `on_type`, or `manual`). Editing, cancelling, or closing the page stops in-flight Z3 jobs, and `nitpickd` reaps abandoned proof jobs if no client polls them.
 - **Unsaved changes are there again when the page is.** Closing it asked whether to give them up, and a crash of the browser did not even ask. They are stored as you type, in your own state folder and never in the project, and come back as changes that undo can take back, also when the file has changed or is gone by then. Two windows do not write over each other's, and what could not be stored is counted in the status line.
 - **Files that another program changes are noticed.** A tab without edits takes the new text over; one with edits says **changed on disk** and offers both ways out. A save that would write over such a change asks first. A file that is away for a moment, as during a change of branch, is as before when it is back.
 - **A restart of `nitpickd` no longer costs you the open tab.** Start it on the same port, open its new address in the tab, and go on with your drafts. A page also keeps to its project: one that was left open used to go on with the files of whichever project was served next at its address.
@@ -85,11 +88,13 @@ Who did the work:
 
 ## Settings
 
+- **Settings** now lets you configure **Format on save**, **Check while typing** (`toolchain.shadow_debounce_ms`, `0` or `50`–`5000` ms), and **Verify with Z3** (`verify.trigger`).
 - Saving a width over `formatter = { indent_spaces = 2 }` deleted `indent_spaces`. A saved setting now joins its table however that is written.
 - The **Settings** pane shows what is wrong with a file it cannot read.
 
 ## VS Code and Neovim
 
+- **Live compiler diagnostics while typing.** `nitpickd --lsp` now respects `toolchain.shadow_debounce_ms` (default 350 ms; `0` for open and save only), compiling unsaved edits after a pause and skipping live runs for files that take over 10 seconds.
 - **The inspection commands show what the server says.** They read fields it never sends, so a program with nine reachable errors had "Reachable errors (0)", and borrows and rules came out empty.
 - **Errors in an imported file no longer outlive the text they are about.** They stayed, on lines that had moved, until the program that imports it was saved. They go now when you edit the file, and when you save it, the open programs that import it and had problems are compiled again.
 - A rename or a quick fix says which version of each text it is for, so an editor does not apply it to a text that you have typed in since.
