@@ -5,7 +5,7 @@ A round of improvements after 0.1.1. Anvil now knows what a name in your program
 Who did the work:
 
 - **Claude Opus 5.6 (Anthropic)**: the review, the changes, their tests and this note.
-- **Gemini 4 Neon (Google)**: finishing checking while typing and verification triggers (in Anvil and `nitpickd --lsp`), fixing background-buffer catch-up and quick-reconnect recovery, and their tests and docs.
+- **Gemini 4 Neon (Google)**: finishing checking while typing and verification triggers (in Anvil and `nitpickd --lsp`), fixing background-buffer catch-up and quick-reconnect recovery, building the File Explorer pane with Nitpick import-aware file/folder moves, and their tests and docs.
 
 ## Read this before you update
 
@@ -28,6 +28,7 @@ Who did the work:
 
 ## Workbench
 
+- **File explorer.** A collapsible **Files** tree on the left lists all regular workspace files and empty folders, with path filtering, unsaved dots, rolled-up diagnostic counts, keyboard navigation (`Arrow*`, `Enter`, `F2`, `Delete`), drag-and-drop moves, and create/rename/move/delete actions (guarded by the workbench token and never exposed to MCP clients). Renaming or moving a `.npk` file or folder updates `mod:` headers and `use`/`mod:` import paths across clean files on disk and open unsaved drafts alike. Binary files and files larger than 4 MiB refuse safely with a clear status message.
 - **Anvil's own editor has all of the above**, for your unsaved drafts too: suggestions, signatures, go to definition and back, every use of a name in the new **Find** pane, a search for files and declarations by a part of their name, and rename as one undo step in each file. Names are coloured by what they are.
 - **Live checks and verification triggers.** Anvil checks the open `.npk` file on open and after `toolchain.shadow_debounce_ms` while typing (without stealing focus or switching panes), tracks diagnostic positions through edits until newer results arrive, watches imported files on disk for external changes, and runs Z3 automatically according to `verify.trigger` (`on_save`, `on_type`, or `manual`). Editing, cancelling, or closing the page stops in-flight Z3 jobs, and `nitpickd` reaps abandoned proof jobs if no client polls them.
 - **Unsaved changes are there again when the page is.** Closing it asked whether to give them up, and a crash of the browser did not even ask. They are stored as you type, in your own state folder and never in the project, and come back as changes that undo can take back, also when the file has changed or is gone by then. Two windows do not write over each other's, and what could not be stored is counted in the status line.

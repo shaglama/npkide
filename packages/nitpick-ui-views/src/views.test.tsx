@@ -23,6 +23,7 @@ import {
   DebugTrapPane,
   DiffOptLocksPane,
   FailsafePane,
+  FileExplorerPane,
   FindPane,
   InvertedChatDock,
   LimitStudioPane,
@@ -32,10 +33,31 @@ import {
 } from "./index.js";
 
 describe("@nitpick/ui-views SSR smoke suite", () => {
-  it("renders all 9 Nitpick IDE panels cleanly", () => {
+  it("renders all 10 Nitpick IDE panels cleanly", () => {
     expect(renderToStaticMarkup(<FailsafePane data={MOCK_FAILSAFE_PATHS} />)).toContain(
       "REACH-002",
     );
+    const explorerHtml = renderToStaticMarkup(
+      <FileExplorerPane
+        workspaceName="demo"
+        files={["src/main.npk", "README.md"]}
+        dirs={["src", "empty"]}
+        drafts={["src/main.npk"]}
+        activePath="src/main.npk"
+        diagnostics={{ "src/main.npk": { errors: 1, warnings: 0 } }}
+        onOpen={() => undefined}
+        onNewFile={() => undefined}
+        onNewFolder={() => undefined}
+        onRename={() => undefined}
+        onDelete={() => undefined}
+        onMove={() => undefined}
+      />,
+    );
+    expect(explorerHtml).toContain("src");
+    expect(explorerHtml).toContain("README.md");
+    expect(explorerHtml).toContain("empty");
+    expect(explorerHtml).toContain("npk-tree-dirty");
+    expect(explorerHtml).toContain("npk-text-err");
     expect(renderToStaticMarkup(<BorrowSwimlanePane data={MOCK_BORROW_RANGES} />)).toContain("$$m");
     expect(renderToStaticMarkup(<LimitStudioPane data={MOCK_LIMIT_INFERENCE} />)).toContain(
       "VACANT-ZERO",

@@ -142,6 +142,54 @@ export class DraftKeeper {
     void this.settle(doc, mine);
   }
 
+  /** The file moved to `toPath`. When `movedInStore` is true, the daemon
+   *  already moved any stored draft row along with the file on disk; when
+   *  false (a scratch draft renamed locally), any old stored row is dropped
+   *  and the draft will be stored under `toPath`. */
+  moved(doc: Document, toPath: string, movedInStore: boolean): void {
+    const mine = this.all.get(doc);
+    if (!mine) return;
+    const oldPath = mine.path;
+    const oldSha = mine.sha256;
+    if (mine.why !== null) {
+      mine.why = null;
+      this.troubled(oldPath, null);
+    }
+    mine.saving = false;
+    if (movedInStore) {
+      mine.path = toPath;
+      if (oldSha) {
+        this.news?.postMessage({ relPath: oldPath, sha256: "" });
+        this.news?.postMessage({ relPath: toPath, sha256: oldSha });
+      }
+    } else {
+      if (oldSha) {
+        void this.store.drop({ relPath: oldPath, sha256: oldSha });
+        this.news?.postMessage({ relPath: oldPath, sha256: "" });
+      }
+      mine.path = toPath;
+      mine.sha256 = "";
+      mine.state = NONE;
+      mine.failed = null;
+    }
+    this.look(doc);
+  }
+
+  /** The file and any stored draft for it were already removed by the daemon. */
+  discardedOnServer(doc: Document): void {
+    const mine = this.all.get(doc);
+    if (!mine) return;
+    this.stop(mine);
+    this.trouble(mine, null);
+    const { path, sha256 } = mine;
+    mine.over = true;
+    mine.saving = false;
+    mine.sha256 = "";
+    mine.state = NONE;
+    this.all.delete(doc);
+    if (sha256) this.news?.postMessage({ relPath: path, sha256: "" });
+  }
+
   /** Another window says what is stored of a file now. If that is not this
    *  page's text any more, it is stored again. */
   heard({ relPath, sha256 }: StoredDraft): void {

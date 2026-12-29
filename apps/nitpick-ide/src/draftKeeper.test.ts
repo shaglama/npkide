@@ -385,6 +385,49 @@ describe("DraftKeeper", () => {
     ]);
   });
 
+  it("keeps its draft aligned across rename/move and server-side deletion", async () => {
+    const store = new Store();
+    const heard: { relPath: string; sha256: string }[] = [];
+    const { file, all, drafts } = page(store, { postMessage: (d) => void heard.push(d) });
+    type(file, "b");
+    await pass(500);
+    expect(store.kept.get("a.npk")?.content).toBe("ab");
+
+    // Daemon moves the file & its stored draft row from a.npk -> b.npk.
+    await drafts.pause(file);
+    const row = store.kept.get("a.npk")!;
+    store.kept.delete("a.npk");
+    store.kept.set("b.npk", { ...row, relPath: "b.npk" });
+    all.move(file, "b.npk");
+    drafts.moved(file, "b.npk", true);
+    type(file, "c");
+    await pass(500);
+    expect([...store.kept.keys()]).toEqual(["b.npk"]);
+    expect(store.kept.get("b.npk")?.content).toBe("abc");
+
+    // Scratch rename drops the old stored draft and writes under the new path.
+    const scratch = all.add("scratch.npk", "mod:scratch;\n", null);
+    drafts.watch(all.drafts());
+    await pass(500);
+    expect(store.kept.has("scratch.npk")).toBe(true);
+    await drafts.pause(scratch);
+    all.move(scratch, "renamed.npk");
+    drafts.moved(scratch, "renamed.npk", false);
+    await pass(500);
+    expect(store.kept.has("scratch.npk")).toBe(false);
+    expect(store.kept.get("renamed.npk")?.content).toBe("mod:scratch;\n");
+
+    // Server-side delete removes locally without firing an extra DELETE request.
+    const asksBefore = store.asked.length;
+    await drafts.pause(file);
+    store.kept.delete("b.npk");
+    drafts.discardedOnServer(file);
+    all.close(file);
+    await pass(5_000);
+    expect(store.asked.length).toBe(asksBefore);
+    expect(heard.at(-1)).toEqual({ relPath: "b.npk", sha256: "" });
+  });
+
   it("stops with the page", async () => {
     const store = new Store();
     const { file, all, drafts } = page(store);

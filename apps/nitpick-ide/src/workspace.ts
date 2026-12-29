@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
+  createFolder,
+  deletePath,
   dropDraft,
   fetchDrafts,
   fetchFile,
+  fetchFileResult,
   fetchFiles,
   keepDraft,
+  renamePath,
   saveFile,
   type StoredDraft,
 } from "./apiClient.js";
@@ -12,10 +16,22 @@ import { changed, Documents, type Document } from "./documents.js";
 import { DraftKeeper } from "./draftKeeper.js";
 import { layOut, savesAs } from "./formatting.js";
 import type { Change } from "./moves.js";
+import { textEdit } from "./nameFeatures.js";
 import type { Texts } from "./names.js";
 import { ensureNitpickMonacoRegistered, monaco } from "./nitpickMonaco.js";
 
 export { changed, type Document } from "./documents.js";
+
+export type WorkspaceDialog =
+  | { readonly kind: "new"; readonly inDir?: string }
+  | { readonly kind: "copy" }
+  | { readonly kind: "mkdir"; readonly inDir?: string }
+  | { readonly kind: "rename"; readonly path: string; readonly entryKind: "file" | "dir" };
+
+function parentDir(path: string): string {
+  const cut = path.lastIndexOf("/");
+  return cut >= 0 ? path.slice(0, cut) : "";
+}
 
 /** Who has to know what becomes of the files. */
 export interface Watcher {
@@ -40,14 +56,16 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
   const previousPath = useRef<string | null>(null);
   const [active, setActive] = useState<Document | null>(null);
   const [files, setFiles] = useState<string[]>([]);
+  const [dirs, setDirs] = useState<string[]>([]);
   const [filesTruncated, setFilesTruncated] = useState(false);
   const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [drafts, setDrafts] = useState<string[]>([]);
+  const [scratchPaths, setScratchPaths] = useState<string[]>([]);
   const [online, setOnline] = useState(false);
   // What came of the last question to the daemon; null before the first.
   const contact = useRef<"reached" | "refused" | "unreachable" | "elsewhere" | null>(null);
   const [saving, setSaving] = useState(false);
-  const [dialog, setDialog] = useState<"new" | "copy" | null>(null);
+  const [dialog, setDialog] = useState<WorkspaceDialog | null>(null);
   // For what a document says of itself: where its file is, who wrote it last.
   const [, redraw] = useReducer((n: number) => n + 1, 0);
   const loading = useRef(0);
@@ -92,9 +110,15 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
     const open = documents.drafts();
     keeper.watch(open);
     const paths = open.map((d) => d.path);
+    const scratches = open.filter((d) => !d.sha256 && !d.away).map((d) => d.path);
     // Typing in an already dirty document should not rerender every docked panel.
     setDrafts((prev) =>
       prev.length === paths.length && paths.every((path, i) => path === prev[i]) ? prev : paths,
+    );
+    setScratchPaths((prev) =>
+      prev.length === scratches.length && scratches.every((path, i) => path === prev[i])
+        ? prev
+        : scratches,
     );
   }, [documents, keeper]);
 
@@ -107,23 +131,31 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
 
   /** A file with the text it has now, without showing it: a draft as it is,
    *  or else what is on disk. */
-  const load = useCallback(
-    async (path: string): Promise<Document | null> => {
+  const loadWithError = useCallback(
+    async (path: string): Promise<{ readonly doc: Document } | { readonly error: string }> => {
       const known = documents.get(path);
-      if (known && changed(known)) return known;
-      const disk = await fetchFile(path);
-      if (!disk) return null;
+      if (known && changed(known)) return { doc: known };
+      const disk = await fetchFileResult(path);
+      if ("error" in disk) return disk;
       // Another request can have opened it meanwhile, or someone typed in it.
       const open = documents.get(path);
       if (!open) {
         ensureNitpickMonacoRegistered();
-        return documents.add(path, disk.content, disk.sha256, disk.formatted);
+        return { doc: documents.add(path, disk.content, disk.sha256, disk.formatted) };
       }
       if (!changed(open) && open.sha256 !== disk.sha256)
         documents.replace(open, disk, open !== current.current);
-      return open;
+      return { doc: open };
     },
     [documents],
+  );
+
+  const load = useCallback(
+    async (path: string): Promise<Document | null> => {
+      const res = await loadWithError(path);
+      return "doc" in res ? res.doc : null;
+    },
+    [loadWithError],
   );
 
   /** Shows a file. With `source` it is a new one, with `reload` the text on
@@ -146,26 +178,32 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         }
         if (reload && !window.confirm(`Discard unsaved changes to ${path}?`)) return;
       }
-      let doc: Document | null;
+      let doc: Document | null = null;
+      let loadError: string | null = null;
       if (source !== undefined) {
         ensureNitpickMonacoRegistered();
         doc = documents.add(path, source, null);
       } else if (reload && known) {
         const version = known.model.getVersionId();
-        const disk = await fetchFile(path);
+        const disk = await fetchFileResult(path);
         if (request !== loading.current) return;
-        if (disk && known.model.getVersionId() !== version) {
+        if ("error" in disk) {
+          loadError = disk.error;
+        } else if (known.model.getVersionId() !== version) {
           status("The document changed while loading. Kept your edits.");
           return;
+        } else {
+          documents.replace(known, disk);
+          doc = known;
         }
-        if (disk) documents.replace(known, disk);
-        doc = disk && known;
       } else {
-        doc = await load(path);
+        const res = await loadWithError(path);
         if (request !== loading.current) return;
+        if ("error" in res) loadError = res.error;
+        else doc = res.doc;
       }
       if (!doc) {
-        status(`Could not open ${path}. The current editor was left unchanged.`);
+        status(loadError ?? `Could not open ${path}. The current editor was left unchanged.`);
         return;
       }
       if (previous && previous !== doc && !previous.model.isDisposed())
@@ -179,7 +217,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
       updateDrafts();
       status(changed(doc) ? "Unsaved changes" : "Ready");
     },
-    [documents, load, status, updateDrafts, watcher],
+    [documents, loadWithError, status, updateDrafts, watcher],
   );
 
   /** Writes a document to disk, under its own name or another one, formatted
@@ -434,6 +472,12 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         ? previous
         : merged;
     });
+    setDirs((previous) => {
+      const next = result.dirs ?? [];
+      return previous.length === next.length && previous.every((dir, i) => dir === next[i])
+        ? previous
+        : next;
+    });
     if (restored) {
       const first =
         restored.docs[0]?.path ??
@@ -458,6 +502,270 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
     watcher.back();
     return true;
   }, [documents, follow, keeper, open, restore, status, watcher]);
+
+  const makeFolder = useCallback(
+    async (relPath: string): Promise<boolean> => {
+      let ok = false;
+      await saveEach(async () => {
+        const res = await createFolder(relPath);
+        if ("error" in res) {
+          status(res.error);
+          return;
+        }
+        ok = true;
+        setDirs((prev) => (prev.includes(relPath) ? prev : [...prev, relPath].sort()));
+        status(`Created folder ${relPath}`);
+      });
+      if (ok) void refreshFiles();
+      return ok;
+    },
+    [refreshFiles, saveEach, status],
+  );
+
+  const renameEntry = useCallback(
+    async (
+      fromRelPath: string,
+      toRelPath: string,
+      entryKind: "file" | "dir",
+      updateRefs = true,
+    ): Promise<boolean> => {
+      if (fromRelPath === toRelPath) return true;
+      const destDoc = documents.get(toRelPath);
+      if (destDoc && changed(destDoc)) {
+        status(`An unsaved draft already uses ${toRelPath}.`);
+        return false;
+      }
+      const verb = parentDir(fromRelPath) === parentDir(toRelPath) ? "Renamed" : "Moved";
+
+      // Never-saved scratch file: move purely in the workbench & draft keeper.
+      if (entryKind === "file") {
+        const scratch = documents.get(fromRelPath);
+        if (scratch && !scratch.sha256 && !scratch.away && !scratch.overtaken) {
+          await saveEach(async () => {
+            await keeper.pause(scratch);
+            documents.move(scratch, toRelPath);
+            keeper.moved(scratch, toRelPath, false);
+            if (previousPath.current === fromRelPath) previousPath.current = toRelPath;
+            setFiles((list) =>
+              [...new Set([...list.filter((p) => p !== fromRelPath), toRelPath])].sort(),
+            );
+            updateDrafts();
+            redraw();
+            if (
+              current.current === scratch ||
+              fromRelPath.endsWith(".npk") ||
+              toRelPath.endsWith(".npk")
+            ) {
+              watcher.opened(false);
+            }
+            status(`${verb} draft ${fromRelPath} to ${toRelPath}`);
+          });
+          return true;
+        }
+      }
+
+      let ok = false;
+      await saveEach(async () => {
+        const prefix = `${fromRelPath}/`;
+        const affected = documents
+          .all()
+          .filter(
+            (d) =>
+              d.path === fromRelPath || (entryKind === "dir" && d.path.startsWith(prefix)),
+          );
+        await Promise.all(affected.map((d) => keeper.pause(d)));
+
+        const moduleDrafts = documents.moduleDrafts(null);
+        const res = await renamePath({ fromRelPath, toRelPath, updateRefs, moduleDrafts });
+        if ("error" in res) {
+          for (const d of affected) keeper.resume(d, false);
+          status(res.error);
+          return;
+        }
+        ok = true;
+
+        const movedDocs = new Set<Document>();
+        for (const { from, to } of res.moved) {
+          const doc = documents.get(from);
+          if (doc) {
+            documents.move(doc, to);
+            keeper.moved(doc, to, true);
+            movedDocs.add(doc);
+          }
+          if (previousPath.current === from) previousPath.current = to;
+        }
+        // Any remaining open docs under a moved folder (e.g. never-saved scratch drafts).
+        for (const doc of affected) {
+          if (movedDocs.has(doc)) continue;
+          const oldPath = doc.path;
+          const nextPath =
+            oldPath === fromRelPath ? toRelPath : `${toRelPath}/${oldPath.slice(prefix.length)}`;
+          documents.move(doc, nextPath);
+          keeper.moved(doc, nextPath, false);
+          if (previousPath.current === oldPath) previousPath.current = nextPath;
+        }
+
+        // Apply planned ref updates to dirty Nitpick drafts as a single undoable edit.
+        let updatedDraftCount = 0;
+        for (const [postRel, edits] of Object.entries(res.draftEdits)) {
+          const doc = documents.get(postRel);
+          if (!doc || !edits.length || doc.model.isDisposed()) continue;
+          doc.model.pushStackElement();
+          doc.model.pushEditOperations(
+            [],
+            edits.map(textEdit),
+            () => null,
+          );
+          doc.model.pushStackElement();
+          updatedDraftCount += 1;
+        }
+
+        // Catch up any open clean documents whose files were rewritten on disk.
+        await Promise.all(
+          res.updatedFiles.map(async (updatedRel) => {
+            const doc = documents.get(updatedRel);
+            if (!doc || changed(doc) || doc.model.isDisposed()) return;
+            const disk = await fetchFile(updatedRel);
+            if (disk && !changed(doc) && !doc.model.isDisposed()) {
+              documents.replace(doc, disk, doc !== current.current);
+            }
+          }),
+        );
+
+        updateDrafts();
+        redraw();
+
+        const touchedNpk =
+          fromRelPath.endsWith(".npk") ||
+          toRelPath.endsWith(".npk") ||
+          res.moved.some((m) => m.from.endsWith(".npk") || m.to.endsWith(".npk")) ||
+          res.updatedFiles.length > 0 ||
+          updatedDraftCount > 0;
+        if (touchedNpk || (current.current && affected.includes(current.current))) {
+          watcher.opened(false);
+        }
+
+        const totalUpdated = res.updatedFiles.length + updatedDraftCount;
+        const suffix =
+          totalUpdated > 0
+            ? ` · updated ${totalUpdated} ${totalUpdated === 1 ? "file" : "files"}`
+            : "";
+        status(`${verb} ${fromRelPath} to ${toRelPath}${suffix}`);
+      });
+
+      if (ok) await refreshFiles();
+      return ok;
+    },
+    [documents, keeper, refreshFiles, saveEach, status, updateDrafts, watcher],
+  );
+
+  const deleteEntry = useCallback(
+    async (relPath: string, entryKind: "file" | "dir", recursive: boolean): Promise<boolean> => {
+      if (entryKind === "file") {
+        const scratch = documents.get(relPath);
+        if (scratch && !scratch.sha256 && !scratch.away && !scratch.overtaken) {
+          let wasActive = false;
+          await saveEach(async () => {
+            wasActive = current.current === scratch;
+            if (wasActive) {
+              current.current = null;
+              setActive(null);
+            }
+            keeper.forget(scratch);
+            documents.close(scratch);
+            updateDrafts();
+            setFiles((list) => list.filter((p) => p !== relPath));
+            if (wasActive) watcher.opened(false);
+            status(`Discarded ${relPath}`);
+          });
+          if (wasActive) {
+            const prev = previousPath.current;
+            const next =
+              prev && prev !== relPath && files.includes(prev)
+                ? prev
+                : files.find((p) => p !== relPath);
+            if (next) {
+              await open(next);
+              status(`Discarded ${relPath}`);
+            }
+          }
+          void refreshFiles();
+          return true;
+        }
+      }
+
+      let ok = false;
+      let activeDeleted = false;
+      let deletedSet = new Set<string>();
+      await saveEach(async () => {
+        const prefix = `${relPath}/`;
+        const affected = documents
+          .all()
+          .filter(
+            (d) => d.path === relPath || (entryKind === "dir" && d.path.startsWith(prefix)),
+          );
+        await Promise.all(affected.map((d) => keeper.pause(d)));
+
+        const res = await deletePath(relPath, recursive);
+        if ("error" in res) {
+          for (const d of affected) keeper.resume(d, false);
+          status(res.error);
+          return;
+        }
+        ok = true;
+        deletedSet = new Set(res.files);
+        for (const doc of affected) {
+          if (current.current === doc) {
+            activeDeleted = true;
+            current.current = null;
+            setActive(null);
+          }
+          if (deletedSet.has(doc.path)) {
+            keeper.discardedOnServer(doc);
+          } else {
+            keeper.forget(doc);
+          }
+          documents.close(doc);
+        }
+        setFiles((list) =>
+          list.filter(
+            (p) =>
+              p !== relPath &&
+              !deletedSet.has(p) &&
+              !(entryKind === "dir" && p.startsWith(prefix)),
+          ),
+        );
+        if (entryKind === "dir") {
+          setDirs((list) => list.filter((d) => d !== relPath && !d.startsWith(prefix)));
+        }
+        updateDrafts();
+        if (activeDeleted || res.files.some((f) => f.endsWith(".npk"))) {
+          watcher.opened(false);
+        }
+        status(`Deleted ${relPath}`);
+      });
+
+      if (ok) {
+        await refreshFiles();
+        if (activeDeleted) {
+          const remaining = files.filter(
+            (p) =>
+              p !== relPath &&
+              !deletedSet.has(p) &&
+              !(entryKind === "dir" && p.startsWith(`${relPath}/`)),
+          );
+          const prev = previousPath.current;
+          const next = prev && remaining.includes(prev) ? prev : remaining[0];
+          if (next) {
+            await open(next);
+            status(`Deleted ${relPath}`);
+          }
+        }
+      }
+      return ok;
+    },
+    [documents, files, keeper, open, refreshFiles, saveEach, status, updateDrafts, watcher],
+  );
 
   function discardDraft() {
     const doc = current.current;
@@ -511,7 +819,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         e.preventDefault();
         if (document.querySelector("dialog[open]")) return;
         if (e.altKey) void saveAll();
-        else if (e.shiftKey && current.current) setDialog("copy");
+        else if (e.shiftKey && current.current) setDialog({ kind: "copy" });
         else void save();
       }
     }
@@ -548,9 +856,11 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
   return {
     active,
     files,
+    dirs,
     filesTruncated,
     workspaceRoot,
     drafts,
+    scratchPaths,
     unkept,
     front,
     documentAt,
@@ -563,6 +873,9 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
     save,
     saveAll,
     discardDraft,
+    makeFolder,
+    renameEntry,
+    deleteEntry,
     dialog,
     setDialog,
     refreshFiles,
