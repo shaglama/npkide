@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use nitpick_syntax::{SyntaxKind, TokenAt};
+use nitpick_syntax::{string_value, SyntaxKind, TokenAt};
 
 use crate::types::{matching, matching_angle, next_comma, tokens, type_at, types_between, Type};
 
@@ -1092,7 +1092,8 @@ impl<'a> Reader<'a> {
             .get(self.at)
             .filter(|t| t.kind == SyntaxKind::StringLit)
         {
-            source = Some(Source::File(t.text.trim_matches('"').to_owned()));
+            let written = || t.text.trim_matches('"').to_owned();
+            source = Some(Source::File(string_value(t.text).unwrap_or_else(written)));
             self.at += 1;
         }
         // The module's path, and the names taken from it.

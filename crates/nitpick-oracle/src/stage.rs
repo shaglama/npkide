@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
-use nitpick_syntax::{lex, SyntaxKind};
+use nitpick_syntax::{lex, string_value, SyntaxKind};
 
 /// The file whose folder npkc writes paths relative to, and which marks where
 /// one package ends and the next begins. Only its presence is read.
@@ -62,12 +62,12 @@ fn imports(source: &str, folder: &Path) -> Vec<Import> {
             if let Some(path) = code
                 .get(i + 1)
                 .filter(|t| t.kind == SyntaxKind::StringLit)
-                .and_then(|t| t.text.strip_prefix('"')?.strip_suffix('"'))
+                .and_then(|t| string_value(t.text))
             {
-                let absolute = Path::new(path).is_absolute();
+                let absolute = Path::new(&path).is_absolute();
                 if absolute || path.starts_with("./") || path.starts_with("../") {
                     found.push(Import {
-                        path: normalise(&folder.join(path)),
+                        path: normalise(&folder.join(&path)),
                         absolute,
                     });
                 }
@@ -416,6 +416,7 @@ mod:main;
 use "./a.npk".*;
 pub use "../lib/./b.npk".{one, two};
 use "/opt/c.npk" as c;
+use "./\x66.npk".*;
 use std.math.*;
 use "nfs/d.npk".*;
 mod:beside;
@@ -432,6 +433,7 @@ mod:inner = {
             ("/ws/src/a.npk", false),
             ("/ws/lib/b.npk", false),
             ("/opt/c.npk", true),
+            ("/ws/src/f.npk", false),
             ("/ws/src/beside.npk", false),
             ("/ws/src/beside/mod.npk", false),
             ("/ws/src/e.npk", false),

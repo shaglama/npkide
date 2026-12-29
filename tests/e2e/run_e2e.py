@@ -86,12 +86,12 @@ def check_abandoned_runs(base_url: str, ws: Path) -> None:
         "expectedBaseSha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     })
     host = base_url.removeprefix("http://")
-    for action in ("trap", "diffopt"):
+    for action, program in (("trap", "/prog_-O0"), ("diffopt", "/program")):
         conn = http.client.HTTPConnection(host, timeout=30)
         conn.request("POST", f"/api/workbench/{action}", body,
                      {"Content-Type": "application/json", "x-nitpick-ui-token": UI_TOKEN})
         # The program itself, not the debugger that is given its arguments.
-        wait_for(lambda: any("prog_-O0\0" + mark in line for line in running(mark)),
+        wait_for(lambda: any(f"{program}\0{mark}" in line for line in running(mark)),
                  f"{action} never ran the program")
         conn.close()
         wait_for(lambda: not running(mark), f"{action} left a process: {running(mark)}")

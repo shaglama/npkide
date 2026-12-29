@@ -290,6 +290,21 @@ fn names_are_followed_through_imports_types_and_calls() {
 }
 
 #[test]
+fn an_import_may_be_written_with_escapes() {
+    let p = program(&[
+        (
+            "a.npk",
+            "mod:a;\nuse \"./\\x62.npk\".*;\nfunc:f = int32() { pass shown(); };\n",
+        ),
+        (
+            "b.npk",
+            "mod:b;\npub func:shown = int32() { pass 1i32; };\n",
+        ),
+    ]);
+    assert_eq!(p.declared("a.npk", "pass |shown"), "b.npk:2 shown");
+}
+
+#[test]
 fn only_public_names_come_through_a_wildcard_and_the_nearest_one_wins() {
     let p = program(&[
         (

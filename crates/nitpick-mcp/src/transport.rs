@@ -595,6 +595,13 @@ struct WatchReq {
     watch: Vec<String>,
 }
 
+/// Whether nothing is at `path`, as opposed to something out of reach.
+fn is_gone(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    path.metadata()
+        .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+}
+
 /// The file list, and the hash of each watched file as it is now: `null` for
 /// one that is gone. One that cannot be read is left out.
 async fn api_watch_files(State(state): State<AppState>, Json(req): Json<WatchReq>) -> Json<Value> {
@@ -604,7 +611,7 @@ async fn api_watch_files(State(state): State<AppState>, Json(req): Json<WatchReq
             Ok((_, _, sha256)) => Some(sha256.into()),
             Err(_) => {
                 let path = state.wb.resolve(rel).ok()?;
-                (!path.exists()).then_some(Value::Null)
+                is_gone(&path).then_some(Value::Null)
             }
         };
         let on_disk: serde_json::Map<String, Value> = req

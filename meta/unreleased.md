@@ -52,7 +52,7 @@ Who did the work:
 
 - **Trace names the error and the line that raised it**, then each `relay` and `?!` the failure went through. For an error raised by `?!`, the call chain alone was only `main`. A machine fault comes with its signal and address; it was "lldb could not run the program".
 - **Leaving a trace ends the program.** Ctrl+C in `npkdb` left it running at full speed. The time limit and closing the page end it too.
-- **Compare looks at whole outputs.** A difference after the first 256 KiB, or in bytes that are not text, was reported as a match. Each run starts in an empty folder of its own; the second one used to find the files the first had written. The pane shows the first line in which two outputs differ.
+- **Compare looks at whole outputs.** A difference after the first 256 KiB, or in bytes that are not text, was reported as a match. Each run starts in an empty folder at the same path; the second one used to find the files the first had written. The pane shows the first line in which two outputs differ.
 - Both take their arguments as a shell would, with quotes to keep blanks.
 - `npkdb --format-value` reads a value in the width of its type, shows `ERR`, and knows the float, `tbb` and `bool` types.
 

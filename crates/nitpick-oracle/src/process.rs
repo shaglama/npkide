@@ -1,7 +1,13 @@
 //! Ending a program together with everything it started.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::{Command, Stdio};
+use std::time::Duration;
+
+#[cfg(unix)]
+use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+
+/// How long a killed program may take to go.
+const GONE_WITHIN: Duration = Duration::from_secs(1);
 
 /// Kills a child and every process below it when dropped, unless the child
 /// has finished. A request that goes away takes its program with it.
@@ -39,12 +45,24 @@ impl ProcessTree {
             if new.is_empty() {
                 break;
             }
-            signal("-STOP", new.iter().map(u32::to_string));
+            for pid in &new {
+                stop(*pid);
+            }
             held.extend(new);
             found.extend(descendants(root, &children_by_parent()));
         }
-        let group = std::iter::once(format!("-{root}"));
-        signal("-KILL", group.chain(found.iter().map(u32::to_string)));
+        end_group(root);
+        for pid in found {
+            end(pid);
+        }
+    }
+
+    /// Kills the tree and waits for `child`, its root. Not for ever: a program
+    /// that has become another user's cannot be killed, and whoever asked for
+    /// the run still gets an answer.
+    pub async fn end(&mut self, child: &mut tokio::process::Child) {
+        self.kill();
+        let _ = tokio::time::timeout(GONE_WITHIN, child.wait()).await;
     }
 }
 
@@ -54,20 +72,38 @@ impl Drop for ProcessTree {
     }
 }
 
-/// Goes through `/bin/kill` because the workspace forbids `unsafe`, which a
-/// direct `kill` would need.
-fn signal(name: &str, targets: impl Iterator<Item = String>) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("/bin/kill")
-            .args([name, "--"])
-            .args(targets)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+// A process that is gone by now, or not ours to signal, is left at that.
+#[cfg(unix)]
+fn stop(pid: u32) {
+    let _ = numbered(pid).map(|pid| kill_process(pid, Signal::STOP));
 }
+
+#[cfg(unix)]
+fn end(pid: u32) {
+    let _ = numbered(pid).map(|pid| kill_process(pid, Signal::KILL));
+}
+
+#[cfg(unix)]
+fn end_group(leader: u32) {
+    let _ = numbered(leader).map(|pid| kill_process_group(pid, Signal::KILL));
+}
+
+/// 0 stands for the caller's own group and 1 for everybody, so neither is
+/// ever a process to signal.
+#[cfg(unix)]
+fn numbered(pid: u32) -> Option<Pid> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 1)?;
+    Pid::from_raw(pid)
+}
+
+#[cfg(not(unix))]
+fn stop(_pid: u32) {}
+
+#[cfg(not(unix))]
+fn end(_pid: u32) {}
+
+#[cfg(not(unix))]
+fn end_group(_leader: u32) {}
 
 /// Every process by its parent, as `/proc` has them. Empty where there is no
 /// `/proc`; the process group is then all that is ended.
@@ -113,6 +149,7 @@ fn descendants(root: u32, children: &BTreeMap<u32, Vec<u32>>) -> BTreeSet<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn finds_every_generation_below_a_process() {
@@ -122,6 +159,33 @@ mod tests {
         assert_eq!(descendants(2, &children), BTreeSet::from([3, 4]));
         assert_eq!(descendants(1, &children), BTreeSet::from([1, 2, 3, 4, 9]));
         assert!(descendants(7, &children).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_process_of_its_own_is_signalled() {
+        assert_eq!(numbered(0), None, "the daemon's own group");
+        assert_eq!(numbered(1), None, "every process there is");
+        assert_eq!(numbered(u32::MAX), None);
+        assert!(numbered(2).is_some());
+    }
+
+    /// Nothing here ends the program, as if it could not be killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_stays_is_not_waited_for() -> std::io::Result<()> {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()?;
+        let asked = std::time::Instant::now();
+        ProcessTree::new(None).end(&mut child).await;
+        assert!(child.try_wait()?.is_none(), "it still runs");
+        assert!(asked.elapsed() >= GONE_WITHIN);
+        // One that can be killed is gone when the answer is given.
+        ProcessTree::new(child.id()).end(&mut child).await;
+        assert!(child.try_wait()?.is_some());
+        Ok(())
     }
 
     /// `setsid` moves the grandchild out of the group, as LLDB does with the

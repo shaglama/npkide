@@ -425,8 +425,7 @@ pub async fn trap_backtrace(
             ended.map_err(failed)?;
         }
         Err(_) => {
-            tree.kill();
-            let _ = child.wait().await;
+            tree.end(&mut child).await;
             return Err(format!(
                 "the program did not trap or exit within {}s under lldb",
                 TRAP_RUN_LIMIT.as_secs()

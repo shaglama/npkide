@@ -857,6 +857,30 @@ mod tests {
         Ok(())
     }
 
+    /// A file that is called gone becomes a draft in the page, so one that
+    /// only cannot be looked at must not be.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_out_of_reach_is_not_called_gone() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _dist, app, token) = served_workbench()?;
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut)?;
+        std::fs::write(shut.join("b.npk"), "mod:b;\n")?;
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        let watch = json!({"watch": ["shut/b.npk", "a.npk/was_a_folder.npk"]}).to_string();
+        let mode = |bits| std::fs::set_permissions(&shut, PermissionsExt::from_mode(bits));
+        mode(0o000)?;
+        let seen = post_json(&app, &token, "/api/workbench/files", watch).await;
+        mode(0o755)?;
+        let on_disk = seen?.1["onDisk"].clone();
+        // Someone who may read everything gets its hash.
+        assert_ne!(on_disk.get("shut/b.npk"), Some(&Value::Null), "{on_disk}");
+        let gone = on_disk.get("a.npk/was_a_folder.npk");
+        assert_eq!(gone, Some(&Value::Null), "{on_disk}");
+        Ok(())
+    }
+
     /// The page asks for the chat again and again. What it has already is not
     /// sent twice, and nothing new is held back.
     #[tokio::test]

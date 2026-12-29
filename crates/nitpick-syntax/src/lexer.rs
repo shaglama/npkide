@@ -219,6 +219,39 @@ fn escape_len(text: &[u8], at: usize) -> Option<usize> {
     }
 }
 
+/// What a string literal stands for, with its escapes decoded. `None` for
+/// anything that is not one whole literal, and where it is no text.
+pub fn string_value(literal: &str) -> Option<String> {
+    let content = literal.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut bytes = Vec::with_capacity(content.len());
+    let mut at = 0;
+    while let Some(&byte) = content.get(at) {
+        if byte != b'\\' {
+            bytes.push(byte);
+            at += 1;
+            continue;
+        }
+        let escape = content.get(at..at + escape_len(content, at)?)?;
+        at += escape.len();
+        // The digits of `\x41` and `\u{41}`.
+        let digits = || std::str::from_utf8(escape.get(2..)?).ok();
+        match escape[1] {
+            b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
+            b't' => bytes.push(b'\t'),
+            b'0' => bytes.push(0),
+            b'x' => bytes.push(u8::from_str_radix(digits()?, 16).ok()?),
+            b'u' => {
+                let code = digits()?.trim_matches(['{', '}']);
+                let character = char::from_u32(u32::from_str_radix(code, 16).ok()?)?;
+                bytes.extend(character.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            itself => bytes.push(itself),
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Whether every backslash in a string's content starts a real escape.
 fn escapes_are_valid(content: &[u8]) -> bool {
     let mut i = 0;
@@ -1375,6 +1408,26 @@ mod tests {
             assert_eq!(codes(bad), ["NITPICK-LEX-007"], "{bad}: {why}");
         }
         assert!(codes(r#""\u{10FFFF}""#).is_empty());
+    }
+
+    #[test]
+    fn a_string_literal_stands_for_its_text() {
+        let value = |literal| string_value(literal).unwrap_or_else(|| "-".to_owned());
+        assert_eq!(value(r#""./\x75til.npk""#), "./util.npk");
+        assert_eq!(value(r#""\u{e9} \xC3\xA9 é""#), "é é é");
+        assert_eq!(value(r#""\n\r\t\0\\\"\'""#), "\n\r\t\0\\\"'");
+        assert_eq!(value("\"\""), "");
+        for none in [
+            "\"",
+            "a",
+            "\"open",
+            r#""\q""#,
+            r#""\x4""#,
+            r#""\u{d800}""#,
+            r#""\xFF""#,
+        ] {
+            assert_eq!(value(none), "-", "{none}");
+        }
     }
 
     #[test]

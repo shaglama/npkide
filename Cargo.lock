@@ -770,6 +770,7 @@ dependencies = [
  "nitpick-proto",
  "nitpick-syntax",
  "nitpick-testkit",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",

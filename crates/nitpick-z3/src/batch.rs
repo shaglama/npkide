@@ -355,7 +355,10 @@ impl Z3VerifierService {
             match run {
                 Ok(run) => {
                     models.extend(parse_models(&run.stdout, &share));
-                    complete &= run.status.is_some();
+                    // It ends with 1 when it had no model for one of them. With
+                    // anything else it did not get to the end of the script.
+                    let code = run.status.and_then(|status| status.code());
+                    complete &= matches!(code, Some(0 | 1));
                 }
                 Err(_) => complete = false,
             }
@@ -658,6 +661,35 @@ rm \"$d/busy/$$\"";
         beside.sort_unstable();
         assert_eq!(beside.last(), Some(&"2"), "{runs}");
         assert_eq!(service.solvers.available_permits(), 1);
+        Ok(())
+    }
+
+    /// A solver that runs out of memory, or is ended from outside, has not
+    /// said that there is no counterexample. Its silence used to be kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_solver_that_dies_on_the_way_leaves_nothing_to_remember() -> TestResult {
+        for death in ["kill -9 $$", "exit 101"] {
+            let dir = tempfile::tempdir()?;
+            let service = stand_in(
+                dir.path(),
+                &format!(
+                    "s=$(cat); d=\"${{0%/*}}\"; case \"$s\" in *get-model*)
+[ -e \"$d/died\" ] || {{ : > \"$d/died\"; {death}; }}
+echo sat; echo '((define-fun x () Int 7))'; exit 1;; esac; echo sat"
+                ),
+            )?;
+            let text = script("(push)\n(check-sat)\n(pop)\n");
+            let mut found = Vec::new();
+            for _ in 0..3 {
+                let settled = service.settle(&text, &[1], QUICK).await?;
+                assert_eq!(settled[0].state, ProofState::Open);
+                found.push((settled[0].counterexample.is_some(), settled[0].wall_ms));
+            }
+            // Asked again, and then kept: only the third comes from the cache.
+            assert_eq!([found[0].0, found[1].0, found[2].0], [false, true, true]);
+            assert!(found[1].1 > Some(0) && found[2].1 == Some(0), "{found:?}");
+        }
         Ok(())
     }
 

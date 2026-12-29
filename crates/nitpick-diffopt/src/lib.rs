@@ -159,8 +159,7 @@ async fn run_program(
     })
     .await;
     let Ok((status, stdout, stderr)) = ended else {
-        tree.kill();
-        let _ = child.wait().await;
+        tree.end(&mut child).await;
         return Err(NitpickProtoError::OracleExecFailed {
             detail: format!("binary timed out after {timeout_ms}ms"),
         });
@@ -171,6 +170,25 @@ async fn run_program(
         stdout,
         stderr,
     })
+}
+
+/// Runs one of the two builds, both of which lie in `dir`. Each runs from the
+/// same path and in the same folder, because a program may print either, and
+/// the second finds nothing that the first one wrote.
+async fn run_leg(program: &Path, args: &[String], dir: &Path, timeout_ms: u64) -> ProtoResult<Run> {
+    let failed = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+        detail: e.to_string(),
+    };
+    let place = dir.join("run");
+    let folder = place.join("folder");
+    std::fs::create_dir_all(&folder).map_err(failed)?;
+    let at = place.join("program");
+    std::fs::rename(program, &at).map_err(failed)?;
+    let run = run_program(&at, args, &folder, timeout_ms).await?;
+    // Out of the way, which works even where the program left something that
+    // cannot be removed.
+    std::fs::rename(&place, program).map_err(failed)?;
+    Ok(run)
 }
 
 fn dual_leg_report(o0: Run, o2: Run, ir_o0: &str, ir_o2: &str) -> DualLegDiffReport {
@@ -409,22 +427,8 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
 
         let (o0, ir0) = self.build_leg("-O0", &ll_path, dir.path()).await?;
         let (o2, ir2) = self.build_leg("-O2", &ll_path, dir.path()).await?;
-        let mut runs = Vec::new();
-        for (program, folder) in [(o0, "run-O0"), (o2, "run-O2")] {
-            // A folder of its own: the second run must not find what the
-            // first one wrote.
-            let folder = dir.path().join(folder);
-            std::fs::create_dir(&folder).map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?;
-            runs.push(run_program(&program, args, &folder, timeout_ms).await?);
-        }
-        let mut runs = runs.into_iter();
-        let (Some(o0), Some(o2)) = (runs.next(), runs.next()) else {
-            return Err(NitpickProtoError::OracleExecFailed {
-                detail: "a build did not run".to_owned(),
-            });
-        };
+        let o0 = run_leg(&o0, args, dir.path(), timeout_ms).await?;
+        let o2 = run_leg(&o2, args, dir.path(), timeout_ms).await?;
         let mut report = dual_leg_report(o0, o2, &ir0, &ir2);
         name_failsafe_arms(
             Path::new(entry_rel_path),
@@ -549,6 +553,32 @@ mod tests {
         let o0 = script("printf '\\377'", dir.path(), 5_000).await?;
         let o2 = script("printf '\\376'", dir.path(), 5_000).await?;
         assert_eq!(differences(&o0, &o2), [BehaviorDifference::Stdout]);
+        Ok(())
+    }
+
+    /// The two builds used to run in folders and under names of their own,
+    /// and a program that prints either was said to behave differently.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn both_builds_run_at_the_same_place_and_from_the_start() -> ProtoResult<()> {
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        let says = "#!/bin/sh\npwd; echo \"$0 $*\"; ls; echo left > file; chmod 500 .\n";
+        let mut runs = Vec::new();
+        for name in ["prog_-O0", "prog_-O2x"] {
+            let program = dir.path().join(name);
+            nitpick_testkit::write_script(&program, says).map_err(io)?;
+            runs.push(run_leg(&program, &["one".to_owned()], dir.path(), 5_000).await?);
+        }
+        assert_eq!(
+            runs[0].stdout.text.lines().count(),
+            2,
+            "nothing in the folder"
+        );
+        assert_eq!(runs[0].stdout.text, runs[1].stdout.text);
+        assert!(differences(&runs[0], &runs[1]).is_empty());
         Ok(())
     }
 
