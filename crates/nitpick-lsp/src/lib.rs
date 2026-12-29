@@ -1110,13 +1110,22 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
     }
 }
 
-pub fn run_connection(connection: Connection) -> Result<(), String> {
+/// Serves one client until it says to stop or goes away. Whoever holds the
+/// other end of `workspace` can stop its compilers too.
+pub fn run_connection(connection: Connection, workspace: SharedWorkspace) -> Result<(), String> {
+    let served = serve(&connection, workspace.clone());
+    workspace.close();
+    served
+}
+
+fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), String> {
     let caps_json = serde_json::to_value(server_capabilities()).map_err(|e| e.to_string())?;
     let init_params = connection
         .initialize(caps_json)
         .map_err(|e| e.to_string())?;
     let mut state = LspState {
         root: workspace_root(&init_params),
+        workspace,
         ..LspState::default()
     };
     // Compiler diagnostics need a folder to compile in and can be switched off
@@ -1260,9 +1269,9 @@ fn handle_notification(state: &mut LspState, notif: Notification) {
     }
 }
 
-pub fn run_stdio_lsp() -> Result<(), String> {
+pub fn run_stdio_lsp(workspace: SharedWorkspace) -> Result<(), String> {
     let (connection, io_threads) = Connection::stdio();
-    run_connection(connection)?;
+    run_connection(connection, workspace)?;
     io_threads.join().map_err(|e| e.to_string())?;
     Ok(())
 }

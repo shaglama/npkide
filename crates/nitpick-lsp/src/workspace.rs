@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use lsp_server::{Message, Notification};
-use nitpick_oracle::{discover_npkc, NpkcOracle};
+use nitpick_oracle::{discover_npkc, NpkcOracle, StopFlag};
 use nitpick_proto::domain::{CompilerDiagnostic, NpkcAnalysisBundle, ShadowWorkspaceSnapshot};
 use serde_json::{json, Value};
 
@@ -88,7 +89,7 @@ pub fn path_to_file_uri(path: &Path) -> String {
 
 /// A path relative to the workspace root, with `/` separators, or `None` when
 /// the file lies outside the root.
-fn rel_path(root: &Path, path: &Path) -> Option<String> {
+pub(crate) fn rel_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let parts: Vec<String> = rel
         .components()
@@ -97,21 +98,10 @@ fn rel_path(root: &Path, path: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// The file a compiler diagnostic is about, or `None` for the entry file.
-/// `npkc` names a file the way the source reached it: the entry by its bare
-/// name, an import by its path from the importing file.
-fn diagnostic_file(root: &Path, entry_rel: &str, reported: &str) -> Option<PathBuf> {
-    let entry = Path::new(entry_rel);
-    if reported.is_empty() || reported == entry_rel || entry.file_name() == Some(reported.as_ref())
-    {
-        return None;
-    }
-    let beside_entry = entry.parent().map(|dir| root.join(dir).join(reported));
-    [Some(root.join(reported)), beside_entry]
-        .into_iter()
-        .flatten()
-        .find(|candidate| candidate.is_file())
-        .map(|found| found.components().collect())
+/// The file a compiler diagnostic is about, or `None` for the entry file. It
+/// comes with its workspace path, or an absolute one outside the workspace.
+fn diagnostic_file(root: &Path, entry_rel: &str, named: &str) -> Option<PathBuf> {
+    (named != entry_rel).then(|| root.join(named))
 }
 
 #[derive(Debug, Default)]
@@ -125,11 +115,13 @@ pub struct Published {
     /// The newest run started for each entry file; older runs are discarded.
     newest_run: BTreeMap<String, u64>,
     next_run: u64,
-    /// Entry files with a compiler run in flight.
-    running: BTreeSet<String>,
+    /// Entry files with a compiler run in flight, and what ends each run.
+    running: BTreeMap<String, StopFlag>,
     /// Entry files saved again while their run was in flight: one more run
     /// starts when that one ends, however many saves there were.
     run_again: BTreeSet<String>,
+    /// The connection is ending: no run starts any more.
+    closing: bool,
     /// The last finished compiler bundle per entry file, for requests that
     /// need more than diagnostics (failsafe reachability names its arms).
     bundles: BTreeMap<String, NpkcAnalysisBundle>,
@@ -260,19 +252,32 @@ impl Published {
     /// when one is already in flight for that file. Then the request is
     /// remembered instead: every save used to start its own compiler, so a
     /// burst of saves (an editor that saves on every pause) stacked up runs
-    /// that each copy the workspace and can take minutes, all but the last
-    /// thrown away.
-    fn begin_run(&mut self, uri: &str) -> Option<u64> {
+    /// that can each take minutes, all but the last thrown away.
+    fn begin_run(&mut self, uri: &str) -> Option<(u64, StopFlag)> {
         self.bundles.remove(uri);
-        if !self.running.insert(uri.to_owned()) {
-            self.run_again.insert(uri.to_owned());
-            // The run in flight read text that has been saved over.
-            self.newest_run.remove(uri);
+        if self.closing {
             return None;
         }
+        if self.running.contains_key(uri) {
+            self.run_again.insert(uri.to_owned());
+            // The run in flight read text that has been saved over.
+            self.discard_run(uri);
+            return None;
+        }
+        let stop = StopFlag::default();
+        self.running.insert(uri.to_owned(), stop.clone());
         self.next_run += 1;
         self.newest_run.insert(uri.to_owned(), self.next_run);
-        Some(self.next_run)
+        Some((self.next_run, stop))
+    }
+
+    /// The text a run read is no longer the file's: nobody is to see its
+    /// result, so there is no reason to let it finish.
+    fn discard_run(&mut self, uri: &str) {
+        self.newest_run.remove(uri);
+        if let Some(stop) = self.running.get(uri) {
+            stop.stop();
+        }
     }
 
     /// Marks the run for `uri` as ended. `true` when the file was saved
@@ -332,7 +337,7 @@ impl SharedWorkspace {
         // Never label the last run's reachability as belonging to edited
         // text. A run still processing the previous version is stale too.
         state.bundles.remove(uri);
-        state.newest_run.remove(uri);
+        state.discard_run(uri);
         let stale = state.reports.remove(uri).unwrap_or_default();
         if let Some(text) = text {
             state.texts.insert(uri.to_owned(), text.to_owned());
@@ -364,7 +369,7 @@ impl SharedWorkspace {
         if discover_npkc(None).is_none() {
             return;
         }
-        let Some(run) = self.lock().begin_run(uri) else {
+        let Some((run, stop)) = self.lock().begin_run(uri) else {
             return;
         };
         // Should the compiler run panic, or its thread never start, the file
@@ -383,13 +388,29 @@ impl SharedWorkspace {
         // panic on; the closure, and the guard in it, is dropped either way.
         let _ = std::thread::Builder::new()
             .name("npkc-run".to_owned())
-            .spawn(move || guard.compile(run, &entry_rel));
+            .spawn(move || guard.compile(run, &stop, &entry_rel));
+    }
+
+    /// Stops every compiler run and waits until each has removed its files.
+    /// Otherwise the compilers outlive the server that asked for them.
+    pub fn close(&self) {
+        {
+            let mut state = self.lock();
+            state.closing = true;
+            state.newest_run.clear();
+            state.run_again.clear();
+            state.running.values().for_each(StopFlag::stop);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.lock().running.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 impl RunGuard {
     /// Runs the compiler on the entry file and publishes what it says.
-    fn compile(mut self, run: u64, entry_rel: &str) {
+    fn compile(mut self, run: u64, stop: &StopFlag, entry_rel: &str) {
         let (shared, out, root, uri) = (
             self.shared.clone(),
             self.out.clone(),
@@ -433,7 +454,8 @@ impl RunGuard {
                 extra_picky_no_wildx: cfg.toolchain.extra_picky_no_wildx,
             };
             NpkcOracle::new(entry_rel)
-                .run_sync(&snapshot, false)
+                .run_with_scripts(&snapshot, false, stop)
+                .map(|(bundle, _)| bundle)
                 .map_err(|e| e.to_string())
         });
         let mut state = shared.lock();
@@ -533,7 +555,7 @@ mod tests {
             let mut state = workspace.lock();
             state
                 .bundles
-                .insert(uri.into(), super::super::empty_bundle());
+                .insert(uri.into(), NpkcAnalysisBundle::default());
             state.newest_run.insert(uri.into(), 1);
             for entry in [uri, other] {
                 state.reports.insert(
@@ -574,19 +596,19 @@ mod tests {
         {
             let mut state = workspace.lock();
             assert!(state.begin_run(outside).is_some());
-            assert_eq!(state.begin_run(outside), None);
+            assert!(state.begin_run(outside).is_none());
         }
         drop(lost(Path::new("/ws"), outside));
         {
             let mut state = workspace.lock();
-            assert!(!state.running.contains(outside) && !state.run_again.contains(outside));
+            assert!(!state.running.contains_key(outside) && !state.run_again.contains(outside));
             assert!(state.begin_run(outside).is_some());
         }
         // A run that ended as it should leaves everything to its own thread.
         let mut ended = lost(Path::new("/ws"), outside);
         ended.ended = true;
         drop(ended);
-        assert!(workspace.lock().running.contains(outside));
+        assert!(workspace.lock().running.contains_key(outside));
 
         // With a compiler, the save that arrived during the lost run gets
         // its run: before, it was told one was in flight and then forgotten.
@@ -605,7 +627,7 @@ mod tests {
         {
             let mut state = workspace.lock();
             assert!(state.begin_run(&uri).is_some());
-            assert_eq!(state.begin_run(&uri), None);
+            assert!(state.begin_run(&uri).is_none());
         }
         drop(lost(&root, &uri));
         let started = std::time::Instant::now();
@@ -617,7 +639,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let state = workspace.lock();
-        assert!(!state.running.contains(&uri) && !state.run_again.contains(&uri));
+        assert!(!state.running.contains_key(&uri) && !state.run_again.contains(&uri));
         Ok(())
     }
 
@@ -631,7 +653,7 @@ mod tests {
             let mut state = workspace.lock();
             // Opened, then saved while the first run was still going.
             assert!(state.begin_run(uri).is_some());
-            assert_eq!(state.begin_run(uri), None);
+            assert!(state.begin_run(uri).is_none());
             assert!(state.run_again.contains(uri));
         }
         workspace.document_changed(&client, uri, None, None)?;
@@ -675,7 +697,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
-        let idle = || !workspace.lock().running.contains(&main_uri);
+        let idle = || !workspace.lock().running.contains_key(&main_uri);
 
         // Every permit is taken, so the run waits in the queue while the
         // other open file is edited. It must compile that edit, not the
@@ -716,28 +738,55 @@ mod tests {
     }
 
     #[test]
-    fn one_compiler_run_per_file_at_a_time_and_one_more_for_any_saves_meanwhile() {
+    fn one_compiler_run_per_file_at_a_time_and_one_more_for_any_saves_meanwhile(
+    ) -> Result<(), String> {
         let mut state = Published::default();
         let (a, b) = ("file:///a.npk", "file:///b.npk");
         // The first save starts a run; another file's save starts its own.
-        let first = state.begin_run(a);
-        assert!(first.is_some());
-        assert!(state.begin_run(b).is_some());
-        assert_eq!(state.newest_run.get(a).copied(), first);
+        let begin = |state: &mut Published, uri| state.begin_run(uri).ok_or("no run");
+        let (first, first_stop) = begin(&mut state, a)?;
+        let (_, other_stop) = begin(&mut state, b)?;
+        assert_eq!(state.newest_run.get(a).copied(), Some(first));
         // Three more saves of `a` while it compiles start nothing, and the
-        // run in flight is no longer the newest word on `a`.
+        // run in flight is no longer the newest word on `a`: it is stopped.
         for _ in 0..3 {
-            assert_eq!(state.begin_run(a), None);
+            assert!(state.begin_run(a).is_none());
         }
         assert!(!state.newest_run.contains_key(a));
+        assert!(first_stop.is_stopped() && !other_stop.is_stopped());
         // When the run ends, exactly one more is due, and it can start.
         assert!(state.finish_run(a));
-        let second = state.begin_run(a);
-        assert!(second > first);
+        let (second, second_stop) = begin(&mut state, a)?;
+        assert!(second > first && !second_stop.is_stopped());
         // That one ends with nothing waiting.
         assert!(!state.finish_run(a));
         assert!(!state.finish_run(b));
         assert!(state.running.is_empty() && state.run_again.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_connection_stops_its_compilers_and_starts_no_more() -> Result<(), String> {
+        let workspace = SharedWorkspace::default();
+        let uri = "file:///ws/main.npk";
+        let (_, stop) = workspace.lock().begin_run(uri).ok_or("no run")?;
+        // Saved again meanwhile, which would start one more run.
+        assert!(workspace.lock().begin_run(uri).is_none());
+        // The run's thread, as far as closing is concerned.
+        let (shared, seen) = (workspace.clone(), stop.clone());
+        let run = std::thread::spawn(move || {
+            while !seen.is_stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            shared.lock().finish_run(uri)
+        });
+        workspace.close();
+        let due = run.join().map_err(|_| "the run panicked")?;
+        assert!(!due, "nothing is due after closing");
+        let mut state = workspace.lock();
+        assert!(state.running.is_empty());
+        assert!(state.begin_run(uri).is_none());
+        Ok(())
     }
 
     #[test]
@@ -757,9 +806,10 @@ mod tests {
             rel_path(Path::new("/ws"), Path::new("/elsewhere/a.npk")),
             None
         );
-        // The compiler names the entry file by its bare name.
-        let ws = Path::new("/ws");
-        assert_eq!(diagnostic_file(ws, "src/main.npk", "main.npk"), None);
-        assert_eq!(diagnostic_file(ws, "src/main.npk", "src/main.npk"), None);
+        let file = |named| diagnostic_file(Path::new("/ws"), "src/main.npk", named);
+        assert_eq!(file("src/main.npk"), None);
+        // Another file of the same name is not the entry file.
+        assert_eq!(file("main.npk"), Some(PathBuf::from("/ws/main.npk")));
+        assert_eq!(file("/opt/x.npk"), Some(PathBuf::from("/opt/x.npk")));
     }
 }

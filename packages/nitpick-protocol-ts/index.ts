@@ -351,6 +351,9 @@ export interface ProofObligationRow {
   readonly state: ProofState;
   readonly tier: 0 | 1 | 2;
   readonly smtSha256: string;
+  /** The file `line` is in: a workspace path, or an absolute path outside the
+   * workspace. Null for code that is in no file, like the compiler's prelude. */
+  readonly relPath: string | null;
   readonly line: number;
   readonly rlimitUsed: number | null;
   readonly wallMs: number | null;
@@ -371,6 +374,14 @@ export interface ProofStatusParams {
 
 export interface ProofStatusResponse {
   readonly obligations: readonly ProofObligationRow[];
+  readonly elisionSummary: ElisionSummary;
+}
+
+/** What changed in a proof table since a revision the client has seen. */
+export interface ProofProgress {
+  /** Ask for what comes after this one next time. */
+  readonly revision: number;
+  readonly changed: readonly ProofObligationRow[];
   readonly elisionSummary: ElisionSummary;
 }
 

@@ -8,6 +8,7 @@ import type {
   LimitInferenceResponse,
   NitpickIdeConfigV1,
   PackageGraphResponse,
+  ProofProgress,
   ProofStatusResponse,
   TextEditHunk,
   TrapReport,
@@ -149,7 +150,7 @@ export async function fetchProofRepro(opts: {
   symbol?: string;
   kind?: string;
   line?: number;
-  relPath?: string;
+  relPath?: string | null;
   counterexample?: Readonly<Record<string, string>> | null;
 }): Promise<{ obligationId: string; code: string } | null> {
   try {
@@ -287,9 +288,15 @@ export async function fetchHover(
   }
 }
 
-export async function proofProgress(job: string): Promise<ProofStatusResponse | { error: string }> {
+/** The rows of a proof job that changed after revision `since`. */
+export async function proofProgress(
+  job: string,
+  since: number,
+): Promise<ProofProgress | { error: string }> {
   try {
-    const response = await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`);
+    const response = await apiFetch(
+      `/api/workbench/proof/${encodeURIComponent(job)}?since=${since}`,
+    );
     return await response.json();
   } catch {
     return { error: "Lost contact with the verifier" };

@@ -56,7 +56,7 @@ import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
-import { proofUpdate } from "./proofUpdate.js";
+import { markProven, mergeProgress, proofUpdate } from "./proofUpdate.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
@@ -607,11 +607,12 @@ export function App() {
     let proof = result.proofStatus;
     if (!job || !proof) return;
     proofJob.current = job;
+    let revision = 0;
     while (proof.obligations.some((row) => row.state === "queued" || row.state === "verifying")) {
       setStatus(`Verifying with Z3 · tier ${tier}…`);
       await new Promise((resolve) => window.setTimeout(resolve, 250));
       if (proofJob.current !== job) return;
-      const update = await proofProgress(job);
+      const update = await proofProgress(job, revision);
       if (proofJob.current !== job) return;
       // Apply only the job's news: rebuilding from `result` would undo a
       // Borrows function chosen at the cursor since it arrived.
@@ -621,8 +622,10 @@ export function App() {
         setStatus(update.error);
         return;
       }
-      proof = update;
-      setAnalysis(proofUpdate(result, { proofStatus: update }));
+      revision = update.revision;
+      if (!update.changed.length) continue;
+      proof = mergeProgress(proof, update);
+      setAnalysis(proofUpdate(result, { proofStatus: proof }));
     }
     proofJob.current = null;
     const { discharged, total, open } = proof.elisionSummary;
@@ -816,7 +819,16 @@ export function App() {
           <div key={i} className="npk-inline-row diagnostic-row">
             <button
               className="npk-link-btn diagnostic"
-              title={d.relPath && d.relPath !== path ? `Open ${d.relPath}` : undefined}
+              // A file outside the workspace has its full path, and the
+              // workbench opens workspace files only.
+              disabled={d.relPath?.startsWith("/")}
+              title={
+                d.relPath?.startsWith("/")
+                  ? "Outside the workspace"
+                  : d.relPath && d.relPath !== path
+                    ? `Open ${d.relPath}`
+                    : undefined
+              }
               onClick={() => goTo(d.relPath, d.range.startLine, d.range.startCol)}
             >
               <strong>{d.code}</strong> · {d.relPath}:{d.range.startLine}:{d.range.startCol} ·{" "}
@@ -893,14 +905,14 @@ export function App() {
         onRunObligations={() => void analyze(true)}
         onRunTier2={() => void analyze(true, 2)}
         onCancel={() => void cancelVerification()}
-        onJumpToLine={jump}
+        onOpenSite={(file, line) => goTo(file, line)}
         onGenerateRepro={(row) => {
           void fetchProofRepro({
             obligationId: row.id,
             symbol: row.symbol,
             kind: row.kind,
             line: row.line,
-            relPath: path,
+            relPath: row.relPath,
             counterexample: row.candidateCounterexample,
           }).then((res) => {
             if (!res) {

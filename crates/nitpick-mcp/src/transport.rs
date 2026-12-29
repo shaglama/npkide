@@ -740,15 +740,35 @@ fn yes() -> bool {
     true
 }
 
-async fn api_proof(State(state): State<AppState>, AxumPath(job): AxumPath<String>) -> Response {
-    match state.z3.query_status(&job).await {
-        Ok(report) => Json(report).into_response(),
-        Err(e) => (
+#[derive(Debug, Deserialize)]
+struct ProofQuery {
+    /// Answer with the rows that changed after this revision, not all rows.
+    since: Option<u64>,
+}
+
+async fn api_proof(
+    State(state): State<AppState>,
+    AxumPath(job): AxumPath<String>,
+    Query(query): Query<ProofQuery>,
+) -> Response {
+    let report = match query.since {
+        Some(since) => state
+            .z3
+            .progress(&job, since)
+            .map(|p| Json(p).into_response()),
+        None => state
+            .z3
+            .query_status(&job)
+            .await
+            .map(|r| Json(r).into_response()),
+    };
+    report.unwrap_or_else(|e| {
+        (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
         )
-            .into_response(),
-    }
+            .into_response()
+    })
 }
 
 async fn cancel_proof(State(state): State<AppState>, AxumPath(job): AxumPath<String>) -> Response {
@@ -829,24 +849,11 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         extra_picky_no_wildx: config.toolchain.extra_picky_no_wildx,
     };
     let verify = req.run_obligations;
-    let analysis = tokio::task::spawn_blocking(move || oracle.run_with_scripts(&snapshot, verify))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()));
+    let analysis = oracle.run(snapshot, verify).await;
     let mut error = None;
     let (bundle, scripts) = analysis.unwrap_or_else(|e| {
-        error = Some(e);
-        (
-            NpkcAnalysisBundle {
-                clean_exit: false,
-                diagnostics: Vec::new(),
-                reach_arms: Vec::new(),
-                raw_escape_refs: String::new(),
-                smt_rows: Vec::new(),
-                emitted_ll_path: None,
-            },
-            Default::default(),
-        )
+        error = Some(e.to_string());
+        (NpkcAnalysisBundle::default(), Default::default())
     });
     let uri = path_to_file_uri(&state.wb.workspace_root().join(&req.rel_path));
     let analyzer = FailsafeGraphAnalyzer::with_source(&uri, &req.content);
@@ -930,8 +937,8 @@ async fn api_analyze(State(state): State<AppState>, Json(req): Json<AnalyzeReq>)
         match state
             .z3
             .verify_batches(
-                &bundle.smt_rows,
-                &scripts,
+                bundle.smt_rows,
+                scripts,
                 config.verify.tier1_rlimit,
                 config.verify.tier1_timeout_ms,
             )

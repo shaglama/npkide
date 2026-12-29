@@ -785,6 +785,7 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "nitpick-proto",
+ "nitpick-syntax",
  "nitpick-testkit",
  "serde_json",
  "tempfile",
@@ -878,6 +879,7 @@ dependencies = [
  "nitpick-lsp",
  "nitpick-mcp",
  "nitpick-proto",
+ "nitpick-testkit",
  "serde",
  "serde_json",
  "tempfile",

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-mod queue;
 use std::time::{Duration, Instant};
+
+mod batch;
+mod queue;
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
@@ -53,13 +54,8 @@ pub struct Z3CheckOutcome {
     pub model: Option<BTreeMap<String, String>>,
 }
 
-fn cache_key(smt2: &str, tier: u8, rlimit: u64) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(smt2.as_bytes());
-    hasher.update([tier]);
-    hasher.update(rlimit.to_le_bytes());
-    hex::encode(hasher.finalize())
-}
+/// How many settled scripts the cache keeps. The oldest go first.
+const CACHED_SCRIPTS: u32 = 50_000;
 
 /// One s-expression: an atom or a parenthesized list.
 #[derive(Debug)]
@@ -82,7 +78,7 @@ impl SExpr {
 
 /// Parses the first balanced s-expression at `start`, returning it and the
 /// offset just past it. Atoms run to whitespace or a paren; `|quoted|`
-/// symbols keep their bars for the caller to strip.
+/// symbols keep their bars for the caller to strip, and strings their quotes.
 fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
     let mut i = start;
     while i < bytes.len() && (bytes[i] as char).is_whitespace() {
@@ -112,9 +108,11 @@ fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
         None
     } else {
         let s = i;
-        if bytes[i] == b'|' {
+        if matches!(bytes[i], b'|' | b'"') {
+            let close = bytes[i];
             i += 1;
-            while i < bytes.len() && bytes[i] != b'|' {
+            // `""` inside a string is a quote, and reads as two strings.
+            while i < bytes.len() && bytes[i] != close {
                 i += 1;
             }
             i = (i + 1).min(bytes.len());
@@ -134,10 +132,8 @@ fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
     }
 }
 
-/// Constant bindings from a Z3 model: `(define-fun name () Sort value)`.
-/// Parsed as balanced s-expressions, so `(- 5)` stays whole and definitions
-/// sharing a line are all found — a line-based reader truncated both.
-fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
+/// The constants a Z3 model binds: `(define-fun name () Sort value)`.
+fn bindings(model: &SExpr) -> BTreeMap<String, String> {
     fn collect(expr: &SExpr, bindings: &mut BTreeMap<String, String>) {
         let SExpr::List(items) = expr else { return };
         if let [SExpr::Atom(head), SExpr::Atom(name), SExpr::List(args), _sort, value, ..] =
@@ -155,17 +151,26 @@ fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
             collect(item, bindings);
         }
     }
-    let mut bindings = BTreeMap::new();
+    let mut found = BTreeMap::new();
+    collect(model, &mut found);
+    found
+}
+
+/// The bindings of every model in a solver's output. Parsed as balanced
+/// s-expressions, so `(- 5)` stays whole and definitions sharing a line are
+/// all found — a line-based reader truncated both.
+fn parse_simple_model(stdout: &str) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
     let bytes = stdout.as_bytes();
     let mut pos = 0;
     while let Some((expr, next)) = parse_sexpr(bytes, pos) {
-        collect(&expr, &mut bindings);
+        found.extend(bindings(&expr));
         if next <= pos {
             break;
         }
         pos = next;
     }
-    bindings
+    found
 }
 
 #[derive(Clone)]
@@ -173,6 +178,8 @@ pub struct Z3VerifierService {
     z3_path: Option<PathBuf>,
     cache: Arc<Mutex<Connection>>,
     jobs: Arc<queue::Jobs>,
+    /// Shared by every job, so that two of them do not double the load.
+    solvers: Arc<tokio::sync::Semaphore>,
     /// Set once this Z3 has refused `lp.dio=false`; later runs leave it out.
     omit_lp_dio: Arc<AtomicBool>,
 }
@@ -263,10 +270,18 @@ impl Z3VerifierService {
         .map_err(|e| NitpickProtoError::StorageOrIo {
             detail: format!("failed to init smt_cache table: {e}"),
         })?;
+        conn.execute(
+            "DELETE FROM smt_cache WHERE rowid <= (SELECT MAX(rowid) FROM smt_cache) - ?1",
+            params![CACHED_SCRIPTS],
+        )
+        .map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: format!("failed to trim smt_cache table: {e}"),
+        })?;
         Ok(Self {
             z3_path: discover_z3(None),
             cache: Arc::new(Mutex::new(conn)),
             jobs: Arc::new(queue::Jobs::default()),
+            solvers: batch::solver_slots(),
             omit_lp_dio: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -349,233 +364,46 @@ impl Z3VerifierService {
         }
     }
 
-    /// Each compiler file has one shared preamble and a series of push/check/pop
-    /// blocks. Run the whole file once and keep checker-only rows out of the zip.
-    pub async fn verify_batches(
-        &self,
-        rows: &[SmtRowRecord],
-        scripts: &BTreeMap<String, String>,
-        rlimit: u64,
-        timeout_ms: u64,
-    ) -> ProtoResult<ProofStatusResponse> {
-        let mut obligations: Vec<_> = rows.iter().map(|r| proof_row(r, r.tier)).collect();
-        self.run_batches(rows, scripts, 1, rlimit, timeout_ms, |idx, upd| {
-            obligations[idx].state = upd.state;
-            if upd.wall_ms.is_some() {
-                obligations[idx].wall_ms = upd.wall_ms;
-            }
-            if upd.counterexample.is_some() {
-                obligations[idx].candidate_counterexample = upd.counterexample;
-            }
-        })
-        .await?;
-        Ok(summarize(obligations))
-    }
-
-    pub(crate) async fn run_batches(
-        &self,
-        rows: &[SmtRowRecord],
-        scripts: &BTreeMap<String, String>,
-        tier: u8,
-        rlimit: u64,
-        timeout_ms: u64,
-        mut update: impl FnMut(usize, BatchRowUpdate),
-    ) -> ProtoResult<()> {
-        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, row) in rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.encoded && !row.unencoded)
-        {
-            groups.entry(&row.file_index).or_default().push(i);
+    /// Names an answer by all that decides it: the scripts, the budget, and
+    /// the solver, which may be replaced between two sessions.
+    fn cache_key(&self, scripts: &[&str], tier: u8, rlimit: u64) -> String {
+        let mut hasher = Sha256::new();
+        for script in scripts {
+            hasher.update((script.len() as u64).to_le_bytes());
+            hasher.update(script.as_bytes());
         }
-        for (file, mut indices) in groups {
-            // Scripts check obligations in ordinal order. A queue caller may
-            // supply rows in display order, which can be different.
-            indices.sort_unstable_by_key(|&index| rows[index].row_k);
-            if indices
-                .windows(2)
-                .any(|pair| rows[pair[0]].row_k == rows[pair[1]].row_k)
-            {
-                return Err(NitpickProtoError::OracleExecFailed {
-                    detail: format!("duplicate SMT obligation number in {file}"),
-                });
-            }
-            let script = scripts
-                .get(file)
-                .ok_or_else(|| NitpickProtoError::OracleExecFailed {
-                    detail: format!("missing SMT input for {file}"),
-                })?;
-            for &index in &indices {
-                update(
-                    index,
-                    BatchRowUpdate {
-                        state: ProofState::Verifying,
-                        wall_ms: None,
-                        counterexample: None,
-                    },
-                );
-            }
-            let updates = self
-                .check_batch_detailed(script, indices.len(), tier, rlimit, timeout_ms)
-                .await?;
-            for (idx, upd) in indices.into_iter().zip(updates) {
-                update(idx, upd);
+        hasher.update([tier]);
+        hasher.update(rlimit.to_le_bytes());
+        if let Some(z3) = &self.z3_path {
+            hasher.update(z3.as_os_str().as_encoded_bytes());
+            if let Ok(meta) = std::fs::metadata(z3) {
+                hasher.update(meta.len().to_le_bytes());
+                let changed = meta.modified().ok();
+                let changed = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                hasher.update(changed.unwrap_or_default().as_nanos().to_le_bytes());
             }
         }
-        Ok(())
+        hex::encode(hasher.finalize())
     }
 
-    async fn extract_model_for_check_sat(
-        &self,
-        z3: &Path,
-        script: &str,
-        ordinal: usize,
-        rlimit: u64,
-        timeout_ms: u64,
-    ) -> Option<BTreeMap<String, String>> {
-        let needle = "(check-sat)";
-        let mut search_from = 0usize;
-        let mut target_end = None;
-        for step in 0..=ordinal {
-            let rel = script[search_from..].find(needle)?;
-            let end = search_from + rel + needle.len();
-            if step == ordinal {
-                target_end = Some(end);
-                break;
-            }
-            search_from = end;
-        }
-        let end = target_end?;
-        let targeted = format!("{}\n(get-model)\n", &script[..end]);
-        let output = self
-            .run_z3(z3, &targeted, rlimit, timeout_ms.min(2_500))
-            .await
-            .ok()?
-            .finished()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let model = parse_simple_model(&stdout);
-        (!model.is_empty()).then_some(model)
+    /// The stored answer: its state text and its model text.
+    fn cached(&self, key: &str) -> Option<(String, String)> {
+        let db = self.cache.lock().ok()?;
+        db.query_row(
+            "SELECT state, model_text FROM smt_cache WHERE cache_key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
     }
 
-    async fn check_batch_detailed(
-        &self,
-        script: &str,
-        count: usize,
-        tier: u8,
-        rlimit: u64,
-        timeout_ms: u64,
-    ) -> ProtoResult<Vec<BatchRowUpdate>> {
-        let error = |detail: String| NitpickProtoError::OracleExecFailed { detail };
-        let key = format!("batch:t{tier}:{}", cache_key(script, tier, rlimit));
+    fn remember(&self, key: &str, state: &str, model: &str) {
         if let Ok(db) = self.cache.lock() {
-            if let Ok((text, model_json)) = db.query_row(
-                "SELECT state, model_text FROM smt_cache WHERE cache_key = ?1",
-                params![key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            ) {
-                let states = parse_batch(&text, count)?;
-                let cached_models: BTreeMap<usize, BTreeMap<String, String>> =
-                    serde_json::from_str(&model_json).unwrap_or_default();
-                return Ok(states
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, state)| BatchRowUpdate {
-                        state,
-                        wall_ms: Some(0),
-                        counterexample: cached_models.get(&i).cloned(),
-                    })
-                    .collect());
-            }
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO smt_cache (cache_key, state, model_text) VALUES (?1, ?2, ?3)",
+                params![key, state, model],
+            );
         }
-        let z3 = self
-            .z3_path
-            .as_ref()
-            .ok_or_else(|| error("Z3 not found. Set Z3 or add z3 to PATH.".into()))?;
-        let started = Instant::now();
-        let run = self.run_z3(z3, script, rlimit, timeout_ms).await?;
-        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(timeout_ms);
-        // When the budget runs out, the checks Z3 had already answered keep
-        // their verdicts and only the rest are Budget.
-        let (text, timed_out) = match run {
-            Z3Run::Finished(output) => {
-                if !output.status.success() {
-                    return Err(error(format!(
-                        "Z3 failed: {}{}",
-                        String::from_utf8_lossy(&output.stderr),
-                        String::from_utf8_lossy(&output.stdout)
-                    )));
-                }
-                (String::from_utf8_lossy(&output.stdout).into_owned(), false)
-            }
-            Z3Run::TimedOut { stdout } => (String::from_utf8_lossy(&stdout).into_owned(), true),
-        };
-        let states = if timed_out {
-            parse_partial_batch(&text, count)
-        } else {
-            parse_batch(&text, count)?
-        };
-
-        // For any Open (`sat`) obligation, extract a concrete counterexample
-        // model (capped at 8 targeted queries per batch to bound latency).
-        let mut models: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
-        let mut extracted = 0usize;
-        for (i, state) in states.iter().enumerate() {
-            if *state == ProofState::Open && extracted < 8 {
-                if let Some(m) = self
-                    .extract_model_for_check_sat(z3, script, i, rlimit, timeout_ms)
-                    .await
-                {
-                    models.insert(i, m);
-                }
-                extracted += 1;
-            }
-        }
-
-        if !timed_out && !states.contains(&ProofState::Budget) {
-            let model_json = serde_json::to_string(&models).unwrap_or_default();
-            if let Ok(db) = self.cache.lock() {
-                let _ = db.execute(
-                    "INSERT OR REPLACE INTO smt_cache (cache_key, state, model_text) VALUES (?1, ?2, ?3)",
-                    params![key, text, model_json],
-                );
-            }
-        }
-        let per_row_ms = if count > 0 {
-            Some((wall_ms / count as u64).max(u64::from(wall_ms > 0)))
-        } else {
-            Some(wall_ms)
-        };
-        Ok(states
-            .into_iter()
-            .enumerate()
-            .map(|(i, state)| BatchRowUpdate {
-                state,
-                // A check the budget cut off took the whole run's time.
-                wall_ms: if timed_out && state == ProofState::Budget {
-                    Some(wall_ms)
-                } else {
-                    per_row_ms
-                },
-                counterexample: models.remove(&i),
-            })
-            .collect())
-    }
-
-    #[cfg(test)]
-    async fn check_batch(
-        &self,
-        script: &str,
-        count: usize,
-        rlimit: u64,
-        timeout_ms: u64,
-    ) -> ProtoResult<Vec<ProofState>> {
-        Ok(self
-            .check_batch_detailed(script, count, 1, rlimit, timeout_ms)
-            .await?
-            .into_iter()
-            .map(|u| u.state)
-            .collect())
     }
 
     pub async fn verify_smt2_script(
@@ -585,31 +413,20 @@ impl Z3VerifierService {
         rlimit: u64,
         timeout_ms: u64,
     ) -> ProtoResult<Z3CheckOutcome> {
-        let key = cache_key(smt2, tier, rlimit);
-        if let Ok(guard) = self.cache.lock() {
-            if let Ok((state_s, model_txt)) = guard.query_row(
-                "SELECT state, model_text FROM smt_cache WHERE cache_key = ?1",
-                params![key],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            ) {
-                let state = match state_s.as_str() {
-                    "discharged" => ProofState::Discharged,
-                    "open" => ProofState::Open,
-                    "budget" => ProofState::Budget,
-                    _ => ProofState::Unencoded,
-                };
-                let model = if model_txt.is_empty() {
-                    None
-                } else {
-                    Some(parse_simple_model(&model_txt))
-                };
-                return Ok(Z3CheckOutcome {
-                    state,
-                    cache_hit: true,
-                    wall_ms: 0,
-                    model,
-                });
-            }
+        let key = self.cache_key(&[smt2], tier, rlimit);
+        if let Some((state, model)) = self.cached(&key) {
+            let state = match state.as_str() {
+                "discharged" => ProofState::Discharged,
+                "open" => ProofState::Open,
+                "budget" => ProofState::Budget,
+                _ => ProofState::Unencoded,
+            };
+            return Ok(Z3CheckOutcome {
+                state,
+                cache_hit: true,
+                wall_ms: 0,
+                model: (!model.is_empty()).then(|| parse_simple_model(&model)),
+            });
         }
 
         let z3 = self
@@ -664,12 +481,7 @@ impl Z3VerifierService {
         // and `Unencoded` (no verdict read) are transient: caching them
         // would serve the same non-answer forever, even with a bigger budget.
         if matches!(state, ProofState::Discharged | ProofState::Open) {
-            if let Ok(guard) = self.cache.lock() {
-                let _ = guard.execute(
-                    "INSERT OR REPLACE INTO smt_cache (cache_key, state, model_text) VALUES (?1, ?2, ?3)",
-                    params![key, state_str, model_txt],
-                );
-            }
+            self.remember(&key, state_str, &model_txt);
         }
 
         Ok(Z3CheckOutcome {
@@ -681,48 +493,6 @@ impl Z3VerifierService {
     }
 }
 
-fn parse_batch(output: &str, count: usize) -> ProtoResult<Vec<ProofState>> {
-    let states: Vec<_> = output
-        .lines()
-        .filter_map(|line| match line.trim() {
-            "unsat" => Some(ProofState::Discharged),
-            "sat" => Some(ProofState::Open),
-            "unknown" => Some(ProofState::Budget),
-            _ => None,
-        })
-        .collect();
-    if states.len() != count || output.lines().count() != count {
-        return Err(NitpickProtoError::OracleExecFailed {
-            detail: format!("Z3 verdicts do not match {count} compiler checks"),
-        });
-    }
-    Ok(states)
-}
-
-/// The verdicts a batch printed before its budget ran out, one per line in
-/// check order, with every check it did not reach marked Budget. Output
-/// that is not one verdict per line cannot be matched to the checks, and
-/// then every check is Budget.
-fn parse_partial_batch(output: &str, count: usize) -> Vec<ProofState> {
-    let all_budget = vec![ProofState::Budget; count];
-    // A last line without its newline may still have been in progress.
-    let complete = output.rfind('\n').map_or("", |end| &output[..=end]);
-    let mut states = Vec::with_capacity(count);
-    for line in complete.lines() {
-        states.push(match line.trim() {
-            "unsat" => ProofState::Discharged,
-            "sat" => ProofState::Open,
-            "unknown" => ProofState::Budget,
-            _ => return all_budget,
-        });
-    }
-    if states.len() > count {
-        return all_budget;
-    }
-    states.resize(count, ProofState::Budget);
-    states
-}
-
 fn proof_row(r: &SmtRowRecord, tier: u8) -> ProofObligationRow {
     ProofObligationRow {
         id: format!("{}_{}", r.file_index, r.row_k),
@@ -730,13 +500,14 @@ fn proof_row(r: &SmtRowRecord, tier: u8) -> ProofObligationRow {
         kind: r.kind,
         state: if r.unencoded {
             ProofState::Unencoded
-        } else if r.encoded {
+        } else if r.encoded || r.derived.is_some() {
             ProofState::Queued
         } else {
             ProofState::Checker
         },
         tier,
         smt_sha256: r.hash64.clone(),
+        rel_path: (!r.rel_path.is_empty()).then(|| r.rel_path.clone()),
         line: r.site_line,
         rlimit_used: None,
         wall_ms: None,
@@ -744,45 +515,24 @@ fn proof_row(r: &SmtRowRecord, tier: u8) -> ProofObligationRow {
     }
 }
 
-fn summarize(obligations: Vec<ProofObligationRow>) -> ProofStatusResponse {
-    let total = u32::try_from(obligations.len()).unwrap_or(0);
-    let discharged = u32::try_from(
-        obligations
-            .iter()
-            .filter(|o| o.state == ProofState::Discharged)
-            .count(),
-    )
-    .unwrap_or(0);
-    let open = u32::try_from(
-        obligations
-            .iter()
-            .filter(|o| o.state == ProofState::Open)
-            .count(),
-    )
-    .unwrap_or(0);
-    let budget = u32::try_from(
-        obligations
-            .iter()
-            .filter(|o| o.state == ProofState::Budget)
-            .count(),
-    )
-    .unwrap_or(0);
-    ProofStatusResponse {
-        obligations,
-        elision_summary: ElisionSummary {
-            total,
-            discharged,
-            open,
-            budget,
-        },
+fn totals(rows: &[ProofObligationRow]) -> ElisionSummary {
+    let count = |state| {
+        let rows = rows.iter().filter(|o| o.state == state).count();
+        u32::try_from(rows).unwrap_or(u32::MAX)
+    };
+    ElisionSummary {
+        total: u32::try_from(rows.len()).unwrap_or(u32::MAX),
+        discharged: count(ProofState::Discharged),
+        open: count(ProofState::Open),
+        budget: count(ProofState::Budget),
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BatchRowUpdate {
-    pub state: ProofState,
-    pub wall_ms: Option<u64>,
-    pub counterexample: Option<BTreeMap<String, String>>,
+fn summarize(obligations: Vec<ProofObligationRow>) -> ProofStatusResponse {
+    ProofStatusResponse {
+        elision_summary: totals(&obligations),
+        obligations,
+    }
 }
 
 fn parse_smt_int_value(raw: &str) -> Option<i64> {
@@ -896,6 +646,7 @@ impl Z3VerifierPort for Z3VerifierService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nitpick_proto::domain::ProofScript;
 
     #[test]
     fn model_parser_keeps_values_whole() {
@@ -911,39 +662,6 @@ mod tests {
         assert!(parse_simple_model(stdout).is_empty());
     }
 
-    #[test]
-    fn refuses_ambiguous_verdicts() -> ProtoResult<()> {
-        assert_eq!(
-            parse_batch("sat\nunsat\nunknown\n", 3)?,
-            [ProofState::Open, ProofState::Discharged, ProofState::Budget]
-        );
-        assert!(parse_batch("sat\n", 2).is_err());
-        assert!(parse_batch("error\nunsat\n", 1).is_err());
-        Ok(())
-    }
-
-    /// Writes an executable script that this process never holds open for
-    /// writing. Tests run on threads of one process: a child that another
-    /// test forks while a script is being written inherits that open file
-    /// until it execs, and running the script in that moment fails with
-    /// "text file busy". So the text goes to a draft, and `cp` makes the
-    /// script from it as a file of its own.
-    #[cfg(unix)]
-    pub(crate) fn write_script(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let draft = path.with_extension("draft");
-        std::fs::write(&draft, text)?;
-        let _ = std::fs::remove_file(path);
-        let copied = std::process::Command::new("cp")
-            .arg(&draft)
-            .arg(path)
-            .status()?;
-        if !copied.success() {
-            return Err(std::io::Error::other("cp could not write the script"));
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-    }
-
     /// A stand-in for an old Z3: refuses `lp.dio=false`, answers otherwise.
     #[cfg(unix)]
     #[tokio::test]
@@ -954,7 +672,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nitpick-z3-old-{}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(io)?;
         let fake = dir.join("z3");
-        write_script(
+        nitpick_testkit::write_script(
             &fake,
             "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"lp.dio=false\" ]; then\n    echo \"ERROR: invalid parameter, unknown module 'lp'\"\n    exit 110\n  fi\ndone\ncat >/dev/null\necho unsat\n",
         )
@@ -967,53 +685,17 @@ mod tests {
             .await?;
         assert_eq!(first.state, ProofState::Discharged);
         assert!(svc.omit_lp_dio.load(Ordering::Relaxed));
-        let batch = svc
-            .check_batch("(check-sat)\n; batch\n", 1, 1_000, 5_000)
-            .await?;
-        assert_eq!(batch, vec![ProofState::Discharged]);
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    /// A stand-in for a Z3 that answers two checks and then runs out of
-    /// time on the third.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_batch_that_runs_out_of_time_keeps_the_verdicts_it_printed() -> ProtoResult<()> {
-        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
-            detail: e.to_string(),
+        let script = ProofScript {
+            text: "(check-sat)\n; batch\n".to_owned(),
+            twin: None,
         };
-        let dir = std::env::temp_dir().join(format!("nitpick-z3-slow-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(io)?;
-        let fake = dir.join("z3");
-        write_script(
-            &fake,
-            "#!/bin/sh\ncat >/dev/null\necho unsat\necho sat\nexec sleep 30\n",
-        )
-        .map_err(io)?;
-
-        let mut svc = Z3VerifierService::in_memory()?;
-        svc.z3_path = Some(fake);
-        let script = "(check-sat)\n(check-sat)\n(check-sat)\n";
-        let started = Instant::now();
-        let batch = svc.check_batch(script, 3, 1_000, 1_500).await?;
-        assert_eq!(
-            batch,
-            vec![ProofState::Discharged, ProofState::Open, ProofState::Budget]
-        );
-        assert!(started.elapsed() < Duration::from_secs(20));
-        // A batch cut short is never cached: the next run asks Z3 again.
-        let cached: i64 = svc
-            .cache
-            .lock()
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?
-            .query_row("SELECT COUNT(*) FROM smt_cache", [], |r| r.get(0))
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: e.to_string(),
-            })?;
-        assert_eq!(cached, 0);
+        let effort = batch::Effort {
+            tier: 1,
+            rlimit: 1_000,
+            timeout_ms: 5_000,
+        };
+        let batch = svc.settle(&script, &[1], effort).await?;
+        assert_eq!(batch[0].state, ProofState::Discharged);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -1088,20 +770,20 @@ mod tests {
                 hash64: "abcd".to_owned(),
                 tier: 1,
                 symbol: "@main".to_owned(),
+                rel_path: "main.npk".to_owned(),
+                derived: None,
                 site_line: 4,
                 smt2_path: "0001.smt2".to_owned(),
                 encoded: true,
                 unencoded: false,
             }];
-            let mut scripts = BTreeMap::new();
-            scripts.insert(
-                "0001".to_owned(),
-                "(set-logic QF_LIA)\n(declare-const divisor Int)\n(push)\n(assert (= divisor 0))\n(check-sat)\n(pop)\n"
+            let script = ProofScript {
+                text: "(set-logic QF_LIA)\n(declare-const divisor Int)\n(push)\n(assert (= divisor 0))\n(check-sat)\n(pop)\n"
                     .to_owned(),
-            );
-            let batch = svc2
-                .verify_batches(&rows, &scripts, 2_000_000, 5_000)
-                .await?;
+                twin: None,
+            };
+            let scripts = BTreeMap::from([("0001".to_owned(), script)]);
+            let batch = svc2.verify_batches(rows, scripts, 2_000_000, 5_000).await?;
             assert_eq!(batch.obligations.len(), 1);
             assert_eq!(batch.obligations[0].state, ProofState::Open);
             assert_eq!(

@@ -69,6 +69,28 @@ fn tools_required(setting: Option<&std::ffi::OsStr>) -> bool {
     setting.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+/// Writes an executable script that this process never holds open for
+/// writing. Tests run on threads of one process: a child that another test
+/// forks while a script is being written inherits that open file until it
+/// execs, and running the script in that moment fails with "text file busy".
+/// So the text goes to a draft, and `cp` makes the script from it as a file
+/// of its own.
+#[cfg(unix)]
+pub fn write_script(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, text)?;
+    let _ = std::fs::remove_file(path);
+    let copied = std::process::Command::new("cp")
+        .arg(&draft)
+        .arg(path)
+        .status()?;
+    if !copied.success() {
+        return Err(std::io::Error::other("cp could not write the script"));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
 pub fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -490,7 +512,9 @@ impl CompilerOraclePort for MockCompilerOracle {
                 hash64: PUMP_SHA256.to_owned(),
                 encoded: true,
                 unencoded: false,
+                derived: None,
                 symbol: "@compute_step_flow".to_owned(),
+                rel_path: "src/pump_ctrl.npk".to_owned(),
                 site_line: 29,
                 tier: 1,
                 smt2_path: "0001.smt2".to_owned(),
@@ -711,6 +735,7 @@ impl Z3VerifierPort for MockZ3Verifier {
                     state: ProofState::Discharged,
                     tier: 1,
                     smt_sha256: PUMP_SHA256.to_owned(),
+                    rel_path: Some("src/pump_ctrl.npk".to_owned()),
                     line: 29,
                     rlimit_used: Some(1_420),
                     wall_ms: Some(4),
@@ -723,6 +748,7 @@ impl Z3VerifierPort for MockZ3Verifier {
                     state: ProofState::Discharged,
                     tier: 1,
                     smt_sha256: PUMP_SHA256.to_owned(),
+                    rel_path: Some("src/pump_ctrl.npk".to_owned()),
                     line: 37,
                     rlimit_used: Some(980),
                     wall_ms: Some(3),
@@ -735,6 +761,7 @@ impl Z3VerifierPort for MockZ3Verifier {
                     state: ProofState::Open,
                     tier: 1,
                     smt_sha256: PUMP_SHA256.to_owned(),
+                    rel_path: Some("src/pump_ctrl.npk".to_owned()),
                     line: 50,
                     rlimit_used: Some(12_300),
                     wall_ms: Some(18),

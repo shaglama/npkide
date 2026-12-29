@@ -377,6 +377,28 @@ fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+/// An editor that closes may end the language server with a signal instead of
+/// asking it. A compiler it started would then run on, and leave its files.
+fn stop_compilers_on_a_signal(
+    workspace: nitpick_lsp::workspace::SharedWorkspace,
+) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let stop = {
+        let _inside = runtime.enter();
+        stop_requested()?
+    };
+    std::thread::Builder::new()
+        .name("stop-signals".to_owned())
+        .spawn(move || {
+            runtime.block_on(stop);
+            workspace.close();
+            std::process::exit(1);
+        })?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
@@ -426,7 +448,11 @@ fn main() -> ExitCode {
         return report(&text, code);
     }
     if args.iter().any(|a| a == "--lsp") {
-        return match nitpick_lsp::run_stdio_lsp() {
+        let workspace = nitpick_lsp::workspace::SharedWorkspace::default();
+        if let Err(e) = stop_compilers_on_a_signal(workspace.clone()) {
+            eprintln!("nitpickd: cannot catch stop signals: {e}");
+        }
+        return match nitpick_lsp::run_stdio_lsp(workspace) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("nitpickd --lsp error: {e}");

@@ -9,6 +9,7 @@ import {
   MOCK_PACKAGE_GRAPH,
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
+import type { ProofObligationRow } from "@nitpick/protocol";
 import { messageTime } from "./InvertedChatDock.js";
 import { literalRows } from "./DebugTrapPane.js";
 import { evalClause, parseSimpleLiteral, SubsumptionResult, type SubsumptionOutcome } from "./LimitStudioPane.js";
@@ -363,6 +364,63 @@ describe("Proof and trap reports", () => {
       />,
     );
     expect(openHtml).toContain(">Repro</button>");
+  });
+
+  const proofRow = (over: Partial<ProofObligationRow>): ProofObligationRow => ({
+    id: "1_1",
+    symbol: "@main",
+    kind: "bounds",
+    state: "open",
+    tier: 1,
+    smtSha256: "a",
+    relPath: "src/main.npk",
+    line: 3,
+    rlimitUsed: null,
+    wallMs: null,
+    candidateCounterexample: null,
+    ...over,
+  });
+  const cockpit = (obligations: ProofObligationRow[]) =>
+    renderToStaticMarkup(
+      <Z3CockpitPane
+        data={{
+          obligations,
+          elisionSummary: { total: obligations.length, discharged: 0, open: 0, budget: 0 },
+        }}
+        onOpenSite={() => undefined}
+        onGenerateRepro={() => undefined}
+      />,
+    );
+
+  it("names each proof row's own file and links only files of the workspace", () => {
+    const html = cockpit([
+      proofRow({ symbol: '@"npk.lexer.Token:Show.text<int32>"', relPath: "src/lexer.npk", line: 41 }),
+      proofRow({ id: "1_2", relPath: "/opt/shared/log.npk", line: 7 }),
+      proofRow({ id: "1_3", symbol: '@"npk.prelude.assert"', relPath: null, line: 90 }),
+    ]);
+    expect(html).toContain("lexer.Token:Show.text&lt;int32&gt;</span>");
+    expect(html).toContain(">src/lexer.npk:41</button>");
+    expect(html).toContain('<span class="npk-mono">/opt/shared/log.npk:7</span>');
+    expect(html).toContain("prelude.assert</span>");
+    expect(html).not.toContain(":90");
+  });
+
+  it("puts unresolved rows first and draws a long table in parts", () => {
+    const settled = Array.from({ length: 450 }, (_, i) =>
+      proofRow({ id: `d${i}`, state: "discharged", line: 1000 + i }),
+    );
+    const html = cockpit([...settled, proofRow({ id: "last", line: 77 })]);
+    expect(html.indexOf("src/main.npk:77")).toBeGreaterThan(0);
+    expect(html.indexOf("src/main.npk:77")).toBeLessThan(html.indexOf("src/main.npk:1000"));
+    expect(html).toContain("Showing 200 of 451");
+    expect(html.match(/<tr>/g)).toHaveLength(201);
+    expect(cockpit(settled.slice(0, 200))).not.toContain("Show more");
+  });
+
+  it("explains an unproven recursion, which has no inputs to reproduce", () => {
+    const html = cockpit([proofRow({ kind: "stack-depth" })]);
+    expect(html).toContain("decreases");
+    expect(html).not.toContain(">Repro</button>");
   });
 
   it("only links frames with a known declaration in the entry file, plus sibling module links", () => {

@@ -272,11 +272,10 @@ async fn run_check(state: &AppState, args: &Value, action: &str) -> Result<Value
     };
     let oracle = nitpick_oracle::NpkcOracle::new(entry);
     let verify = action == "verify";
-    let (bundle, scripts) =
-        tokio::task::spawn_blocking(move || oracle.run_with_scripts(&snapshot, verify))
-            .await
-            .map_err(|e| (-32000, e.to_string()))?
-            .map_err(|e| (-32000, e.to_string()))?;
+    let (bundle, scripts) = oracle
+        .run(snapshot, verify)
+        .await
+        .map_err(|e| (-32000, e.to_string()))?;
     state
         .wb
         .set_pane_snapshot("diagnostics", json!(bundle.diagnostics));
@@ -288,8 +287,8 @@ async fn run_check(state: &AppState, args: &Value, action: &str) -> Result<Value
     let result = state
         .z3
         .verify_batches(
-            &bundle.smt_rows,
-            &scripts,
+            bundle.smt_rows,
+            scripts,
             cfg.verify.tier1_rlimit,
             cfg.verify.tier1_timeout_ms,
         )

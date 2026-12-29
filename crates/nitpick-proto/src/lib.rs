@@ -576,14 +576,66 @@ pub mod domain {
         pub encoded: bool,
         #[serde(default)]
         pub unencoded: bool,
+        /// Set on a row that has no query of its own because other rows
+        /// settle it. `encoded` and `unencoded` are both false then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub derived: Option<DerivedProof>,
         pub symbol: String,
+        /// The file `site_line` counts in: a workspace path, an absolute path
+        /// for a file outside the workspace, or empty when the function is
+        /// not in any file (the compiler's prelude, derived code).
+        #[serde(default)]
+        pub rel_path: String,
         pub site_line: u32,
         pub tier: u8,
         pub smt2_path: String,
     }
 
+    impl SmtRowRecord {
+        /// The id a proof table shows this row under.
+        #[must_use]
+        pub fn id(&self) -> String {
+            format!("{}_{}", self.file_index, self.row_k)
+        }
+    }
+
+    /// What settles a `stack-depth` row. The compiler writes one for each
+    /// group of functions that call each other. The depth of the recursion is
+    /// bounded when the group states a `decreases` measure and every call
+    /// inside the group is proven to make it smaller.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DerivedProof {
+        pub measured: bool,
+        /// Ids of the `terminate` rows at those calls.
+        pub rests_on: Vec<String>,
+    }
+
+    /// What Z3 is given for one function. It has one `(check-sat)` for each of
+    /// the function's encoded rows, in row order.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ProofScript {
+        pub text: String,
+        pub twin: Option<ProofTwin>,
+    }
+
+    /// The compiler's second form of some checks, with floating-point values
+    /// as intervals of real numbers. Z3 can often settle that form when the
+    /// first is over its budget. Only "it holds" carries over.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ProofTwin {
+        pub text: String,
+        /// The row number of each check, in order.
+        pub rows: Vec<u32>,
+    }
+
+    /// The scripts of one compile, by `SmtRowRecord::file_index`.
+    pub type ProofScripts = BTreeMap<String, ProofScript>;
+
+    /// What one compile said. The default is a program nothing has compiled:
+    /// neither accepted nor refused.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct NpkcAnalysisBundle {
+        /// The compiler accepted the program.
         pub clean_exit: bool,
         pub diagnostics: Vec<CompilerDiagnostic>,
         pub reach_arms: Vec<String>,
@@ -724,6 +776,10 @@ pub mod domain {
         pub state: ProofState,
         pub tier: u8,
         pub smt_sha256: String,
+        /// The file `line` is in: a workspace path, or an absolute path for a
+        /// file outside the workspace. `None` for code that is in no file.
+        #[serde(default)]
+        pub rel_path: Option<String>,
         pub line: u32,
         pub rlimit_used: Option<u64>,
         pub wall_ms: Option<u64>,
@@ -743,6 +799,18 @@ pub mod domain {
     #[serde(rename_all = "camelCase")]
     pub struct ProofStatusResponse {
         pub obligations: Vec<ProofObligationRow>,
+        pub elision_summary: ElisionSummary,
+    }
+
+    /// What changed in a proof table since a revision the client has seen. A
+    /// table can have thousands of rows, and most stay as they are between
+    /// two looks at it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ProofProgress {
+        /// Ask for what comes after this one next time.
+        pub revision: u64,
+        pub changed: Vec<ProofObligationRow>,
         pub elision_summary: ElisionSummary,
     }
 
