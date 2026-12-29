@@ -136,6 +136,11 @@ export class Documents {
     return this.open.get(path);
   }
 
+  /** All open documents, clean and dirty. */
+  all(): Document[] {
+    return [...this.open.values()];
+  }
+
   /** The file that a model of an editor shows. */
   of(uri: monaco.Uri): Document | undefined {
     const key = uri.toString();

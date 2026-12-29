@@ -838,3 +838,202 @@ body,
   padding: 0 1.5rem;
   line-height: 1.5;
 }
+
+.npk-btn-xs {
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.npk-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.npk-explorer {
+  padding: 8px;
+  gap: 6px;
+}
+
+.npk-explorer-header {
+  padding-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.npk-explorer-root {
+  flex: 1;
+  min-width: 0;
+  margin-right: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.npk-explorer-actions {
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.npk-explorer-filter {
+  flex: none;
+  width: 100%;
+  font-size: 12px;
+}
+
+.npk-explorer-note,
+.npk-explorer-empty {
+  padding: 4px 6px;
+}
+
+.npk-tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0;
+  border-radius: 4px;
+}
+
+.npk-tree-drop-root {
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
+
+.npk-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: none;
+  border: 1px solid transparent;
+}
+
+.npk-tree-row:hover {
+  background: var(--bg-card);
+}
+
+.npk-tree-row:focus-visible {
+  background: var(--bg-card);
+  border-color: var(--accent);
+  outline: none;
+}
+
+.npk-tree-row-active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.npk-tree-drop-target {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--accent);
+}
+
+.npk-tree-lead {
+  width: 12px;
+  flex-shrink: 0;
+  text-align: center;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.npk-tree-tag {
+  font-size: 9px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  text-transform: uppercase;
+  border: 1px solid var(--border);
+}
+
+.npk-tree-tag-npk {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.npk-tree-tag-cfg {
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.npk-tree-tag-doc {
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.4);
+}
+
+.npk-tree-tag-other {
+  color: var(--fg-muted);
+}
+
+.npk-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.npk-tree-dir-name {
+  font-weight: 600;
+}
+
+.npk-tree-dirty {
+  color: var(--warn);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.npk-tree-count {
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--mono);
+  flex-shrink: 0;
+}
+
+.npk-tree-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 80ms ease;
+}
+
+.npk-tree-row:hover .npk-tree-row-actions,
+.npk-tree-row:focus-within .npk-tree-row-actions,
+.npk-tree-row-active .npk-tree-row-actions {
+  opacity: 1;
+}
+
+.npk-tree-action {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--fg-muted);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.npk-tree-action:hover:not(:disabled),
+.npk-tree-action:focus-visible {
+  color: var(--fg);
+  border-color: var(--border);
+  background: var(--bg-panel);
+  outline: none;
+}
+
+.npk-tree-action-danger:hover:not(:disabled) {
+  color: var(--err);
+  border-color: rgba(248, 113, 113, 0.5);
+}

@@ -10,6 +10,7 @@ import {
   DebugTrapPane,
   DiffOptLocksPane,
   FailsafePane,
+  FileExplorerPane,
   FindPane,
   InvertedChatDock,
   LimitStudioPane,
@@ -18,6 +19,7 @@ import {
   SettingsPane,
   Z3CockpitPane,
   type DoctorEntry,
+  type FileDiagnosticCount,
   type FindGroup,
   trapError,
   trapPlace,
@@ -29,6 +31,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -63,7 +66,7 @@ import { format } from "./formatting.js";
 import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
 import { connectWorkbench, onMac, textEdit } from "./nameFeatures.js";
 import { findNames, type Place } from "./names.js";
-import { whyNotNamed } from "./newFile.js";
+import { whyNotFolder, whyNotNamed } from "./newFile.js";
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import type { Work } from "./schedule.js";
 import { Trail, type Spot } from "./trail.js";
@@ -103,6 +106,7 @@ const components = {
   panel: ({ api }: IDockviewPanelProps) => useContext(panels)[api.id] ?? null,
 };
 const titles = {
+  explorer: "Files",
   problems: "Problems",
   find: "Find",
   failsafe: "Failsafe",
@@ -116,22 +120,28 @@ const titles = {
   settings: "Settings",
 };
 
+function explorerWidth(): number {
+  return Math.min(250, Math.max(180, Math.round(window.innerWidth * 0.18)));
+}
+
 function layout(api: Api, preset: string, title: string) {
   api.clear();
   const editor = api.addPanel({ id: "editor", component: "panel", title });
   const add = (
     id: keyof typeof titles,
     ref: typeof editor,
-    direction: "right" | "below" | "within",
+    direction: "left" | "right" | "below" | "within",
   ) =>
     api.addPanel({
       id,
       component: "panel",
       title: titles[id],
-      ...(direction === "right" ? { initialWidth: Math.round(window.innerWidth * 0.38) } : {}),
+      ...(direction === "left" ? { initialWidth: explorerWidth() } : {}),
+      ...(direction === "right" ? { initialWidth: Math.round(window.innerWidth * 0.34) } : {}),
       ...(direction === "below" ? { initialHeight: Math.round(window.innerHeight * 0.25) } : {}),
       position: { referencePanel: ref, direction },
     });
+  const explorer = add("explorer", editor, "left");
   const first = preset === "formal-audit" ? "z3" : preset === "learner" ? "docs" : "failsafe";
   const side = add(first, editor, "right");
   for (const id of ["failsafe", "borrows", "limits", "z3", "docs", "chat"] as const) {
@@ -139,9 +149,21 @@ function layout(api: Api, preset: string, title: string) {
   }
   const bottom = add("problems", editor, "below");
   for (const id of ["find", "diffopt", "debug", "settings"] as const) add(id, bottom, "within");
+  explorer.api.setActive();
   side.api.setActive();
   bottom.api.setActive();
   editor.api.setActive();
+}
+
+function moduleNameFor(relPath: string): string | null {
+  if (!relPath.endsWith(".npk")) return null;
+  const parts = relPath.split("/");
+  const stem = parts.pop()!.slice(0, -4);
+  if (stem === "mod" && parts.length > 0) {
+    const parent = parts.at(-1)!;
+    if (/^[a-zA-Z_]\w*$/.test(parent)) return parent;
+  }
+  return stem;
 }
 
 function EditorPanel({
@@ -315,9 +337,11 @@ export function App() {
   const {
     active,
     files,
+    dirs,
     filesTruncated,
     workspaceRoot,
     drafts,
+    scratchPaths,
     unkept,
     front,
     documentAt,
@@ -330,6 +354,9 @@ export function App() {
     save,
     saveAll,
     discardDraft,
+    makeFolder,
+    renameEntry,
+    deleteEntry,
     dialog,
     setDialog,
     refreshFiles,
@@ -381,6 +408,19 @@ export function App() {
     // Recover a closed editor or dock panel in its natural dock group.
     if (id === "editor") {
       api.addPanel({ id: "editor", component: "panel", title }).api.setActive();
+      return;
+    }
+    if (id === "explorer") {
+      const editorPanel = api.getPanel("editor");
+      api
+        .addPanel({
+          id: "explorer",
+          component: "panel",
+          title: titles.explorer,
+          initialWidth: explorerWidth(),
+          ...(editorPanel ? { position: { referencePanel: editorPanel, direction: "left" } } : {}),
+        })
+        .api.setActive();
       return;
     }
     if (id in titles) {
@@ -891,27 +931,107 @@ export function App() {
     }
   }
 
-  function newFile() {
-    setDialog("new");
+  function newFile(inDir = "") {
+    setDialog(inDir ? { kind: "new", inDir } : { kind: "new" });
   }
 
-  function chooseName(input: HTMLInputElement) {
+  function submitDialog(form: HTMLFormElement) {
+    if (!dialog) return;
+    const input = form.elements.namedItem("path") as HTMLInputElement;
     const name = input.value.trim();
-    const wrong = whyNotNamed(name, files);
+    if (dialog.kind === "mkdir") {
+      const wrong = whyNotFolder(name, files, dirs);
+      if (wrong) {
+        input.setCustomValidity(wrong);
+        input.reportValidity();
+        return;
+      }
+      setDialog(null);
+      void makeFolder(name);
+      return;
+    }
+    if (dialog.kind === "rename") {
+      if (name === dialog.path) {
+        setDialog(null);
+        return;
+      }
+      const wrong =
+        dialog.entryKind === "dir"
+          ? whyNotFolder(name, files, dirs, { ignorePath: dialog.path })
+          : whyNotNamed(name, files, dirs, { ignorePath: dialog.path });
+      if (wrong) {
+        input.setCustomValidity(wrong);
+        input.reportValidity();
+        return;
+      }
+      const updateBox = form.elements.namedItem("updateRefs") as HTMLInputElement | null;
+      const updateRefs = updateBox ? updateBox.checked : true;
+      setDialog(null);
+      void renameEntry(dialog.path, name, dialog.entryKind, updateRefs);
+      return;
+    }
+    const wrong = whyNotNamed(name, files, dirs);
     if (wrong) {
       input.setCustomValidity(wrong);
       input.reportValidity();
       return;
     }
     setDialog(null);
-    if (dialog === "copy") return void save(name);
-    const mod = name.endsWith(".npk") ? name.split("/").pop()!.slice(0, -4) : null;
+    if (dialog.kind === "copy") return void save(name);
+    const mod = moduleNameFor(name);
     // The next key pressed belongs to the new file, below its header.
     void moveTo(
       { path: name, line: mod ? 3 : 1, column: 1 },
       mod ? `mod:${mod};\n\n` : "",
     );
   }
+
+  function confirmDelete(relPath: string, entryKind: "file" | "dir", nonEmpty: boolean) {
+    const affectedDrafts = drafts.filter(
+      (d) => d === relPath || (entryKind === "dir" && d.startsWith(`${relPath}/`)),
+    );
+    const unsavedNote = affectedDrafts.length
+      ? entryKind === "dir"
+        ? " Unsaved edits inside it will be lost."
+        : " Unsaved changes to it will be lost."
+      : "";
+    const question =
+      entryKind === "dir"
+        ? nonEmpty
+          ? `Delete folder ${relPath} and all of its contents?${unsavedNote} This cannot be undone.`
+          : `Delete empty folder ${relPath}?`
+        : `Delete ${relPath}?${unsavedNote} This cannot be undone.`;
+    if (!window.confirm(question)) return;
+    void deleteEntry(relPath, entryKind, entryKind === "dir" && nonEmpty);
+  }
+
+  function moveFromTree(fromRelPath: string, toRelPath: string, entryKind: "file" | "dir") {
+    const wrong =
+      entryKind === "dir"
+        ? whyNotFolder(toRelPath, files, dirs, { ignorePath: fromRelPath })
+        : whyNotNamed(toRelPath, files, dirs, { ignorePath: fromRelPath });
+    if (wrong) {
+      setStatus(wrong);
+      return;
+    }
+    void renameEntry(fromRelPath, toRelPath, entryKind, true);
+  }
+
+  const workspaceName = useMemo(
+    () => workspaceRoot.split(/[\\/]/).filter(Boolean).pop() ?? "Workspace",
+    [workspaceRoot],
+  );
+  const fileDiagnostics = useMemo(() => {
+    const counts: Record<string, { errors: number; warnings: number }> = {};
+    for (const d of analysis?.diagnostics ?? []) {
+      const rel = d.relPath || known.path;
+      if (!rel || rel.startsWith("/")) continue;
+      const entry = (counts[rel] ??= { errors: 0, warnings: 0 });
+      if (d.severity === "error") entry.errors += 1;
+      else if (d.severity === "warning") entry.warnings += 1;
+    }
+    return counts as Readonly<Record<string, FileDiagnosticCount>>;
+  }, [analysis?.diagnostics, known.path]);
 
   const prompt = (
     <Empty>
@@ -931,6 +1051,28 @@ export function App() {
   );
   const counter = verdict(known);
   const views: Record<string, ReactNode> = {
+    explorer: (
+      <FileExplorerPane
+        workspaceName={workspaceName}
+        files={files}
+        dirs={dirs}
+        drafts={drafts}
+        scratchPaths={scratchPaths}
+        activePath={path}
+        truncated={filesTruncated}
+        diagnostics={fileDiagnostics}
+        busy={!online || saving}
+        onOpen={(relPath) => {
+          show("editor");
+          void open(relPath);
+        }}
+        onNewFile={(inDir) => newFile(inDir)}
+        onNewFolder={(inDir) => setDialog(inDir ? { kind: "mkdir", inDir } : { kind: "mkdir" })}
+        onRename={(relPath, entryKind) => setDialog({ kind: "rename", path: relPath, entryKind })}
+        onDelete={confirmDelete}
+        onMove={moveFromTree}
+      />
+    ),
     editor: active ? (
       <EditorPanel
         doc={active}
@@ -948,7 +1090,7 @@ export function App() {
         <h2>{online ? "Start a Nitpick project" : "Anvil"}</h2>
         <p>{status}</p>
         {online && (
-          <button className="npk-btn npk-btn-primary" onClick={newFile}>
+          <button className="npk-btn npk-btn-primary" onClick={() => newFile()}>
             New file
           </button>
         )}
@@ -1231,35 +1373,91 @@ export function App() {
     <div className="anvil-shell">
       {dialog && (
         <dialog
-          aria-label="Choose file name"
+          aria-label={
+            dialog.kind === "mkdir"
+              ? "Create folder"
+              : dialog.kind === "rename"
+                ? "Rename or move"
+                : "Choose file name"
+          }
           ref={(el) => {
             if (el && !el.open) el.showModal();
           }}
           onCancel={() => setDialog(null)}
         >
           <form
+            key={
+              dialog.kind === "rename"
+                ? `rename:${dialog.entryKind}:${dialog.path}`
+                : `${dialog.kind}:${"inDir" in dialog ? (dialog.inDir ?? "") : ""}`
+            }
             onSubmit={(event) => {
               event.preventDefault();
-              chooseName(event.currentTarget.elements.namedItem("path") as HTMLInputElement);
+              submitDialog(event.currentTarget);
             }}
           >
-            <strong>{dialog === "new" ? "New Nitpick file" : "Save as a new file"}</strong>
-            <label htmlFor="new-path">Path relative to this workspace</label>
+            <strong>
+              {dialog.kind === "new"
+                ? dialog.inDir
+                  ? `New file in ${dialog.inDir}`
+                  : "New file"
+                : dialog.kind === "copy"
+                  ? "Save as a new file"
+                  : dialog.kind === "mkdir"
+                    ? dialog.inDir
+                      ? `New folder in ${dialog.inDir}`
+                      : "New folder"
+                    : dialog.entryKind === "dir"
+                      ? "Rename or move folder"
+                      : "Rename or move file"}
+            </strong>
+            <label htmlFor="new-path">
+              {dialog.kind === "mkdir"
+                ? "Folder path relative to this workspace"
+                : dialog.kind === "rename"
+                  ? "New path relative to this workspace"
+                  : "Path relative to this workspace"}
+            </label>
             <input
               className="npk-input npk-mono"
               id="new-path"
               name="path"
               autoFocus
               required
-              defaultValue={dialog === "copy" ? path : "main.npk"}
+              defaultValue={
+                dialog.kind === "copy"
+                  ? path
+                  : dialog.kind === "rename"
+                    ? dialog.path
+                    : dialog.kind === "mkdir"
+                      ? dialog.inDir
+                        ? `${dialog.inDir}/`
+                        : ""
+                      : dialog.inDir
+                        ? `${dialog.inDir}/`
+                        : "main.npk"
+              }
               onInput={(event) => event.currentTarget.setCustomValidity("")}
             />
+            {dialog.kind === "rename" &&
+              (dialog.entryKind === "dir" || dialog.path.endsWith(".npk")) && (
+                <label className="npk-checkbox-row">
+                  <input type="checkbox" name="updateRefs" defaultChecked />
+                  <span>Update mod: and use lines in Nitpick files</span>
+                </label>
+              )}
             <div className="anvil-toolbar-group">
               <button type="button" className="npk-btn" onClick={() => setDialog(null)}>
                 Cancel
               </button>
               <button className="npk-btn npk-btn-primary" type="submit">
-                {dialog === "new" ? "Create draft" : "Save copy"}
+                {dialog.kind === "new"
+                  ? "Create draft"
+                  : dialog.kind === "copy"
+                    ? "Save copy"
+                    : dialog.kind === "mkdir"
+                      ? "Create folder"
+                      : "Rename / Move"}
               </button>
             </div>
           </form>
@@ -1273,7 +1471,7 @@ export function App() {
           </span>
         </div>
         <div className="anvil-toolbar-group">
-          <button className="npk-btn" disabled={!online || saving} onClick={newFile}>
+          <button className="npk-btn" disabled={!online || saving} onClick={() => newFile()}>
             New
           </button>
           <button
@@ -1329,7 +1527,7 @@ export function App() {
           <button
             className="npk-btn"
             disabled={!active || saving}
-            onClick={() => setDialog("copy")}
+            onClick={() => setDialog({ kind: "copy" })}
             title="Save a new file (Ctrl/Cmd+Shift+S)"
           >
             Save as

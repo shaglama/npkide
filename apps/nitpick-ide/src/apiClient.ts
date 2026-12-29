@@ -205,6 +205,8 @@ export interface FileList {
   readonly workspaceRoot: string;
   readonly workspace: string;
   readonly files: string[];
+  /** All workspace folders (including empty ones). */
+  readonly dirs?: string[];
   /** The project has more files than the daemon lists. */
   readonly truncated?: boolean;
   /** The hash each watched file has on disk now; `null` for one that is gone. */
@@ -234,13 +236,91 @@ export async function fetchFiles(
   }
 }
 
-export async function fetchFile(relPath: string): Promise<OnDisk | null> {
+export async function fetchFileResult(relPath: string): Promise<OnDisk | { readonly error: string }> {
   try {
     const res = await apiFetch(`/api/workbench/file?relPath=${encodeURIComponent(relPath)}`);
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok) return { error: await refusal(res, `Could not open ${relPath}`) };
+    return (await res.json()) as OnDisk;
   } catch {
-    return null;
+    return { error: `Could not open ${relPath}. Check your connection to nitpickd.` };
+  }
+}
+
+export async function fetchFile(relPath: string): Promise<OnDisk | null> {
+  const res = await fetchFileResult(relPath);
+  return "error" in res ? null : res;
+}
+
+export interface RenameResult {
+  readonly ok: true;
+  readonly fromRelPath: string;
+  readonly toRelPath: string;
+  readonly isDir: boolean;
+  readonly moved: readonly { readonly from: string; readonly to: string }[];
+  readonly updatedFiles: readonly string[];
+  readonly draftEdits: Readonly<Record<string, readonly TextEditHunk[]>>;
+}
+
+export interface DeleteResult {
+  readonly ok: true;
+  readonly deleted: string;
+  readonly files: readonly string[];
+}
+
+export async function createFolder(
+  relPath: string,
+): Promise<{ readonly ok: true; readonly relPath: string } | { readonly error: string }> {
+  try {
+    const res = await apiFetch("/api/workbench/fs/mkdir", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ relPath }),
+    });
+    if (!res.ok) return { error: await refusal(res, `Could not create folder ${relPath}`) };
+    return (await res.json()) as { ok: true; relPath: string };
+  } catch {
+    return { error: "Could not create folder. Check your connection to nitpickd." };
+  }
+}
+
+export async function deletePath(
+  relPath: string,
+  recursive = false,
+): Promise<DeleteResult | { readonly error: string }> {
+  try {
+    const res = await apiFetch("/api/workbench/fs/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ relPath, recursive }),
+    });
+    if (!res.ok) return { error: await refusal(res, `Could not delete ${relPath}`) };
+    return (await res.json()) as DeleteResult;
+  } catch {
+    return { error: "Could not delete entry. Check your connection to nitpickd." };
+  }
+}
+
+export async function renamePath(opts: {
+  readonly fromRelPath: string;
+  readonly toRelPath: string;
+  readonly updateRefs?: boolean;
+  readonly moduleDrafts?: Readonly<Record<string, string>>;
+}): Promise<RenameResult | { readonly error: string }> {
+  try {
+    const res = await apiFetch("/api/workbench/fs/rename", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fromRelPath: opts.fromRelPath,
+        toRelPath: opts.toRelPath,
+        updateRefs: opts.updateRefs ?? true,
+        moduleDrafts: opts.moduleDrafts ?? {},
+      }),
+    });
+    if (!res.ok) return { error: await refusal(res, `Could not rename ${opts.fromRelPath}`) };
+    return (await res.json()) as RenameResult;
+  } catch {
+    return { error: "Could not rename entry. Check your connection to nitpickd." };
   }
 }
 

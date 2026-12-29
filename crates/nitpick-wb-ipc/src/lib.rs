@@ -463,6 +463,32 @@ impl WorkbenchStateStore {
         Ok(())
     }
 
+    pub fn remove_unsaved_buffer(&self, rel_path: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.unsaved_buffers.remove(rel_path);
+            guard.context.open_tabs.retain(|t| t != rel_path);
+            if guard.context.active_file_rel_path.as_deref() == Some(rel_path) {
+                guard.context.active_file_rel_path = None;
+            }
+        }
+    }
+
+    pub fn move_unsaved_buffer(&self, from_rel: &str, to_rel: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(content) = guard.unsaved_buffers.remove(from_rel) {
+                guard.unsaved_buffers.insert(to_rel.to_owned(), content);
+            }
+            for tab in &mut guard.context.open_tabs {
+                if tab == from_rel {
+                    *tab = to_rel.to_owned();
+                }
+            }
+            if guard.context.active_file_rel_path.as_deref() == Some(from_rel) {
+                guard.context.active_file_rel_path = Some(to_rel.to_owned());
+            }
+        }
+    }
+
     pub fn read_buffer(
         &self,
         rel_path: &str,

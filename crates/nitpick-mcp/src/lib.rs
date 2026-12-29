@@ -5,6 +5,7 @@ pub mod auth;
 pub mod catalog;
 pub mod doctor;
 mod drafts;
+mod fs_ops;
 mod names;
 pub mod tools;
 pub mod transport;
@@ -1167,6 +1168,197 @@ mod tests {
                 assert!(why.contains("60") && why.contains("200"), "{answer}");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explorer_lists_all_project_files_and_dirs_and_rejects_binary_reads(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        std::fs::create_dir_all(dir.path().join("src/empty"))?;
+        std::fs::write(dir.path().join("src/main.npk"), "mod:main;\n")?;
+        std::fs::write(dir.path().join("Makefile"), "all:\n\techo hi\n")?;
+        std::fs::write(dir.path().join("blob.bin"), [0xff_u8, 0x00, 0xfe])?;
+
+        let (st, list) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            list["files"],
+            json!(["Makefile", "blob.bin", "src/main.npk"])
+        );
+        assert_eq!(list["dirs"], json!(["src", "src/empty"]));
+
+        // Text files outside .npk/.toml/.md open cleanly.
+        let (st, text) = get_json(&app, &token, "/api/workbench/file?relPath=Makefile").await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(text["content"], "all:\n\techo hi\n");
+
+        // Binary files and folders return clean 400 errors.
+        let (st, bin_err) = get_json(&app, &token, "/api/workbench/file?relPath=blob.bin").await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(
+            bin_err["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("binary")),
+            "{bin_err}"
+        );
+        let (st, dir_err) = get_json(&app, &token, "/api/workbench/file?relPath=src").await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(
+            dir_err["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("folder")),
+            "{dir_err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fs_routes_create_rename_update_npk_refs_and_delete_safely(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        std::fs::create_dir_all(dir.path().join("src"))?;
+        std::fs::write(
+            dir.path().join("src/helper.npk"),
+            "mod:helper;\npub func:one = int32() never fails { pass 1i32; };\n",
+        )?;
+        std::fs::write(
+            dir.path().join("src/util.npk"),
+            "mod:util;\nuse \"./helper.npk\".*;\npub func:two = int32() never fails { pass raw one() + 1i32; };\n",
+        )?;
+        std::fs::write(
+            dir.path().join("src/main.npk"),
+            "mod:main;\nuse \"./util.npk\".{two};\nfunc:main = int32() { exit raw two(); };\n",
+        )?;
+        std::fs::write(
+            dir.path().join("src/draft_user.npk"),
+            "mod:draft_user;\nuse \"./util.npk\".*;\n",
+        )?;
+
+        // Unauthenticated requests (or wrong token) are refused on all /fs/* routes.
+        for route in [
+            "/api/workbench/fs/mkdir",
+            "/api/workbench/fs/rename",
+            "/api/workbench/fs/delete",
+        ] {
+            let (st, _) = post_json(&app, "wrong-token", route, "{}".into()).await?;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{route}");
+        }
+
+        // Create folder, refuse duplicate and unsafe paths.
+        let (st, body) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/mkdir",
+            json!({"relPath": "src/core"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(dir.path().join("src/core").is_dir());
+
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/mkdir",
+            json!({"relPath": "src/core"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        for bad in ["../escape", ".git/hooks", ".nitpick/bad"] {
+            let (st, _) = post_json(
+                &app,
+                &token,
+                "/api/workbench/fs/mkdir",
+                json!({"relPath": bad}).to_string(),
+            )
+            .await?;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // Move and rename src/util.npk -> src/core/calc.npk while src/draft_user.npk
+        // has unsaved changes: clean files update on disk, dirty buffer gets draftEdits.
+        let draft_text = "mod:draft_user;\n// unsaved\nuse \"./util.npk\".*;\n";
+        let (st, moved) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/rename",
+            json!({
+                "fromRelPath": "src/util.npk",
+                "toRelPath": "src/core/calc.npk",
+                "updateRefs": true,
+                "moduleDrafts": { "src/draft_user.npk": draft_text }
+            })
+            .to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{moved}");
+        assert!(!dir.path().join("src/util.npk").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/core/calc.npk"))?,
+            "mod:calc;\nuse \"../helper.npk\".*;\npub func:two = int32() never fails { pass raw one() + 1i32; };\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/main.npk"))?,
+            "mod:main;\nuse \"./core/calc.npk\".{two};\nfunc:main = int32() { exit raw two(); };\n"
+        );
+        // Dirty buffer on disk was NOT overwritten; instead draftEdits returned.
+        assert!(
+            std::fs::read_to_string(dir.path().join("src/draft_user.npk"))?
+                .contains("\"./util.npk\""),
+            "dirty file on disk must not be overwritten"
+        );
+        assert_eq!(
+            moved["draftEdits"]["src/draft_user.npk"],
+            json!([{
+                "range": { "startLine": 3, "startCol": 5, "endLine": 3, "endCol": 17 },
+                "newText": "\"./core/calc.npk\""
+            }])
+        );
+
+        // Moving a folder into itself is refused; moving to a new path updates imports.
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/rename",
+            json!({"fromRelPath": "src/core", "toRelPath": "src/core/nested"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, folder_move) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/rename",
+            json!({"fromRelPath": "src/core", "toRelPath": "src/math"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{folder_move}");
+        assert!(dir.path().join("src/math/calc.npk").is_file());
+        assert!(std::fs::read_to_string(dir.path().join("src/main.npk"))?
+            .contains("use \"./math/calc.npk\".{two};"));
+
+        // Deleting a non-empty folder requires recursive = true.
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/delete",
+            json!({"relPath": "src/math", "recursive": false}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(dir.path().join("src/math/calc.npk").exists());
+
+        let (st, del) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/delete",
+            json!({"relPath": "src/math", "recursive": true}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{del}");
+        assert!(!dir.path().join("src/math").exists());
+        assert_eq!(del["files"], json!(["src/math/calc.npk"]));
         Ok(())
     }
 }

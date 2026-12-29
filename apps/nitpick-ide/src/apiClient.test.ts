@@ -2,14 +2,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adoptUiToken,
   analyzeCode,
+  createFolder,
+  deletePath,
   dropDraft,
   evalLimitSamples,
   fetchChat,
   fetchDrafts,
+  fetchFileResult,
   fetchFiles,
   fetchOllamaModels,
   formatCode,
   keepDraft,
+  renamePath,
   saveFile,
 } from "./apiClient.js";
 
@@ -295,5 +299,56 @@ describe("local models", () => {
     expect(await fetchOllamaModels()).toEqual([]);
     answer({ models: [], reachable: false, detail: "Ollama unreachable: refused" });
     expect(await fetchOllamaModels()).toBeNull();
+  });
+});
+
+describe("filesystem explorer routes", () => {
+  it("creates folders, renames with draft payload, deletes, and surfaces binary read errors", async () => {
+    answerWith(200, '{"ok":true,"relPath":"src/sub"}', "application/json");
+    expect(await createFolder("src/sub")).toEqual({ ok: true, relPath: "src/sub" });
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe("/api/workbench/fs/mkdir");
+
+    answerWith(
+      200,
+      JSON.stringify({
+        ok: true,
+        fromRelPath: "src/a.npk",
+        toRelPath: "src/b.npk",
+        isDir: false,
+        moved: [{ from: "src/a.npk", to: "src/b.npk" }],
+        updatedFiles: ["src/main.npk"],
+        draftEdits: {},
+      }),
+      "application/json",
+    );
+    const moved = await renamePath({
+      fromRelPath: "src/a.npk",
+      toRelPath: "src/b.npk",
+      updateRefs: true,
+      moduleDrafts: { "src/a.npk": "mod:a;\n" },
+    });
+    expect(moved).toMatchObject({ ok: true, updatedFiles: ["src/main.npk"] });
+    const [url, init] = vi.mocked(fetch).mock.calls[0]!;
+    expect(url).toBe("/api/workbench/fs/rename");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      fromRelPath: "src/a.npk",
+      toRelPath: "src/b.npk",
+      updateRefs: true,
+      moduleDrafts: { "src/a.npk": "mod:a;\n" },
+    });
+
+    answerWith(409, '{"error":"Folder src/sub is not empty"}', "application/json");
+    expect(await deletePath("src/sub", false)).toEqual({
+      error: "Folder src/sub is not empty",
+    });
+
+    answerWith(
+      400,
+      '{"error":"blob.bin is binary (not UTF-8 text) and cannot be opened in the editor"}',
+      "application/json",
+    );
+    expect(await fetchFileResult("blob.bin")).toEqual({
+      error: "blob.bin is binary (not UTF-8 text) and cannot be opened in the editor",
+    });
   });
 });

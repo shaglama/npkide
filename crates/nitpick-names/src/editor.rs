@@ -10,6 +10,7 @@ use nitpick_syntax::{in_prose, LineIndex, SyntaxKind, KEYWORDS};
 use serde::Serialize;
 
 use crate::file::{Decl, DeclKind, FileNames, Role, Source, Span, Taken};
+use crate::move_file::{plan_file_moves, FileEdit};
 use crate::project::{normalise, Files, Meaning, Project, Target};
 use crate::rename::{Place, Reach};
 use crate::store::{passed_over, OpenFiles, Store, Symbol, View};
@@ -570,6 +571,18 @@ impl<'a> Editor<'a> {
             }
         }
         Ok(places)
+    }
+
+    /// Plans `mod:` header and `use`/`mod:` import updates across the open
+    /// folders for a batch of `.npk` path moves (`old_path -> new_path`).
+    pub fn plan_file_moves(
+        &self,
+        moved: &BTreeMap<PathBuf, PathBuf>,
+    ) -> BTreeMap<PathBuf, Vec<FileEdit>> {
+        let listing = self.view.store.list(self.folders);
+        let mut files = listing.files.clone();
+        files.extend(self.view.open.paths().cloned());
+        plan_file_moves(&self.view, &files, moved)
     }
 
     /// The declarations of a file, each with what is written inside it.

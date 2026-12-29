@@ -15,6 +15,16 @@ export {
   type OfflineDocsPaneProps,
 } from "./OfflineDocsPane.js";
 export { Markdown, type MarkdownProps } from "./Markdown.js";
+export { FileExplorerPane, type FileExplorerPaneProps } from "./FileExplorerPane.js";
+export {
+  ancestorDirs,
+  buildFileTree,
+  dropDestination,
+  filterFileTree,
+  flattenVisibleTree,
+  type FileDiagnosticCount,
+  type TreeNode,
+} from "./fileTree.js";
 export { FindPane, type FindGroup, type FindPaneProps, type FindRow } from "./FindPane.js";
 export { SettingsPane, type DoctorEntry, type SettingsPaneProps } from "./SettingsPane.js";
 export {

@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use nitpick_names::{
-    normalise, Candidate, Description, Editor, Entry, OpenFiles, Place, Span, Store,
+    normalise, Candidate, Description, Editor, Entry, FileEdit, OpenFiles, Place, Span, Store,
 };
 use nitpick_proto::domain::CodeFix;
 use nitpick_syntax::LineIndex;
@@ -164,6 +164,17 @@ impl Asked {
             &self.open,
             std::slice::from_ref(&self.root),
         )
+    }
+
+    pub(crate) fn plan_file_moves(
+        &self,
+        moved: &BTreeMap<PathBuf, PathBuf>,
+    ) -> BTreeMap<PathBuf, Vec<FileEdit>> {
+        self.editor().plan_file_moves(moved)
+    }
+
+    pub(crate) fn text_of(&self, path: &Path) -> Option<String> {
+        self.editor().with_text(path, str::to_owned)
     }
 
     /// The path the workbench opens a file by. One outside the workspace,

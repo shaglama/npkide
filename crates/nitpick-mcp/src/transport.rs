@@ -63,6 +63,7 @@ pub struct AppState {
     /// own proposals or write files through the unauthenticated UI routes.
     pub ui_token: String,
     pub ui_dist: Option<PathBuf>,
+    pub(crate) state_dir: PathBuf,
     pub syntax: Arc<SyntaxEngine>,
     pub formatter: Arc<NitpickFormatter>,
     pub manifest: Arc<WorkspaceManifestService>,
@@ -165,6 +166,7 @@ impl AppState {
             docs: Arc::new(docs),
             names: Arc::default(),
             drafts: Arc::new(DraftStore::new(&state_dir)),
+            state_dir,
             wb: Arc::new(WorkbenchStateStore::new(workspace_root)),
             chat: Arc::new(chat),
             outbound: Arc::new(OutboundHarnessService::default()),
@@ -274,6 +276,12 @@ pub fn build_router(state: AppState) -> Router {
                 get(api_read_file)
                     .post(api_write_file)
                     .layer(source_limit()),
+            )
+            .route("/api/workbench/fs/mkdir", post(crate::fs_ops::api_mkdir))
+            .route("/api/workbench/fs/delete", post(crate::fs_ops::api_delete))
+            .route(
+                "/api/workbench/fs/rename",
+                post(crate::fs_ops::api_rename).layer(source_limit()),
             )
             .route(
                 "/api/workbench/drafts",
@@ -537,15 +545,22 @@ fn tool_report() -> Json<Value> {
 /// Most files the workbench's file list holds.
 pub(crate) const MAX_LISTED_FILES: usize = 4_000;
 
-/// The project's `.npk`, `.toml` and `.md` files, sorted, and whether a limit
-/// left some out.
+/// Most folders the workbench's file list holds.
+const MAX_LISTED_DIRS: usize = 2_000;
+
+/// Maximum size of a single file the editor opens over `/api/workbench/file`.
+const MAX_EDITOR_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The project's regular files and folders, sorted, and whether a limit left
+/// some out.
 ///
 /// Folders near the top are read first and hidden ones last, so what a limit
 /// leaves out is deep down or in a cache, not `src/main.npk`.
-fn list_ws_files(root: &Path) -> (Vec<String>, bool) {
+fn list_ws_files(root: &Path, state_dir: &Path) -> (Vec<String>, Vec<String>, bool) {
     const MAX_VISITED: usize = 20_000;
     const MAX_DEPTH: usize = 24;
     let mut files = Vec::new();
+    let mut dirs = Vec::new();
     let mut visited = 0usize;
     let mut truncated = false;
     let mut folders = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
@@ -562,7 +577,8 @@ fn list_ws_files(root: &Path) -> (Vec<String>, bool) {
             .map(|entry| {
                 let name = entry.file_name();
                 let beside = |other: &str| entries.iter().any(|e| e.file_name() == other);
-                matches!(name.to_str(), Some(".git" | ".nitpick"))
+                entry.path() == state_dir
+                    || matches!(name.to_str(), Some(".git" | ".nitpick"))
                     || nitpick_hir::is_filled_by_tools(&name.to_string_lossy(), beside)
             })
             .collect();
@@ -582,6 +598,13 @@ fn list_ws_files(root: &Path) -> (Vec<String>, bool) {
             };
             let path = entry.path();
             if kind.is_dir() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    if dirs.len() < MAX_LISTED_DIRS {
+                        dirs.push(rel.to_string_lossy().replace('\\', "/"));
+                    } else {
+                        truncated = true;
+                    }
+                }
                 if depth >= MAX_DEPTH {
                     truncated = true;
                 } else if name.starts_with('.') || hidden_below(root, &folder) {
@@ -589,24 +612,20 @@ fn list_ws_files(root: &Path) -> (Vec<String>, bool) {
                 } else {
                     folders.push_back((path, depth + 1));
                 }
-            } else if kind.is_file()
-                && matches!(
-                    path.extension().and_then(|s| s.to_str()),
-                    Some("npk" | "toml" | "md")
-                )
-            {
+            } else if kind.is_file() {
                 if files.len() >= MAX_LISTED_FILES {
                     truncated = true;
                     break 'folders;
                 }
                 if let Ok(rel) = path.strip_prefix(root) {
-                    files.push(rel.display().to_string());
+                    files.push(rel.to_string_lossy().replace('\\', "/"));
                 }
             }
         }
     }
     files.sort();
-    (files, truncated)
+    dirs.sort();
+    (files, dirs, truncated)
 }
 
 /// Whether `folder` is a hidden folder of the project or lies in one.
@@ -652,12 +671,16 @@ async fn api_watch_files(State(state): State<AppState>, Json(req): Json<WatchReq
             .iter()
             .filter_map(|rel| Some((rel.clone(), now(rel)?)))
             .collect();
-        (list_ws_files(state.wb.workspace_root()), on_disk)
+        (
+            list_ws_files(state.wb.workspace_root(), &state.state_dir),
+            on_disk,
+        )
     };
-    let ((files, truncated), on_disk) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    let ((files, dirs, truncated), on_disk) =
+        tokio::task::spawn_blocking(look).await.unwrap_or_default();
     Json(json!({
         "workspaceRoot": root, "workspace": workspace,
-        "files": files, "truncated": truncated, "onDisk": on_disk,
+        "files": files, "dirs": dirs, "truncated": truncated, "onDisk": on_disk,
     }))
 }
 
@@ -668,6 +691,36 @@ struct RelPathQuery {
 }
 
 async fn api_read_file(State(state): State<AppState>, Query(q): Query<RelPathQuery>) -> Response {
+    let full = match state.wb.resolve(&q.rel_path) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if !state.wb.unsaved_buffers().contains_key(&q.rel_path) {
+        if let Ok(meta) = fs::metadata(&full) {
+            if meta.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("{} is a folder", q.rel_path) })),
+                )
+                    .into_response();
+            }
+            if meta.len() > MAX_EDITOR_FILE_BYTES {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("{} is larger than 4 MiB and cannot be opened in the editor", q.rel_path)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     match state.wb.read_buffer(&q.rel_path, true) {
         Ok((content, is_dirty, sha256)) => {
             let formatted = is_formatted(&state, &q.rel_path, &content).await;
@@ -677,11 +730,18 @@ async fn api_read_file(State(state): State<AppState>, Query(q): Query<RelPathQue
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let detail = err.to_string();
+            let message = if detail.contains("valid UTF-8") {
+                format!(
+                    "{} is binary (not UTF-8 text) and cannot be opened in the editor",
+                    q.rel_path
+                )
+            } else {
+                detail
+            };
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+        }
     }
 }
 
