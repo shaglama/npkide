@@ -50,6 +50,30 @@ pub struct RunnableExample {
     pub source: String,
 }
 
+/// The beginning of a section. Of a longer one it is whole lines, or whole
+/// sentences where a paragraph is one long line, so that no word and no mark is
+/// cut in two, and it ends with an ellipsis.
+fn excerpt(markdown: &str) -> String {
+    let Some((end, _)) = markdown.char_indices().nth(EXCERPT_CHARS) else {
+        return markdown.to_owned();
+    };
+    match markdown[..end].rfind('\n').filter(|at| at * 2 > end) {
+        Some(at) => format!("{}\n…", markdown[..at].trim_end()),
+        None => cards::shortened(markdown, EXCERPT_CHARS),
+    }
+}
+
+/// The name by which a link refers to a heading, by GitHub's rule: the words
+/// in lower case, without their marks and joined by hyphens.
+fn anchor_of(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
 fn storage(error: impl std::fmt::Display) -> NitpickProtoError {
     NitpickProtoError::StorageOrIo {
         detail: format!("docs index: {error}"),
@@ -234,6 +258,41 @@ impl OfflineDocsIndex {
         })
     }
 
+    /// The section that a link in section `id` leads to, whole. Such a link
+    /// names a file beside its own and may name a heading in it, as in
+    /// `10_MODULES.md#sealed-and-hidden-fields`. `None` when the bundle does
+    /// not have that file.
+    pub fn linked_section(&self, id: u32, link: &str) -> Option<DocSection> {
+        let from = self.sections.get(usize::try_from(id).ok()?)?;
+        let (file, anchor) = link.split_once('#').unwrap_or((link, ""));
+        let path = if file.is_empty() {
+            from.rel_path.clone()
+        } else {
+            let mut folders: Vec<&str> = from.rel_path.split('/').collect();
+            folders.pop();
+            for part in file.split('/') {
+                match part {
+                    "." => {}
+                    ".." => {
+                        folders.pop()?;
+                    }
+                    _ => folders.push(part),
+                }
+            }
+            folders.join("/")
+        };
+        let mut file = (0u32..)
+            .zip(&self.sections)
+            .filter(|(_, s)| s.source_kind == from.source_kind && s.rel_path == path)
+            .peekable();
+        // A heading that has been renamed since still leads to its page.
+        let (top, _) = *file.peek()?;
+        let named = file
+            .find(|(_, s)| !anchor.is_empty() && anchor_of(&s.title) == anchor)
+            .map(|(id, _)| id);
+        self.section(named.unwrap_or(top))
+    }
+
     /// The best match for a query, whole, for a reader that wants one page.
     pub fn best_section(&self, query: &str) -> ProtoResult<Option<DocSection>> {
         let best = self.find(query)?.first().copied();
@@ -293,7 +352,7 @@ impl OfflineDocsIndex {
             tutorial_rel_path: tutorial.then(|| section.rel_path.clone()),
             spec_rel_path: (!tutorial).then(|| section.rel_path.clone()),
             decision_ids: section.decisions.clone(),
-            markdown_excerpt: section.markdown.chars().take(EXCERPT_CHARS).collect(),
+            markdown_excerpt: excerpt(&section.markdown),
             runnable_example_id: None,
             section_id: u32::try_from(id).ok(),
         })
@@ -652,6 +711,89 @@ mod tests {
         );
         assert_eq!(idx.section(5).and_then(|s| s.previous_id), None);
         assert!(idx.section(6).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_excerpt_ends_where_a_line_or_a_sentence_does() -> ProtoResult<()> {
+        assert_eq!(excerpt("## Short\n\nAll of it."), "## Short\n\nAll of it.");
+        let row = format!("| `a` | {} |\n", "x".repeat(90));
+        let table = format!("## T\n\n| A | B |\n|---|---|\n{}", row.repeat(9));
+        assert!(table.starts_with(excerpt(&table).trim_end_matches('…')));
+        assert!(excerpt(&table).ends_with("x |\n…"), "{}", excerpt(&table));
+        let sentence = "Größe is a `name` as any other. ";
+        let paragraph = format!("## P\n\n{}", sentence.repeat(40));
+        assert!(excerpt(&paragraph).ends_with("any other. …"));
+        assert_eq!(excerpt(&"é".repeat(601)), format!("{} …", "é".repeat(600)));
+
+        let idx = OfflineDocsIndex::from_bundled()?;
+        for (id, section) in idx.sections.iter().enumerate() {
+            let shown = idx.card(id).map(|c| c.markdown_excerpt);
+            let shown = shown.ok_or_else(|| storage("no card"))?;
+            let length = shown.chars().count();
+            assert!(length <= EXCERPT_CHARS + 2, "{}: {length}", section.title);
+            let whole = section.markdown.chars().count() <= EXCERPT_CHARS;
+            assert_eq!(shown == section.markdown, whole, "{}", section.title);
+            assert!(whole || shown.ends_with('…'), "{}", section.title);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_leads_to_the_section_it_names() -> ProtoResult<()> {
+        let bundle = serde_json::json!({
+            "entries": [
+                entry("docs/a.md", "Start", 1, "see [b](b.md)"),
+                entry("docs/a.md", "`pick`, and *more*: all of it", 2, "arms"),
+                entry("docs/b.md", "Other", 1, "intro"),
+                entry("docs/b.md", "Snake_case and Größe", 3, "detail"),
+                entry("top.md", "Top", 1, "above"),
+            ],
+            "examples": [],
+        });
+        let idx = OfflineDocsIndex::from_json(&bundle.to_string())?;
+        let led = |from, link| idx.linked_section(from, link).map(|s| s.id);
+        assert_eq!(led(0, "b.md"), Some(2));
+        assert_eq!(led(0, "./b.md#snake_case-and-größe"), Some(3));
+        assert_eq!(led(0, "#pick-and-more-all-of-it"), Some(1));
+        assert_eq!(led(3, "../top.md"), Some(4));
+        assert_eq!(led(4, "docs/a.md"), Some(0));
+        // A heading that is gone leads to its page, a missing page nowhere.
+        assert_eq!(led(0, "b.md#renamed-since"), Some(2));
+        for nowhere in ["c.md", "../../b.md", "../b.md", "b.md/../../../x"] {
+            assert_eq!(led(4, nowhere), None, "{nowhere}");
+        }
+        assert_eq!(led(9, "b.md"), None);
+        Ok(())
+    }
+
+    /// Of the pages that the bundled documents link to, only the readmes of
+    /// the examples are not in the bundle.
+    #[test]
+    fn links_between_the_bundled_documents_lead_somewhere() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        let mut followed = 0;
+        for (id, section) in (0u32..).zip(&idx.sections) {
+            for link in section.markdown.split("](").skip(1) {
+                let link = link.split(')').next().unwrap_or_default();
+                let file = link.split('#').next().unwrap_or_default();
+                if !(file.ends_with(".md") || link.starts_with('#')) || link.contains(':') {
+                    continue;
+                }
+                let found = idx.linked_section(id, link);
+                if link.starts_with("examples/") {
+                    assert!(found.is_none(), "{link}");
+                    continue;
+                }
+                let led = found.ok_or_else(|| storage(format!("{link} leads nowhere")))?;
+                assert!(file.is_empty() || led.rel_path.ends_with(file), "{link}");
+                if let Some((_, anchor)) = link.split_once('#') {
+                    assert_eq!(anchor_of(&led.title), anchor, "{link}");
+                }
+                followed += 1;
+            }
+        }
+        assert!(followed > 50, "only {followed} links were looked at");
         Ok(())
     }
 

@@ -206,7 +206,9 @@ describe("Offline docs", () => {
         onCloseSection={() => undefined}
       />,
     );
-    expect(reader).toContain("Why `(*)` counts for nothing");
+    expect(reader).toContain('Why <code class="npk-code-inline">(*)</code> counts for nothing</h5>');
+    // Its title stands above the text once, not twice.
+    expect(reader.split(MOCK_DOC_SECTION.title)).toHaveLength(2);
     expect(reader).toContain("Back to results");
     expect(reader).not.toContain("Results (1)");
     const last = renderToStaticMarkup(

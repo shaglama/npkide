@@ -1,5 +1,6 @@
 import type { ChatMessageRecord } from "@nitpick/protocol";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Markdown, type MarkdownProps } from "./Markdown.js";
 
 export interface UiChatMessage extends Pick<
   ChatMessageRecord,
@@ -7,6 +8,19 @@ export interface UiChatMessage extends Pick<
 > {
   /** ISO-8601 UTC, or `epoch:<seconds>` in chats stored before 0.0.3. */
   readonly timestampUtc?: string;
+}
+
+/** The place in the project that a link in a message names: `src/a.npk`,
+ *  `src/a.npk:12` or `src/a.npk#L12`. */
+export function linkedPlace(link: string): { readonly relPath: string; readonly line: number } {
+  const [, file = link, line] = /^(.*?)(?::|#L)(\d+)(?:[-:].*)?$/.exec(link) ?? [];
+  let relPath = file.replace(/^\.\//, "").replace(/#.*$/, "");
+  try {
+    relPath = decodeURIComponent(relPath);
+  } catch {
+    // A percent sign of its own: the name is meant as it stands.
+  }
+  return { relPath, line: line ? Number(line) : 1 };
 }
 
 /** A message's time of day in the reader's zone, or nothing if it has none. */
@@ -64,7 +78,7 @@ export interface InvertedChatDockProps {
   readonly onSendMessage?: (markdown: string) => Promise<boolean> | boolean | void;
   readonly onApproveProposal?: (proposalId: string) => void;
   readonly onRejectProposal?: (proposalId: string, feedback?: string) => void;
-  readonly onOpenFile?: (relPath: string) => void;
+  readonly onOpenFile?: (relPath: string, line: number) => void;
   readonly proposalError?: string | null;
   /** Proposal whose decision is in flight; its buttons are disabled. */
   readonly busyProposalId?: string | null;
@@ -154,13 +168,15 @@ function PendingProposal({
   onApprove,
   onReject,
   onOpenFile,
+  links,
 }: {
   proposal: UiDiffProposal;
   reasons: Map<string, string>;
   busy: boolean;
   onApprove: () => void;
   onReject: (feedback?: string) => void;
-  onOpenFile: ((relPath: string) => void) | undefined;
+  onOpenFile: InvertedChatDockProps["onOpenFile"];
+  links: Pick<MarkdownProps, "onFollow">;
 }) {
   const { request } = proposal;
   const [reason, write] = useUnsent(reasons, proposal.proposalId);
@@ -170,14 +186,16 @@ function PendingProposal({
         <strong>{request.title}</strong>
         <span className="npk-badge npk-badge-warn">{request.agentBadge}</span>
       </div>
-      <div className="npk-sub">{request.rationaleMarkdown}</div>
+      <div className="npk-sub">
+        <Markdown message text={request.rationaleMarkdown} {...links} />
+      </div>
       {request.hunks.map((h, idx) => (
         <div key={`${h.relPath}-${idx}`}>
           {onOpenFile ? (
             <button
               type="button"
               className="npk-link-btn npk-sub"
-              onClick={() => onOpenFile(h.relPath)}
+              onClick={() => onOpenFile(h.relPath, 1)}
             >
               {h.relPath}
             </button>
@@ -239,7 +257,8 @@ export function InvertedChatDock({
   const [sending, setSending] = useState(false);
   const pending = proposals.filter((p) => p.status === "pending_user_approval");
   const resolved = proposals.filter((p) => p.status !== "pending_user_approval");
-  const allThreads = threads.includes(threadId) ? threads : [...threads, threadId];
+  // A new thread is known to the daemon from its first message on.
+  const allThreads = [...new Set([...threads, ...texts.keys(), threadId])];
 
   // Quick choices belong only to the very last message in the thread.
   const latestMessage = messages.at(-1);
@@ -268,6 +287,16 @@ export function InvertedChatDock({
     sized.observe(box);
     return () => sized.disconnect();
   }, []);
+
+  // The same function each time, so that messages are not drawn again when
+  // something else in the pane changes.
+  const openFile = useRef(onOpenFile);
+  openFile.current = onOpenFile;
+  const openLink = useCallback((link: string) => {
+    const { relPath, line } = linkedPlace(link);
+    openFile.current?.(relPath, line);
+  }, []);
+  const links = onOpenFile ? { onFollow: openLink } : {};
 
   /** Returns whether the message was sent. */
   async function send(markdown: string): Promise<boolean> {
@@ -367,6 +396,7 @@ export function InvertedChatDock({
               onApprove={() => onApproveProposal?.(p.proposalId)}
               onReject={(feedback) => onRejectProposal?.(p.proposalId, feedback)}
               onOpenFile={onOpenFile}
+              links={links}
             />
           ))}
         </div>
@@ -417,7 +447,10 @@ export function InvertedChatDock({
                   {messageTime(m.timestampUtc)} #{m.seq}
                 </span>
               </div>
-              <div className="npk-chat-body">{m.markdown}</div>
+              {/* What a person typed is shown as they typed it. */}
+              <div className="npk-chat-body">
+                {m.role === "user" ? m.markdown : <Markdown message text={m.markdown} {...links} />}
+              </div>
               {m === latestMessage && m.quickChoices?.length ? (
                 <div
                   role="group"

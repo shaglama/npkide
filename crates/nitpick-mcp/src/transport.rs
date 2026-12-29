@@ -1146,6 +1146,8 @@ async fn api_docs_search(State(state): State<AppState>, Query(q): Query<DocsQuer
 #[derive(Debug, Deserialize)]
 struct SectionQuery {
     id: u32,
+    /// A link in that section, to answer with the section it leads to.
+    link: Option<String>,
 }
 
 /// One section of the offline reference, whole, for the Docs pane's reader.
@@ -1153,7 +1155,11 @@ async fn api_docs_section(
     State(state): State<AppState>,
     Query(q): Query<SectionQuery>,
 ) -> Response {
-    match state.docs.section(q.id) {
+    let section = match &q.link {
+        Some(link) => state.docs.linked_section(q.id, link),
+        None => state.docs.section(q.id),
+    };
+    match section {
         Some(section) => (
             StatusCode::OK,
             Json(serde_json::to_value(section).unwrap_or_default()),

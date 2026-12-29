@@ -14,10 +14,12 @@ export {
   type OfflineDocsExample,
   type OfflineDocsPaneProps,
 } from "./OfflineDocsPane.js";
+export { Markdown, type MarkdownProps } from "./Markdown.js";
 export { FindPane, type FindGroup, type FindPaneProps, type FindRow } from "./FindPane.js";
 export { SettingsPane, type DoctorEntry, type SettingsPaneProps } from "./SettingsPane.js";
 export {
   InvertedChatDock,
+  linkedPlace,
   noUnsentTexts,
   type InvertedChatDockProps,
   type UnsentTexts,

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { agent, openBrowser, parts, project, serve } from "./workbench.mjs";
 
 const work = await project();
-await writeFile(join(work.root, "main.npk"), "mod:main;\n");
+await writeFile(join(work.root, "main.npk"), "mod:main;\n\n// one\n// two\n// three\n");
 let daemon, browser, page;
 try {
   daemon = await serve(work);
@@ -77,6 +77,19 @@ try {
   await said("An answer").waitFor({ timeout: 2500 });
   const last = await messages.allTextContents();
   assert.deepEqual(last.slice(-3), ["one\ntwo\n  three", "An answer", "And another thing"]);
+
+  // --- An agent's marks are read, and its links open the place they name ----------
+  await post(
+    "marks",
+    `See [the note](main.npk#L4), [this one](${work.root}/main.npk:5) and \`relay\`:\n\n- **first**\n- <b>second</b>`,
+  );
+  const marks = messages.filter({ hasText: "See the note" });
+  await marks.locator("li strong").getByText("first", { exact: true }).waitFor();
+  assert.equal(await marks.locator("li").nth(1).textContent(), "<b>second</b>");
+  await marks.getByRole("button", { name: "the note" }).click();
+  await page.getByText("Ln 4, Col 1").waitFor();
+  await marks.getByRole("button", { name: "this one" }).click();
+  await page.getByText("Ln 5, Col 1").waitFor();
 
   // --- A chat without news costs next to nothing ----------------------------------
   const answers = [];

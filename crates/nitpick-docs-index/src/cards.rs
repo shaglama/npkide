@@ -57,7 +57,7 @@ const OPERATOR_REFERENCE: &str = "OP_REFERENCE.md";
 
 /// The longest description shown on a card. The full row is one click away
 /// in the Docs pane; a hover is for the first two sentences.
-const DESCRIPTION_CHARS: usize = 480;
+pub(crate) const DESCRIPTION_CHARS: usize = 480;
 
 /// Splits a Markdown table row into its cells. A `\|` is a literal bar
 /// inside a cell, which is how the reference writes `?|` and `||`.
@@ -158,12 +158,12 @@ pub(crate) fn read_operator_cards<'a>(
     cards
 }
 
-/// The first sentences of a description, up to the card's length.
-pub(crate) fn shortened(description: &str) -> String {
-    if description.chars().count() <= DESCRIPTION_CHARS {
-        return description.to_owned();
+/// The first sentences of a text, up to that many characters.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
     }
-    let head: String = description.chars().take(DESCRIPTION_CHARS).collect();
+    let head: String = text.chars().take(limit).collect();
     // Stop after a whole sentence where there is one, and never inside a
     // code span or an emphasis, which would swallow the rest of the card.
     let cut = head
@@ -189,7 +189,7 @@ impl OperatorCard {
         let mut out = format!("**`{}`** — {}", self.spelling, self.name);
         if !self.description.is_empty() {
             out.push_str("\n\n");
-            out.push_str(&shortened(&self.description));
+            out.push_str(&shortened(&self.description, DESCRIPTION_CHARS));
         }
         if !self.example.is_empty() {
             out.push_str(&format!("\n\nExample: `{}`", self.example));
@@ -599,7 +599,7 @@ mod tests {
             "First sentence with `code`. {}",
             "More words here. ".repeat(60)
         );
-        let short = shortened(&long);
+        let short = shortened(&long, DESCRIPTION_CHARS);
         assert!(
             short.chars().count() <= DESCRIPTION_CHARS + 2,
             "{}",
@@ -607,7 +607,7 @@ mod tests {
         );
         assert!(short.ends_with(". …"), "{short}");
         assert_eq!(short.matches('`').count() % 2, 0);
-        assert_eq!(shortened("Short."), "Short.");
+        assert_eq!(shortened("Short.", DESCRIPTION_CHARS), "Short.");
     }
 
     #[test]

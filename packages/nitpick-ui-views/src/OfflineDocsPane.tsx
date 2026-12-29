@@ -1,5 +1,6 @@
 import type { DocCard, DocSection } from "@nitpick/protocol";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Markdown } from "./Markdown.js";
 
 export interface OfflineDocsExample {
   readonly id: string;
@@ -16,7 +17,8 @@ export interface OfflineDocsPaneProps {
   readonly section?: DocSection | null;
   readonly onSearch?: (query: string) => void;
   readonly onLoadExample?: (ex: OfflineDocsExample) => void;
-  readonly onOpenSection?: (sectionId: number) => void;
+  /** Opens a section, or the one that a link in it leads to. */
+  readonly onOpenSection?: (sectionId: number, link?: string) => void;
   readonly onCloseSection?: () => void;
 }
 
@@ -27,14 +29,19 @@ function SectionReader({
   onSearch,
 }: {
   readonly section: DocSection;
-  readonly onOpenSection?: (sectionId: number) => void;
+  readonly onOpenSection?: (sectionId: number, link?: string) => void;
   readonly onCloseSection?: () => void;
   readonly onSearch?: (query: string) => void;
 }) {
-  const { previousId, nextId } = section;
+  const { id, previousId, nextId } = section;
+  // A section is read from its beginning, wherever the page before it stood.
+  const top = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    top.current?.scrollIntoView?.({ block: "nearest" });
+  }, [id]);
   return (
     <div className="npk-section">
-      <div className="npk-inline-row">
+      <div className="npk-inline-row" ref={top}>
         {onCloseSection ? (
           <button type="button" className="npk-btn" onClick={onCloseSection}>
             Back to results
@@ -63,7 +70,9 @@ function SectionReader({
       </div>
       <div className="npk-card">
         <div className="npk-card-title-row">
-          <strong>{section.title}</strong>
+          <strong>
+            <Markdown inline text={section.title} />
+          </strong>
           <span className="npk-mono npk-sub">{section.relPath}</span>
         </div>
         {section.decisionIds.length > 0 ? (
@@ -87,7 +96,13 @@ function SectionReader({
             )}
           </div>
         ) : null}
-        <pre className="npk-pre npk-doc-section">{section.markdown}</pre>
+        <div className="npk-doc-section">
+          <Markdown
+            text={section.markdown}
+            heading={section.title}
+            {...(onOpenSection ? { onFollow: (link: string) => onOpenSection(id, link) } : {})}
+          />
+        </div>
       </div>
     </div>
   );
@@ -177,7 +192,9 @@ export function OfflineDocsPane({
               return (
                 <div key={`${doc.title}-${idx}`} className="npk-card">
                   <div className="npk-card-title-row">
-                    <strong>{doc.title}</strong>
+                    <strong>
+                      <Markdown inline text={doc.title} />
+                    </strong>
                     <span className="npk-mono npk-sub">
                       {doc.tutorialRelPath ?? doc.specRelPath ?? ""}
                     </span>
@@ -203,7 +220,13 @@ export function OfflineDocsPane({
                       )}
                     </div>
                   ) : null}
-                  <pre className="npk-pre">{doc.markdownExcerpt}</pre>
+                  <Markdown
+                    text={doc.markdownExcerpt}
+                    heading={doc.title}
+                    {...(sectionId !== null && onOpenSection
+                      ? { onFollow: (link: string) => onOpenSection(sectionId, link) }
+                      : {})}
+                  />
                   {sectionId !== null && onOpenSection ? (
                     <button
                       type="button"

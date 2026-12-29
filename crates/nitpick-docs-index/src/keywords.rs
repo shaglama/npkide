@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cards::{closed_fences, code_spans, shortened, table_cells};
+use crate::cards::{closed_fences, code_spans, shortened, table_cells, DESCRIPTION_CHARS};
 use crate::BundleEntry;
 
 /// What the documentation says about a keyword.
@@ -219,7 +219,8 @@ pub(crate) fn read_keyword_cards(sections: &[BundleEntry]) -> BTreeMap<String, K
         let text = if !start.is_empty() {
             passage(&section.markdown, start)
         } else if !example.is_empty() {
-            row.as_ref().map(|(_, meaning)| shortened(meaning))
+            row.as_ref()
+                .map(|(_, meaning)| shortened(meaning, DESCRIPTION_CHARS))
         } else {
             Some(beginning(&section.markdown))
         };
@@ -340,7 +341,7 @@ fn passage(markdown: &str, start: &str) -> Option<String> {
             text.truncate(at);
         }
     }
-    Some(shortened(&without_links(&text)))
+    Some(shortened(&without_links(&text), DESCRIPTION_CHARS))
 }
 
 /// The beginning of a section, without its heading: as many of its first

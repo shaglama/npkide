@@ -402,12 +402,13 @@ export function App() {
     if (data) setDocs(data);
     else setStatus("Docs search failed · showing previous results");
   }, []);
-  const openSection = useCallback(async (sectionId: number) => {
+  const openSection = useCallback(async (sectionId: number, link?: string) => {
     const id = ++searchId.current;
-    const section = await fetchDocSection(sectionId);
+    const section = await fetchDocSection(sectionId, link);
     if (id !== searchId.current) return;
     if (section) setDocSection(section);
-    else setStatus("Could not load that section of the reference");
+    else if (link === undefined) setStatus("Could not load that section of the reference");
+    else setStatus(`${link} is not part of the bundled reference`);
   }, []);
   const refreshChat = useCallback(async () => {
     const request = ++chatRequest.current;
@@ -1167,7 +1168,7 @@ export function App() {
         {...docs}
         section={docSection}
         onSearch={(q) => void search(q)}
-        onOpenSection={(id) => void openSection(id)}
+        onOpenSection={(id, link) => void openSection(id, link)}
         onCloseSection={() => {
           ++searchId.current;
           setDocSection(null);
@@ -1225,7 +1226,11 @@ export function App() {
         ollamaModels={models}
         busyProposalId={busyProposalId}
         proposalError={proposalError}
-        onOpenFile={(f) => goTo(f, 1, 1)}
+        onOpenFile={(f, l) => {
+          // An agent may name a file by its whole path.
+          const root = `${workspaceRoot}/`;
+          void goTo(f.startsWith(root) ? f.slice(root.length) : f, l, 1);
+        }}
         onSendMessage={async (msg) => {
           const sent = await postChat(msg, threadId);
           if (sent) await refreshChat();

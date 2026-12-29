@@ -129,13 +129,27 @@ try {
   await page.getByText("D-179", { exact: true }).first().waitFor();
   await button("Read whole section").first().click();
   await button("Back to results").waitFor();
-  await page.locator(".npk-doc-section").filter({ hasText: "D-179 —" }).waitFor();
+  const cards = page.locator(".npk-card");
+  const reading = (title) => cards.locator("strong").getByText(title).first().waitFor();
+  await reading("D-179 —");
   await button("Next section").click();
-  await page.locator(".npk-doc-section").filter({ hasText: "D-180 —" }).waitFor();
+  await reading("D-180 —");
   await button("Previous section").click();
-  await page.locator(".npk-doc-section").filter({ hasText: "D-179 —" }).waitFor();
+  await reading("D-179 —");
   await button("Back to results").click();
   await page.getByText(/^Results \(\d+\)$/).waitFor();
+  // A link from one page to another is followed to the heading it names.
+  await page.getByLabel("Search offline documentation").fill("declarations and modules");
+  await button("Search").click();
+  await cards
+    .filter({ hasText: "02_CHEAT_SHEET.md" })
+    .filter({ has: page.locator("strong", { hasText: "Declarations and modules" }) })
+    .getByRole("button", { name: "Read whole section" })
+    .click();
+  await cards.getByRole("button", { name: "sealed and hidden fields" }).click();
+  await reading("Sealed and hidden fields");
+  await cards.getByText("10_MODULES.md").waitFor();
+  assert.ok((await cards.locator("pre code").count()) > 0, "code stands apart from the text");
   await page.keyboard.press("Control+s");
   await status.filter({ hasText: "Saved hello.npk" }).waitFor();
   assert.match(await readFile(hello, "utf8"), /^\/\/ retained draft/);

@@ -271,7 +271,9 @@ def main() -> None:
                 f"{base_url}/api/workbench/docs/section?id={d142_card['sectionId']}"
             )
             d142 = json.loads(section_txt)
-            assert st == 200 and d142["markdown"].startswith(d142_card["markdownExcerpt"])
+            excerpt = d142_card["markdownExcerpt"]
+            assert excerpt.endswith("…"), excerpt
+            assert st == 200 and d142["markdown"].startswith(excerpt.rstrip(" \n…"))
             assert len(d142["markdown"]) > 4000 and "InvariantViolated" in d142["markdown"]
             st, _ = http_req(f"{base_url}/api/workbench/docs/section?id=999999")
             assert st == 404

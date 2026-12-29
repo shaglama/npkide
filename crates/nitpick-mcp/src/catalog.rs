@@ -50,7 +50,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             "Post a Markdown message to the person in the Anvil chat dock. This only speaks; it changes no file.",
             object(
                 json!({
-                    "markdown": text("The message, in Markdown."),
+                    "markdown": text("The message, in Markdown. A link such as [parse](src/parse.npk#L12) opens that line in Anvil. HTML shows as text and pictures are not loaded."),
                     "agentBadge": text(BADGE),
                     "threadId": text(THREAD),
                     "role": { "type": "string", "enum": ["assistant", "auditor", "system"], "description": "Who is speaking. Defaults to `assistant`." },

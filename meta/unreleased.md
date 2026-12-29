@@ -66,15 +66,17 @@ Who did the work:
 ## Reference
 
 - **The search finds what is asked for.** What teaches or specifies the language comes before the record of decisions. Operators such as `?!` can be searched for, which found nothing before, and so can error codes in their short form, `REACH-002`.
+- **The Docs pane shows formatted text**, with tables, lists and code, and a link to another document opens it there. It showed the Markdown source.
 - The bundled reference follows the documentation and the compiler of December 2026: 1,573 sections instead of 1,463.
 
 ## Chat and agents
 
+- **What agents write is shown formatted**, and a link such as `[parse](src/parse.npk#L12)` opens that line. HTML stays text and pictures are not loaded, so a message cannot make the page fetch anything.
 - **`nitpick-mcp-stdio` survives a restart of `nitpickd`.** It reads the new session and goes on. A compile, a proof or a question to the person runs beside the client's other requests, and a cancelled request stops its work.
 - `initialize` settles on a version instead of failing for one it does not know, and 2025-06-18 is spoken too.
 - Agents can read the last trace with `ide.pane.get_snapshot` and the pane `trap`.
 - **A streamed answer keeps its place in the thread.** Each new part used to move it below everything written meanwhile.
-- The message box takes several lines, does not send while an input method composes, and keeps what you typed when you switch threads.
+- The message box takes several lines, does not send while an input method composes, and keeps what you typed when you switch threads. A new thread stays in the list as long as it has an unsent message.
 - A proposed diff without carriage returns fits a file with CR LF line ends.
 - An unchanged chat is not sent again. A page that only looked at 100 messages of 45 KB received about 1 MB each second.
 - A missing Ollama is an answer and no longer an error in the browser's console.

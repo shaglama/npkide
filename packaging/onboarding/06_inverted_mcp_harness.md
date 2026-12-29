@@ -39,10 +39,10 @@ Every result is an object, in `structuredContent` and as text.
 | `nitpick.graph.borrows` | Supply `relPath` and `fnName` (`main` if omitted) to see the borrows, moves and unpaired allocations in one function. Read from the source text, not from the compiler's borrow check. For a function that the file does not have, the error lists the ones it has. |
 | `nitpick.limits.evaluate` | Supply `relPath` to list the file's `Rules` with the integer range each allows, and the loops and `limit` fields that need attention. Read from the source text. |
 | `nitpick.build.run_gated` | Set `action` to `check`, `fmt_check` or `verify`. Set `entryRelPath` if the entry file differs from `src/main.npk`. |
-| `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. Omit `threadId` to post to `default`. Pass it explicitly for other threads, even if they are selected in the UI. |
+| `ide.chat.post_message` | Supply `markdown` and an optional `agentBadge`. The person sees it formatted, and a link such as `[parse](src/parse.npk#L12)` opens that line in Anvil. HTML shows as text, and pictures are not loaded. Omit `threadId` to post to `default`. Pass it explicitly for other threads, even if they are selected in the UI. |
 | `ide.chat.list_threads` | Get the thread names and `activeThreadId`. The resource `nitpick://chat/active-thread` follows the UI selection. |
 | `ide.chat.read_thread` | Supply `threadId` and optionally `afterSeq` and `limit`. Keep the returned `latestSeq` for the next poll. |
-| `ide.chat.await_user_reply` | Ask using `promptMarkdown` and optional `quickChoices` or pass `requestState` to resume. |
+| `ide.chat.await_user_reply` | Ask using `promptMarkdown`, shown like a message, and optional `quickChoices`, or pass `requestState` to resume. |
 | `ide.chat.propose_diff` | Supply `title`, `rationaleMarkdown` and `hunks`. Each file needs one entry with `relPath`, `expectedBaseSha256` and `unifiedDiff`. |
 | `ide.workbench.get_diff_status` | Supply the returned `proposalId` to check the decision. |
 | `nitpick.docs.lookup` | Supply `query`: a keyword, an operator such as `?!`, a few words or a decision such as `D-179`. The matches are in `results`. Each is the start of a section and carries a `sectionId`; pass that to read the section whole, with its subsections. Supply `errorCode` for one diagnostic, in full or as `REACH-002`. When the reference has no section about it, the answer is `"found": false`. |

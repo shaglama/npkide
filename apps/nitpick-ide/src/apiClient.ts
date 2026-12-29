@@ -430,10 +430,12 @@ export async function searchDocs(query: string): Promise<{
   }
 }
 
-/** One section of the offline reference, whole; `null` when it cannot be read. */
-export async function fetchDocSection(id: number): Promise<DocSection | null> {
+/** One section of the offline reference, whole, or the one that a link in it
+ *  leads to; `null` when it cannot be read. */
+export async function fetchDocSection(id: number, link?: string): Promise<DocSection | null> {
   try {
-    const res = await apiFetch(`/api/workbench/docs/section?id=${encodeURIComponent(String(id))}`);
+    const followed = link === undefined ? "" : `&link=${encodeURIComponent(link)}`;
+    const res = await apiFetch(`/api/workbench/docs/section?id=${id}${followed}`);
     if (!res.ok) return null;
     return (await res.json()) as DocSection;
   } catch {

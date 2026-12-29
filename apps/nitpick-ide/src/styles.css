@@ -373,10 +373,98 @@ body,
   overflow-y: auto;
 }
 
-/* A whole reference section: wrap long lines and let the pane scroll. */
-.npk-doc-section {
-  white-space: pre-wrap;
+/* Text written in Markdown: the reference, and what agents write. */
+.npk-md {
+  line-height: 1.5;
+  white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.npk-md-plain {
+  white-space: pre-wrap;
+}
+
+.npk-md p,
+.npk-md ul,
+.npk-md ol,
+.npk-md pre,
+.npk-md blockquote,
+.npk-md .npk-md-table {
+  margin: 0 0 8px;
+}
+
+.npk-md > :last-child,
+.npk-md blockquote > :last-child,
+.npk-md li > :last-child {
+  margin-bottom: 0;
+}
+
+.npk-md h3,
+.npk-md h4,
+.npk-md h5,
+.npk-md h6 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.npk-md h3 {
+  font-size: 15px;
+}
+
+.npk-md > :first-child {
+  margin-top: 0;
+}
+
+.npk-md ul,
+.npk-md ol {
+  padding-left: 20px;
+}
+
+.npk-md li + li {
+  margin-top: 3px;
+}
+
+.npk-md li > pre:last-child {
+  margin-bottom: 6px;
+}
+
+.npk-md blockquote {
+  padding-left: 10px;
+  border-left: 3px solid var(--border);
+  color: var(--fg-muted);
+}
+
+.npk-md hr {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.npk-md a {
+  color: var(--accent);
+}
+
+.npk-md .npk-link-btn {
+  font: inherit;
+  text-align: inherit;
+}
+
+.npk-md-table {
+  overflow-x: auto;
+}
+
+.npk-md-table th,
+.npk-md-table td {
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+/* Prose has many of these, and a frame around each would be all one sees. */
+.npk-md .npk-code-inline,
+.npk-card-title-row .npk-code-inline {
+  padding: 0 3px;
+  border: 0;
 }
 
 .npk-code-block {
@@ -574,6 +662,7 @@ body,
 .npk-chat-body {
   margin-top: 4px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   line-height: 1.4;
 }
 

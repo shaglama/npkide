@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require("electron");
+const { app, BrowserWindow, dialog, shell } = require("electron");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const fs = require("node:fs");
@@ -87,7 +87,11 @@ function startDaemonAndOpen() {
       });
       if (choice === 1) event.preventDefault();
     });
-    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    // A link to the web, as an agent may write one, opens in the browser.
+    window.webContents.setWindowOpenHandler(({ url: target }) => {
+      if (/^https?:\/\//i.test(target)) void shell.openExternal(target);
+      return { action: "deny" };
+    });
     window.webContents.on("will-navigate", (event, target) => {
       if (new URL(target).origin !== url) event.preventDefault();
     });
