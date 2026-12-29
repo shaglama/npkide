@@ -1,0 +1,33 @@
+mod:flow;
+use "./helper.npk".*;
+
+error:EBad;
+error:ENever;
+
+Rules<int32>:Small = { $ >= 1i32, $ <= 9i32 };
+
+func:step = int32(int32:x) {
+    if (x == 0i32) { fail EBad; }
+    defer { discard(10i32 / x); }
+    wild int8->:p = alloc(8i64);
+    int32[3]:a = [1i32, 2i32, 3i32];
+    int32[3]->:r = $$i a;
+    discard(r);
+    discard(p);
+    pass 100i32 / x;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    int32:v = step(1i32) ?! EBad;
+    exit raw twice(v);
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EBad) { exit 9i32; },
+        (ENever) { exit 10i32; },
+        (HeapBadRequest, HeapOom, MachineFault, StackExhausted, Unreachable, WildLeak, DivByZero, DivOverflow) { exit 98i32; },
+        (*) { exit 99i32; }
+    }
+    exit 99i32;
+};

@@ -1,0 +1,13 @@
+mod:missing;
+
+func:third = int32(int32:d) { pass 100i32 / d; };
+
+func:main = int32(cstring[]:_~argv) { exit third(1i32) ?! Unreachable; };
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (HeapBadRequest, HeapOom, MachineFault, StackExhausted, Unreachable, WildLeak) { exit 98i32; },
+        (*) { exit 99i32; }
+    }
+    exit 99i32;
+};

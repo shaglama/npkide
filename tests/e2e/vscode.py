@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ from package_release import build_vsix, read_workspace_version
 def run() -> None:
     binary = Path(os.environ.get("NITPICKD_BIN", ROOT / "target/debug/nitpickd")).resolve(strict=True)
     code_bin = os.environ.get("CODE_BIN", "code")
+    npkc = shutil.which(os.environ.get("NPKC") or "npkc")
     version = read_workspace_version()
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
         root = Path(temp)
@@ -25,23 +27,29 @@ def run() -> None:
         ext_dir.mkdir(parents=True)
         settings.write_text(json.dumps({
             "nitpick.serverPath": str(binary),
-            "nitpick.compilerDiagnostics": False,
+            "nitpick.compilerDiagnostics": npkc is not None,
             "telemetry.telemetryLevel": "off",
             "update.mode": "none",
         }))
+        # Two open folders: the project both editor suites use, and one more.
         project = root / "project"
-        project.mkdir()
-        (project / "main.npk").write_text(
-            'mod:main;\nuse "./helper.npk".*;\nfunc:main = int32() {\n'
-            "    int32:x=0xFF;\n    exit raw twice(x);\n};\n"
+        shutil.copytree(ROOT / "tests/e2e/editors", project)
+        other = root / "other"
+        other.mkdir()
+        (other / "half.npk").write_text(
+            "mod:half;\n\npub func:half = int32(int32:n) never fails { pass n / 2i32; };\n"
         )
-        (project / "helper.npk").write_text(
-            "mod:helper;\npub func:twice = int32(int32:n) never fails { pass n + n; };\n"
+        (other / "uses.npk").write_text(
+            'mod:uses;\nuse "./half.npk".*;\n'
+            "pub func:quarter = int32(int32:n) never fails { pass raw half(raw half(n)); };\n"
         )
+        window = root / "both.code-workspace"
+        window.write_text(json.dumps({"folders": [{"path": "project"}, {"path": "other"}]}))
         vsix_path = build_vsix(version, root)
         # Do not let the CLI redirect to an already-open editor window.
         env = os.environ.copy()
         env.pop("VSCODE_IPC_HOOK_CLI", None)
+        env["NITPICK_E2E_NPKC"] = "1" if npkc else ""
         # Install the built .vsix directly into the isolated extensions directory
         # to validate OPC packaging, manifest metadata, and CLI installation.
         subprocess.run([
@@ -62,9 +70,13 @@ def run() -> None:
             "--user-data-dir", profile, "--extensions-dir", ext_dir,
             f"--extensionDevelopmentPath={installed_ext}",
             f"--extensionTestsPath={ROOT / 'tests/e2e/vscode.cjs'}",
-            project,
-        ], env=env, timeout=90, check=True)
+            window,
+        ], env=env, timeout=90, check=False)
+        failed = root / "failed"
+        assert not failed.exists(), failed.read_text()
         assert (root / "passed").is_file(), "VS Code exited before running the extension tests"
+        if npkc is None:
+            print("skipped: compiler diagnostics and the failsafe report (no npkc)")
         print("VS Code checks passed")
 
 

@@ -1,66 +1,15 @@
+import type {
+  BorrowRangesResponse,
+  DocCard,
+  FailsafePathsResponse,
+  LimitInferenceResponse,
+  NitpickLspMethod,
+  SyncFailsafeArmsResponse,
+} from "@nitpick/protocol";
+import { NITPICK_LSP_METHODS } from "@nitpick/protocol";
 import * as vscode from "vscode";
 import { LanguageClient, State, TransportKind } from "vscode-languageclient/node";
-
-interface LspPosition {
-  line: number;
-  character: number;
-}
-
-interface LspRange {
-  start: LspPosition;
-  end: LspPosition;
-}
-
-interface LspTextEdit {
-  range: LspRange;
-  newText: string;
-}
-
-interface FailsafeDagResult {
-  entryFile?: string;
-  reachableErrors?: Array<{ error?: string; originFile?: string; originLine?: number; via?: string }>;
-  missingArms?: string[];
-  deadArms?: string[];
-  deferHazards?: Array<{ deferLine?: number; reason?: string }>;
-  witnessPaths?: Array<{ error?: string; steps?: string[] }>;
-}
-
-interface SyncFailsafeResult {
-  uri?: string;
-  missingArms?: string[];
-  edits?: LspTextEdit[];
-}
-
-interface BorrowModelResult {
-  functionName?: string;
-  variables?: Array<{
-    name?: string;
-    qualifier?: string;
-    initLine?: number;
-    movedAtLine?: number;
-    borrowSpans?: Array<{ kind?: string; startLine?: number; endLine?: number }>;
-  }>;
-  wildUnpairedAllocLines?: number[];
-  wildxViolations?: Array<{ line?: number; message?: string }>;
-}
-
-interface LimitReportResult {
-  rules?: Array<{
-    ruleName?: string;
-    targetType?: string;
-    inferredInterval?: string;
-    includesVacantZero?: boolean;
-    clauses?: string[];
-  }>;
-  diagnostics?: Array<{ code?: string; message?: string }>;
-}
-
-interface DocCardResult {
-  title?: string;
-  relPath?: string;
-  markdownExcerpt?: string;
-  decisionIds?: string[];
-}
+import { borrowsReport, docReport, failsafeReport, limitsReport } from "./reports.js";
 
 let client: LanguageClient | undefined;
 let sources: vscode.FileSystemWatcher;
@@ -131,14 +80,19 @@ async function startServer(): Promise<void> {
     // Highlighting comes from the grammar and keeps working without the server.
     const detail = error instanceof Error ? error.message : String(error);
     setStatus("error", detail);
-    const choice = await vscode.window.showErrorMessage(
-      `Nitpick could not start the language server "${command}": ${detail}. ` +
-        "Set nitpick.serverPath to the nitpickd executable, then run Nitpick: Restart Language Server.",
-      "Open Settings",
-    );
-    if (choice === "Open Settings") {
-      await vscode.commands.executeCommand("workbench.action.openSettings", "nitpick.serverPath");
-    }
+    // Not awaited: the message stays until the person closes it, and a
+    // corrected setting or a restart would wait behind it.
+    void vscode.window
+      .showErrorMessage(
+        `Nitpick could not start the language server "${command}": ${detail}. ` +
+          "Set nitpick.serverPath to the nitpickd executable.",
+        "Open Settings",
+      )
+      .then((choice) => {
+        if (choice === "Open Settings") {
+          void vscode.commands.executeCommand("workbench.action.openSettings", "nitpick.serverPath");
+        }
+      });
   }
 }
 
@@ -192,103 +146,44 @@ function activeNitpickEditor(commandLabel: string): vscode.TextEditor | undefine
   return editor;
 }
 
-function formatFailsafeReport(result: FailsafeDagResult): string {
-  const lines: string[] = [];
-  lines.push(`=== Nitpick Failsafe Report (${result.entryFile ?? "active file"}) ===`);
-  const reachable = result.reachableErrors ?? [];
-  const missing = result.missingArms ?? [];
-  const dead = result.deadArms ?? [];
-  const hazards = result.deferHazards ?? [];
-  const witnesses = result.witnessPaths ?? [];
-
-  lines.push(`Reachable errors (${reachable.length}):`);
-  if (reachable.length === 0) {
-    lines.push("  (none)");
-  } else {
-    for (const r of reachable) {
-      const loc = r.originFile ? `${r.originFile}:${r.originLine ?? 0}` : `line ${r.originLine ?? 0}`;
-      lines.push(`  - ${r.error ?? "?"} @ ${loc}${r.via ? ` via ${r.via}` : ""}`);
-    }
-  }
-  lines.push(`Missing failsafe arms (${missing.length}): ${missing.length ? missing.join(", ") : "(none)"}`);
-  if (dead.length > 0) {
-    lines.push(`Dead failsafe arms (${dead.length}): ${dead.join(", ")}`);
-  }
-  if (hazards.length > 0) {
-    lines.push(`Defer hazards (${hazards.length}):`);
-    for (const h of hazards) {
-      lines.push(`  - line ${h.deferLine ?? 0}: ${h.reason ?? ""}`);
-    }
-  }
-  if (witnesses.length > 0) {
-    lines.push(`Witness paths (${witnesses.length}):`);
-    for (const w of witnesses) {
-      lines.push(`  - ${w.error ?? "?"}: ${(w.steps ?? []).join(" -> ")}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-function formatBorrowsReport(result: BorrowModelResult): string {
-  const lines: string[] = [];
-  lines.push(`=== Nitpick Borrows (${result.functionName ?? "function"}) ===`);
-  const vars = result.variables ?? [];
-  if (vars.length === 0) {
-    lines.push("  No tracked bindings in enclosing function.");
-  } else {
-    for (const v of vars) {
-      const moved = v.movedAtLine ? `, moved@L${v.movedAtLine}` : "";
-      const spans = (v.borrowSpans ?? [])
-        .map((s) => `${s.kind ?? "borrow"} L${s.startLine ?? 0}..L${s.endLine ?? 0}`)
-        .join(", ");
-      lines.push(
-        `  - ${v.name ?? "?"} [${v.qualifier ?? "mut"}] init@L${v.initLine ?? 0}${moved}${spans ? ` | ${spans}` : ""}`,
-      );
-    }
-  }
-  const unpaired = result.wildUnpairedAllocLines ?? [];
-  if (unpaired.length > 0) {
-    lines.push(`Unpaired wild allocations at lines: ${unpaired.join(", ")}`);
-  }
-  const wildx = result.wildxViolations ?? [];
-  if (wildx.length > 0) {
-    lines.push(`wildx violations (${wildx.length}):`);
-    for (const w of wildx) {
-      lines.push(`  - line ${w.line ?? 0}: ${w.message ?? ""}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-function formatLimitsReport(result: LimitReportResult): string {
-  const lines: string[] = [];
-  lines.push("=== Nitpick Limit Rules ===");
-  const rules = result.rules ?? [];
-  if (rules.length === 0) {
-    lines.push("  No Rules<T> declarations in this file.");
-  } else {
-    for (const r of rules) {
-      const vacant = r.includesVacantZero ? " [includes vacant zero]" : "";
-      lines.push(
-        `  - ${r.ruleName ?? "?"} <${r.targetType ?? "?"}>: ${r.inferredInterval ?? "(unbounded)"}${vacant}`,
-      );
-      if (r.clauses && r.clauses.length > 0) {
-        lines.push(`      clauses: ${r.clauses.join(", ")}`);
-      }
-    }
-  }
-  const diags = result.diagnostics ?? [];
-  if (diags.length > 0) {
-    lines.push(`Diagnostics (${diags.length}):`);
-    for (const d of diags) {
-      lines.push(`  - [${d.code ?? "LIMIT"}] ${d.message ?? ""}`);
-    }
-  }
-  return lines.join("\n");
+/** A place as the output panel links it. */
+function placeOf(uri: string, line: number): string {
+  return `${vscode.Uri.parse(uri).fsPath}:${line}`;
 }
 
 export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel("Nitpick");
+  const show = (text: string) => {
+    output.replace(`${text}\n`);
+    output.show(true);
+  };
+  /** A command that shows what the server says about the active file, or
+   *  about the cursor in it. */
+  const inspection = <Answer>(
+    command: string,
+    label: string,
+    method: NitpickLspMethod,
+    report: (answer: Answer, document: vscode.TextDocument) => string,
+    nothing = "the server had no answer",
+  ) =>
+    vscode.commands.registerCommand(command, async () => {
+      const editor = activeNitpickEditor(label);
+      const running = editor && requireRunningClient();
+      if (!running) return;
+      const { document, selection } = editor;
+      try {
+        const answer = await running.sendRequest<Answer | null>(method, {
+          textDocument: { uri: document.uri.toString() },
+          position: { line: selection.active.line, character: selection.active.character },
+        });
+        if (answer) show(report(answer, document));
+        else void vscode.window.showInformationMessage(`Nitpick: ${nothing}.`);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        show(`${label} failed: ${detail}`);
+        void vscode.window.showWarningMessage(`Nitpick: ${label} failed: ${detail}`);
+      }
+    });
   sources = vscode.workspace.createFileSystemWatcher("**/*.npk");
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = "nitpick.restartServer";
@@ -303,129 +198,67 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!activeNitpickEditor("Format")) return;
       await vscode.commands.executeCommand("editor.action.formatDocument");
     }),
-    vscode.commands.registerCommand("nitpick.showFailsafe", async () => {
-      const editor = activeNitpickEditor("Inspect Failsafe Source");
-      if (!editor) return;
-      const running = requireRunningClient();
-      if (!running) return;
-      try {
-        const result = await running.sendRequest<FailsafeDagResult>("nitpick/failsafePaths", {
-          textDocument: { uri: editor.document.uri.toString() },
-        });
-        output.clear();
-        output.appendLine(formatFailsafeReport(result ?? {}));
-        output.show(true);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        output.clear();
-        output.appendLine(`Failsafe inspection failed: ${detail}`);
-        output.show(true);
-        await vscode.window.showWarningMessage(`Nitpick: failsafe inspection failed — ${detail}`);
-      }
-    }),
+    inspection<FailsafePathsResponse>(
+      "nitpick.showFailsafe",
+      "Inspect Failsafe Source",
+      NITPICK_LSP_METHODS.FAILSAFE_PATHS,
+      (dag, document) => failsafeReport(dag, vscode.workspace.asRelativePath(document.uri), placeOf),
+    ),
     vscode.commands.registerCommand("nitpick.syncFailsafe", async () => {
-      const editor = activeNitpickEditor("Sync Missing Failsafe Arms");
-      if (!editor) return;
-      const running = requireRunningClient();
+      const label = "Sync Missing Failsafe Arms";
+      const editor = activeNitpickEditor(label);
+      const running = editor && requireRunningClient();
       if (!running) return;
+      const { document } = editor;
+      const { version } = document;
       try {
-        const result = await running.sendRequest<SyncFailsafeResult>("nitpick/syncFailsafeArms", {
-          textDocument: { uri: editor.document.uri.toString() },
-          defaultExitCode: 65,
-        });
-        const edits = result?.edits ?? [];
+        const { edits, missingArms } = await running.sendRequest<SyncFailsafeArmsResponse>(
+          NITPICK_LSP_METHODS.SYNC_FAILSAFE_ARMS,
+          { textDocument: { uri: document.uri.toString() }, defaultExitCode: 65 },
+        );
         if (edits.length === 0) {
-          await vscode.window.showInformationMessage(
-            "Nitpick: failsafe handler already covers all reachable errors.",
-          );
+          void vscode.window.showInformationMessage("Nitpick: no failsafe arm is missing.");
           return;
         }
+        if (document.version !== version) throw new Error("the file changed meanwhile, try again");
         const wsEdit = new vscode.WorkspaceEdit();
-        for (const edit of edits) {
-          const range = new vscode.Range(
-            new vscode.Position(edit.range.start.line, edit.range.start.character),
-            new vscode.Position(edit.range.end.line, edit.range.end.character),
-          );
-          wsEdit.replace(editor.document.uri, range, edit.newText);
-        }
-        const applied = await vscode.workspace.applyEdit(wsEdit);
-        if (applied) {
-          const count = result?.missingArms?.length ?? edits.length;
-          await vscode.window.showInformationMessage(
-            `Nitpick: inserted failsafe handling for ${count} missing error(s).`,
+        for (const { range, newText } of edits) {
+          const { start, end } = range;
+          wsEdit.replace(
+            document.uri,
+            new vscode.Range(start.line, start.character, end.line, end.character),
+            newText,
           );
         }
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        await vscode.window.showWarningMessage(`Nitpick: sync failsafe failed — ${detail}`);
-      }
-    }),
-    vscode.commands.registerCommand("nitpick.showBorrows", async () => {
-      const editor = activeNitpickEditor("Inspect Borrows");
-      if (!editor) return;
-      const running = requireRunningClient();
-      if (!running) return;
-      const pos = editor.selection.active;
-      try {
-        const result = await running.sendRequest<BorrowModelResult>("nitpick/borrowRanges", {
-          textDocument: { uri: editor.document.uri.toString() },
-          position: { line: pos.line, character: pos.character },
-        });
-        output.clear();
-        output.appendLine(formatBorrowsReport(result ?? {}));
-        output.show(true);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        await vscode.window.showWarningMessage(`Nitpick: borrow inspection failed — ${detail}`);
-      }
-    }),
-    vscode.commands.registerCommand("nitpick.showLimits", async () => {
-      const editor = activeNitpickEditor("Inspect Limit Rules");
-      if (!editor) return;
-      const running = requireRunningClient();
-      if (!running) return;
-      try {
-        const result = await running.sendRequest<LimitReportResult>("nitpick/limitInference", {
-          textDocument: { uri: editor.document.uri.toString() },
-        });
-        output.clear();
-        output.appendLine(formatLimitsReport(result ?? {}));
-        output.show(true);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        await vscode.window.showWarningMessage(`Nitpick: limit inspection failed — ${detail}`);
-      }
-    }),
-    vscode.commands.registerCommand("nitpick.lookupDocs", async () => {
-      const editor = activeNitpickEditor("Lookup Bundled Docs");
-      if (!editor) return;
-      const running = requireRunningClient();
-      if (!running) return;
-      const pos = editor.selection.active;
-      try {
-        const card = await running.sendRequest<DocCardResult | null>("nitpick/docAtNode", {
-          textDocument: { uri: editor.document.uri.toString() },
-          position: { line: pos.line, character: pos.character },
-        });
-        if (!card || !card.markdownExcerpt) {
-          await vscode.window.showInformationMessage(
-            "Nitpick: no bundled documentation matched the token under the cursor.",
+        if (await vscode.workspace.applyEdit(wsEdit)) {
+          void vscode.window.showInformationMessage(
+            `Nitpick: inserted failsafe handling for ${missingArms.length} missing error(s).`,
           );
-          return;
         }
-        output.clear();
-        output.appendLine(`=== ${card.title ?? "Nitpick Docs"} (${card.relPath ?? ""}) ===`);
-        if (card.decisionIds && card.decisionIds.length > 0) {
-          output.appendLine(`Decisions: ${card.decisionIds.join(", ")}`);
-        }
-        output.appendLine("");
-        output.appendLine(card.markdownExcerpt);
-        output.show(true);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        await vscode.window.showWarningMessage(`Nitpick: docs lookup failed — ${detail}`);
+        void vscode.window.showWarningMessage(`Nitpick: ${label} failed: ${detail}`);
       }
     }),
+    inspection<BorrowRangesResponse>(
+      "nitpick.showBorrows",
+      "Inspect Borrows",
+      NITPICK_LSP_METHODS.BORROW_RANGES,
+      (model, document) => borrowsReport(model, document.uri.toString(), placeOf),
+    ),
+    inspection<LimitInferenceResponse>(
+      "nitpick.showLimits",
+      "Inspect Limit Rules",
+      NITPICK_LSP_METHODS.LIMIT_INFERENCE,
+      (report, document) => limitsReport(report, document.uri.toString(), placeOf),
+    ),
+    inspection<DocCard>(
+      "nitpick.lookupDocs",
+      "Lookup Bundled Docs",
+      NITPICK_LSP_METHODS.DOC_AT_NODE,
+      docReport,
+      "no bundled documentation matched the token under the cursor",
+    ),
     vscode.commands.registerCommand("nitpick.restartServer", async () => {
       await restartServer();
     }),

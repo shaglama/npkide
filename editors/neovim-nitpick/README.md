@@ -19,16 +19,16 @@ Extract `neovim-nitpick-<version>.tar.gz` into your Neovim plugin path or load i
 }
 ```
 
-Ensure `nitpickd` (from `npkide-<version>-linux-x86_64.tar.gz`) is on `PATH`, or pass its absolute path in `cmd`.
+Ensure `nitpickd` (from `npkide-<version>-linux-x86_64.tar.gz`) is on `PATH`, or pass its absolute path in `cmd`. Without a call of `setup()`, the options shown here apply.
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `:NitpickFailsafe` | Show reachable failsafe errors, missing/dead arms, and defer hazards in a floating preview. |
+| `:NitpickFailsafe` | Show the reachable errors and what `failsafe` does with each, missing/dead arms, defer hazards, and witness paths in a floating preview. |
 | `:NitpickSyncFailsafe` | Insert missing `func:failsafe` arms (with distinct exit codes) into the current buffer. |
-| `:NitpickBorrows` | Show borrow swimlanes and `wild` allocation checks for the function at the cursor. |
-| `:NitpickLimits` | Show `Rules<T>` intervals and vacant-zero checks for the current buffer. |
+| `:NitpickBorrows` | Show the borrows and how long they last, moves, and `wild`/`wildx` findings of the function at the cursor. |
+| `:NitpickLimits` | Show each `Rules<T>` with its interval, whether it allows zero as a struct field needs, and limit diagnostics for the current buffer. |
 | `:NitpickDocs` | Show the bundled offline documentation card for the token under the cursor. |
 | `:NitpickFormat` | Format the current buffer asynchronously using `npkfmt`. |
 | `:NitpickRestart` | Stop and re-attach `nitpickd` on open Nitpick buffers. |

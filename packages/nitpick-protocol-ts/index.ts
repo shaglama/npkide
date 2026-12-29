@@ -205,6 +205,12 @@ export const NITPICK_LSP_METHODS = {
 
 export type NitpickLspMethod = (typeof NITPICK_LSP_METHODS)[keyof typeof NITPICK_LSP_METHODS];
 
+/** A place as LSP has it: zero-based, in UTF-16 units. */
+export interface LspPosition {
+  readonly line: number;
+  readonly character: number;
+}
+
 export type FailsafeArmCategory = "unconditional_system" | "conditional_system" | "user_error";
 
 export interface ArmStatus {
@@ -238,9 +244,8 @@ export interface DeferHazard {
 
 export interface FailsafePathsParams {
   readonly textDocument: { readonly uri: string };
-  readonly rootFn?: string;
+  /** Only the witness paths of this error. */
   readonly errorFilter?: string;
-  readonly maxPaths?: number;
 }
 
 export interface FailsafePathsResponse {
@@ -258,8 +263,15 @@ export interface SyncFailsafeArmsParams {
 }
 
 export interface SyncFailsafeArmsResponse {
-  readonly edits: readonly TextEditHunk[];
-  readonly addedArms: readonly string[];
+  readonly uri: string;
+  readonly missingArms: readonly string[];
+  /** Text edits as LSP has them: zero-based, in UTF-16 units. */
+  readonly edits: readonly {
+    readonly range: { readonly start: LspPosition; readonly end: LspPosition };
+    readonly newText: string;
+  }[];
+  /** The same edits as the workbench has them. */
+  readonly hunks: readonly TextEditHunk[];
 }
 
 export interface BorrowClaim {
@@ -280,9 +292,11 @@ export interface BindingLifecycle {
   readonly movedAtLine: number | null;
 }
 
+/** The function is the one named, or the one the place is in, or the first. */
 export interface BorrowRangesParams {
   readonly textDocument: { readonly uri: string };
-  readonly fnRange?: LineColRange;
+  readonly position?: LspPosition;
+  readonly fnName?: string;
 }
 
 export interface BorrowRangesResponse {
@@ -319,21 +333,24 @@ export interface LimitInferenceResponse {
 
 export interface EvaluateRuleParams {
   readonly textDocument: { readonly uri: string };
-  readonly ruleName: string;
-  readonly sampleLiterals: readonly string[];
-  readonly compareSubsumes?: string;
+  /** The rule that each of `samples`, a literal, is tried against. */
+  readonly ruleName?: string;
+  readonly samples?: readonly string[];
+  /** Asks whether every value of `subRule` satisfies `superRule`. */
+  readonly subRule?: string;
+  readonly superRule?: string;
 }
 
 export interface EvaluateRuleResponse {
-  readonly sampleResults: readonly {
-    readonly literal: string;
-    readonly passed: boolean;
-    readonly failedClauses: readonly string[];
-  }[];
-  readonly subsumption?: {
-    readonly holds: boolean;
-    readonly counterexample?: string;
-  };
+  /** A sample that cannot be told, because the literal or a clause is not one
+   *  the analyser reads, is not `ok`. */
+  readonly samples: readonly { readonly literal: string; readonly ok: boolean }[] | null;
+  readonly subsumption: {
+    readonly subRule: string;
+    readonly superRule: string;
+    readonly subsumed: boolean;
+    readonly counterexample: string | null;
+  } | null;
 }
 
 export type ProofState =
@@ -506,7 +523,7 @@ export interface DualOptDiffResponse {
 
 export interface DocAtNodeParams {
   readonly textDocument: { readonly uri: string };
-  readonly position: { readonly line: number; readonly character: number };
+  readonly position: LspPosition;
 }
 
 export interface DocCard {

@@ -9,7 +9,7 @@ Open a `.npk` file for syntax highlighting, semantic tokens, diagnostics, quick 
 3. Put the extracted `bin` directory on the editor's `PATH` or set `nitpick.serverPath` in user settings to the absolute path of `bin/nitpickd`. A local build of `nitpickd` also works.
 4. Open a project folder, then open a `.npk` file. The status bar shows `Nitpick` server health and can be clicked to restart `nitpickd`. Changing `nitpick.serverPath` or `nitpick.compilerDiagnostics` restarts the server automatically.
 
-The extension starts `nitpickd --lsp` over stdio. If startup fails, the message offers a shortcut to the server path setting.
+The extension starts `nitpickd --lsp` over stdio. If startup fails, the message offers a shortcut to the server path setting; correcting it starts the server.
 
 ## Find and edit code
 
@@ -31,13 +31,13 @@ With `npkc` available, the language server runs the compiler when you open or sa
 
 The compiler reads the current workspace profile and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and save the source again to check a new setting. Lexical diagnostics update as you type.
 
-Available commands (when editing a `.npk` file):
+Available commands (when editing a `.npk` file). The reports open in the Nitpick output channel, with the places in the code as links:
 
 - **Nitpick: Format with npkfmt** (`nitpick.format`)
-- **Nitpick: Inspect Failsafe Source** (`nitpick.showFailsafe`) — shows reachable errors, missing/dead arms, defer hazards, and witness paths in the Nitpick output channel.
+- **Nitpick: Inspect Failsafe Source** (`nitpick.showFailsafe`) — shows the reachable errors and what `failsafe` does with each, missing/dead arms, defer hazards, and witness paths.
 - **Nitpick: Sync Missing Failsafe Arms** (`nitpick.syncFailsafe`) — inserts missing `pick (e)` arms with distinct unused exit codes (or scaffolds `func:failsafe` if absent).
-- **Nitpick: Inspect Borrows at Cursor** (`nitpick.showBorrows`) — shows borrow swimlanes, moves, and `wild`/`wildx` findings for the enclosing function.
-- **Nitpick: Inspect Limit Rules** (`nitpick.showLimits`) — shows `Rules<T>` intervals, vacant-zero warnings, and limit diagnostics.
+- **Nitpick: Inspect Borrows at Cursor** (`nitpick.showBorrows`) — shows the borrows and how long they last, moves, and `wild`/`wildx` findings of the enclosing function.
+- **Nitpick: Inspect Limit Rules** (`nitpick.showLimits`) — shows each `Rules<T>` with its interval, whether it allows zero as a struct field needs, and limit diagnostics.
 - **Nitpick: Lookup Bundled Docs at Cursor** (`nitpick.lookupDocs`) — shows the offline reference card for the token under the cursor.
 - **Nitpick: Restart Language Server** (`nitpick.restartServer`)
 

@@ -4,9 +4,14 @@ end
 vim.g.loaded_nitpick_nvim = true
 
 local nitpick = require("nitpick")
-if not nitpick.configured then
-  nitpick.setup()
-end
+-- A plugin manager runs the user's setup() right after this file. The
+-- defaults wait for it: a server they had started would be kept, and the
+-- user's `cmd` and `compiler_diagnostics` with it ignored.
+vim.schedule(function()
+  if not nitpick.configured then
+    nitpick.setup()
+  end
+end)
 vim.api.nvim_create_user_command("NitpickFailsafe", nitpick.show_failsafe, {})
 vim.api.nvim_create_user_command("NitpickSyncFailsafe", nitpick.sync_failsafe, {})
 vim.api.nvim_create_user_command("NitpickBorrows", nitpick.show_borrows, {})
