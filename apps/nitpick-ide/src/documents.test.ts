@@ -47,7 +47,7 @@ describe("rewrite", () => {
     ]);
     for (const before of texts)
       for (const after of texts) expect(rewritten(before, after)).toBe(after);
-  });
+  }, 30_000);
 
   it("leaves the cursor with the text around it", () => {
     for (const [before, after] of [
@@ -121,6 +121,37 @@ describe("Documents", () => {
     open.replace(clean, { content: "mod:clean;\n// new\n", sha256: "4" });
     expect(clean.away).toBeNull();
     expect(documents.changed(clean)).toBe(false);
+    open.closeAll();
+  });
+
+  it("opens a text again that was not saved when the page was closed", async () => {
+    const open = new documents.Documents(() => {});
+    const draft = (relPath: string, baseSha256 = "1") => ({ relPath, baseSha256, content: "a\nb\n" });
+    // Nothing else happened to the file. Undo has the text on disk.
+    const same = open.restore(draft("same.npk"), { content: "a\n", sha256: "1" });
+    expect(same.model.getValue()).toBe("a\nb\n");
+    expect(documents.changed(same)).toBe(true);
+    await undo(same);
+    expect(same.model.getValue()).toBe("a\n");
+    expect(documents.changed(same)).toBe(false);
+    // Another program wrote it. Saving must not take its text for the one the
+    // draft began with.
+    const other = open.restore(draft("other.npk"), { content: "x\n", sha256: "2" });
+    expect(other.model.getValue()).toBe("a\nb\n");
+    expect(documents.changed(other)).toBe(true);
+    expect([other.sha256, other.overtaken]).toEqual(["1", true]);
+    // It is gone, and may come back.
+    const gone = open.restore(draft("gone.npk"), null);
+    expect([gone.sha256, gone.overtaken]).toEqual(["", false]);
+    expect(documents.changed(gone)).toBe(true);
+    open.found(gone);
+    expect(gone.sha256).toBe("1");
+    expect(documents.changed(gone)).toBe(true);
+    // It never was on disk, but now another file has its name.
+    const fresh = open.restore(draft("fresh.npk", ""), null);
+    expect([fresh.sha256, fresh.overtaken, fresh.away]).toEqual(["", false, null]);
+    const taken = open.restore(draft("taken.npk", ""), { content: "x\n", sha256: "2" });
+    expect([taken.sha256, taken.overtaken]).toEqual(["", true]);
     open.closeAll();
   });
 

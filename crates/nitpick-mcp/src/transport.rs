@@ -40,6 +40,7 @@ use crate::auth::{
     generate_ephemeral_token_hex, validate_mcp_header_parity, verify_bearer_constant_time,
     verify_origin_allowed, verify_token_constant_time, workspace_tag, MCP_VERSIONS,
 };
+use crate::drafts::{Draft, DraftStore};
 use crate::names::{api_names, fixes_by_name, range, Asked, Names, Window};
 use crate::tools::{
     dispatch_tool_call, get_prompt, list_prompts_payload, list_resource_templates_payload,
@@ -70,6 +71,7 @@ pub struct AppState {
     pub diffopt: Arc<DiffOptRunnerService>,
     pub docs: Arc<OfflineDocsIndex>,
     pub names: Arc<Names>,
+    pub drafts: Arc<DraftStore>,
     pub wb: Arc<WorkbenchStateStore>,
     pub chat: Arc<SqliteChatStore>,
     pub outbound: Arc<OutboundHarnessService>,
@@ -97,7 +99,8 @@ impl AppState {
     }
 
     /// Builds the state for the project at the given canonical path, keeping
-    /// its chat history and proof cache in the user's state folder.
+    /// its chat history, proof cache and unsaved texts in the user's state
+    /// folder.
     pub fn build(
         workspace_root: PathBuf,
         bearer_token: String,
@@ -110,8 +113,8 @@ impl AppState {
         Self::build_with_state(workspace_root, bearer_token, ui_dist, state_dir)
     }
 
-    /// As [`AppState::build`], with the chat history and proof cache in
-    /// `state_dir`, which must be outside the checkout.
+    /// As [`AppState::build`], with all that is kept in `state_dir`, which
+    /// must be outside the checkout.
     pub fn build_with_state(
         workspace_root: PathBuf,
         bearer_token: String,
@@ -161,6 +164,7 @@ impl AppState {
             diffopt: Arc::new(DiffOptRunnerService::new()),
             docs: Arc::new(docs),
             names: Arc::default(),
+            drafts: Arc::new(DraftStore::new(&state_dir)),
             wb: Arc::new(WorkbenchStateStore::new(workspace_root)),
             chat: Arc::new(chat),
             outbound: Arc::new(OutboundHarnessService::default()),
@@ -269,6 +273,13 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/workbench/file",
                 get(api_read_file)
                     .post(api_write_file)
+                    .layer(source_limit()),
+            )
+            .route(
+                "/api/workbench/drafts",
+                get(api_drafts)
+                    .post(api_keep_draft)
+                    .delete(api_forget_draft)
                     .layer(source_limit()),
             )
             .route(
@@ -675,6 +686,17 @@ struct WriteFileReq {
     #[serde(default)]
     save_to_disk: bool,
     expected_base_sha256: Option<String>,
+    /// The stored draft of the text that is saved, if there is one.
+    draft: Option<KnownDraft>,
+}
+
+/// A stored draft as a page knows it. Another window may have replaced it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KnownDraft {
+    rel_path: String,
+    /// Empty when the page knows of none.
+    sha256: String,
 }
 
 async fn api_write_file(State(state): State<AppState>, Json(req): Json<WriteFileReq>) -> Response {
@@ -700,12 +722,101 @@ async fn api_write_file(State(state): State<AppState>, Json(req): Json<WriteFile
     };
     if let (Ok(()), true, Ok(path)) = (&result, req.save_to_disk, state.wb.resolve(&req.rel_path)) {
         state.names.forget(&path);
+        // A page that is closed right after its save must not find the text as
+        // an unsaved one again. The draft of another window stays.
+        if let Some(draft) = &req.draft {
+            let _ = state.drafts.forget(&draft.rel_path, &draft.sha256);
+        }
     }
     match result {
         Ok(()) => Json(json!({ "ok": true, "relPath": req.rel_path, "saved": req.save_to_disk, "sha256": sha })).into_response(),
         // What is there now (empty: nothing), so that the person can decide.
         Err(NitpickProtoError::DiffBaseShaMismatch { actual, .. }) => (StatusCode::CONFLICT, Json(json!({"error": format!("{} changed on disk. Copy your edits or save under a new name before reloading.", req.rel_path), "onDisk": actual}))).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() }))).into_response(),
+    }
+}
+
+/// Does the work of a request about drafts off the threads that serve the
+/// others: it waits for the disk.
+async fn with_drafts<T: Send + 'static>(
+    state: &AppState,
+    work: impl FnOnce(&DraftStore) -> Result<T, NitpickProtoError> + Send + 'static,
+) -> Result<T, Response> {
+    let drafts = Arc::clone(&state.drafts);
+    let done = tokio::task::spawn_blocking(move || work(&drafts)).await;
+    let failed = |code, why: Value| (code, Json(why)).into_response();
+    match done {
+        Ok(Ok(value)) => Ok(value),
+        // What is stored now (empty: nothing), so that the page can go on.
+        Ok(Err(NitpickProtoError::DiffBaseShaMismatch {
+            rel_path, actual, ..
+        })) => {
+            let error = format!("another window has unsaved changes of {rel_path}");
+            let why = json!({ "error": error, "stored": actual });
+            Err(failed(StatusCode::CONFLICT, why))
+        }
+        Ok(Err(e)) => Err(failed(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": e.to_string() }),
+        )),
+        Err(e) => Err(failed(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": e.to_string() }),
+        )),
+    }
+}
+
+/// The unsaved texts of this project that no page has saved or thrown away,
+/// the one changed last first.
+async fn api_drafts(State(state): State<AppState>) -> Response {
+    let listed = with_drafts(&state, |drafts| {
+        let all = drafts.all()?.into_iter().map(|draft| {
+            json!({
+                "sha256": nitpick_wb_ipc::sha256_hex(&draft.content),
+                "relPath": draft.rel_path,
+                "baseSha256": draft.base_sha256,
+                "content": draft.content,
+            })
+        });
+        Ok(all.collect::<Vec<Value>>())
+    });
+    match listed.await {
+        Ok(drafts) => Json(json!({ "drafts": drafts })).into_response(),
+        Err(refusal) => refusal,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeepDraftReq {
+    #[serde(flatten)]
+    draft: Draft,
+    /// The hash of the stored draft that this one takes the place of.
+    known: String,
+}
+
+async fn api_keep_draft(State(state): State<AppState>, Json(req): Json<KeepDraftReq>) -> Response {
+    if let Err(e) = state.wb.resolve(&req.draft.rel_path) {
+        let why = json!({ "error": e.to_string() });
+        return (StatusCode::BAD_REQUEST, Json(why)).into_response();
+    }
+    let kept = with_drafts(&state, move |drafts| drafts.keep(&req.draft, &req.known));
+    match kept.await {
+        Ok(sha256) => Json(json!({ "sha256": sha256 })).into_response(),
+        Err(refusal) => refusal,
+    }
+}
+
+async fn api_forget_draft(
+    State(state): State<AppState>,
+    Query(draft): Query<KnownDraft>,
+) -> Response {
+    let gone = with_drafts(&state, move |drafts| {
+        drafts.forget(&draft.rel_path, &draft.sha256)
+    });
+    match gone.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal,
     }
 }
 

@@ -261,19 +261,97 @@ async function refusal(res: Response, what: string): Promise<string> {
     : `${what} (HTTP ${res.status}).`;
 }
 
+/** An unsaved text that the daemon keeps, by the file it is of and the hash
+ *  of the text. */
+export interface StoredDraft {
+  readonly relPath: string;
+  readonly sha256: string;
+}
+
+/** What to keep: a text, and the hash of the one on disk it began with,
+ *  empty for a file that was never saved. */
+export interface DraftText {
+  readonly relPath: string;
+  readonly baseSha256: string;
+  readonly content: string;
+}
+
+/** Why a draft was not stored or dropped. `stored` is the hash of the one the
+ *  daemon has instead, from another window; empty when it has none. */
+export type DraftRefusal =
+  | { readonly stored: string }
+  | { readonly error: string }
+  | "unreachable";
+
+/** The texts that no page has saved or thrown away, the newest first. */
+export async function fetchDrafts(): Promise<
+  readonly (StoredDraft & DraftText)[] | { readonly error: string } | "unreachable"
+> {
+  try {
+    const res = await apiFetch("/api/workbench/drafts");
+    if (!res.ok) return { error: await refusal(res, "nitpickd did not list them") };
+    return ((await res.json()) as { drafts: (StoredDraft & DraftText)[] }).drafts;
+  } catch {
+    return "unreachable";
+  }
+}
+
+/** How many characters a request can have to go on when its page is closed.
+ *  Browsers let 64 KB do so, and a character has up to three bytes. */
+const OUTLIVES_PAGE = 20_000;
+
+async function changeDraft(
+  query: string,
+  init: RequestInit,
+): Promise<{ sha256: string } | DraftRefusal> {
+  try {
+    const keepalive = String(init.body ?? "").length < OUTLIVES_PAGE;
+    const res = await apiFetch(`/api/workbench/drafts${query}`, { ...init, keepalive });
+    // Refused as a whole: this page is not of that daemon, or not any more.
+    if (res.status === 401 || res.status === 412) return "unreachable";
+    if (res.status === 204) return { sha256: "" };
+    if (res.status === 409) return (await res.json()) as { stored: string };
+    if (!res.ok) return { error: await refusal(res, "nitpickd did not store it") };
+    return (await res.json()) as { sha256: string };
+  } catch {
+    return "unreachable";
+  }
+}
+
+/** Has the daemon keep an unsaved text in place of the one with the hash
+ *  `known` (empty for none). Answers with the hash of the new one. */
+export function keepDraft(
+  draft: DraftText,
+  known: string,
+): Promise<{ sha256: string } | DraftRefusal> {
+  return changeDraft("", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...draft, known }),
+  });
+}
+
+/** Has the daemon forget an unsaved text. */
+export function dropDraft({ relPath, sha256 }: StoredDraft): Promise<{ sha256: string } | DraftRefusal> {
+  const query = new URLSearchParams({ relPath, sha256 });
+  return changeDraft(`?${query}`, { method: "DELETE" });
+}
+
 /** Saves a text that started from the one with this hash (empty for a new
  *  file). When another is on disk nothing is written, and `onDisk` is its
- *  hash, or empty when the file is gone. */
+ *  hash, or empty when the file is gone. The daemon forgets `draft`, the
+ *  unsaved text it kept of this one, when the save is done. */
 export async function saveFile(
   relPath: string,
   content: string,
   expectedBaseSha256: string,
+  draft?: StoredDraft,
 ): Promise<{ sha256: string } | { error: string; onDisk?: string }> {
   try {
     const res = await apiFetch("/api/workbench/file", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
+      body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256, draft }),
     });
     if (res.status === 409) return (await res.json()) as { error: string; onDisk?: string };
     if (!res.ok) return { error: await refusal(res, "Save failed") };

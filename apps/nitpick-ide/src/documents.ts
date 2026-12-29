@@ -1,6 +1,7 @@
 // @ts-expect-error Monaco ships these internals without type declarations.
 import { DefaultLinesDiffComputer } from "monaco-editor/editor/common/diff/defaultLinesDiffComputer/defaultLinesDiffComputer.js";
 import * as monaco from "monaco-editor/editor/editor.api.js";
+import type { DraftText } from "./apiClient.js";
 
 /** A file in the workbench. */
 export interface Document {
@@ -168,6 +169,23 @@ export class Documents {
     this.open.delete(path);
     this.open.set(path, doc);
     if (before) disposeLater(before.model);
+    return doc;
+  }
+
+  /** Opens a file with a text that was not saved when the page was closed.
+   *  `disk` is what the file holds now, `null` when it is not there. */
+  restore({ relPath, content, baseSha256 }: DraftText, disk: OnDisk | null): Document {
+    if (disk?.sha256 === baseSha256) {
+      const doc = this.add(relPath, disk.content, disk.sha256);
+      // As someone typed it: undo goes back to the text on disk.
+      rewrite(doc.model, content);
+      return doc;
+    }
+    const doc = this.add(relPath, content, null);
+    if (disk) {
+      doc.sha256 = baseSha256;
+      doc.overtaken = true;
+    } else if (baseSha256) doc.away = { sha256: baseSha256, savedVersion: -1 };
     return doc;
   }
 

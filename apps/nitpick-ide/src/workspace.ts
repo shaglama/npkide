@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { fetchFile, fetchFiles, saveFile } from "./apiClient.js";
+import {
+  dropDraft,
+  fetchDrafts,
+  fetchFile,
+  fetchFiles,
+  keepDraft,
+  saveFile,
+  type StoredDraft,
+} from "./apiClient.js";
 import { changed, Documents, type Document } from "./documents.js";
+import { DraftKeeper } from "./draftKeeper.js";
 import type { Texts } from "./names.js";
 import { ensureNitpickMonacoRegistered, monaco } from "./nitpickMonaco.js";
 
@@ -24,17 +33,45 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   const loading = useRef(0);
   const savePending = useRef(false);
   const greeted = useRef(false);
+  const visits = useRef(0);
 
   const edited = useRef<(doc: Document) => void>(() => {});
   const [documents] = useState(() => new Documents((doc) => edited.current(doc)));
 
+  // Why the unsaved text of a file is only here, by path.
+  const [unkept, setUnkept] = useState<Readonly<Record<string, string>>>({});
+  const news = useRef<BroadcastChannel | null>(null);
+  const [keeper] = useState(
+    () =>
+      new DraftKeeper(
+        { keep: keepDraft, drop: dropDraft },
+        (path, why) => {
+          setUnkept(({ [path]: _, ...others }) => (why ? { ...others, [path]: why } : others));
+          if (why) status(`Your changes to ${path} are only in this window: ${why}`);
+        },
+        { postMessage: (draft) => news.current?.postMessage(draft) },
+      ),
+  );
+  useEffect(() => {
+    // Every other window at this address, which is of the same project.
+    const channel = new BroadcastChannel("anvil-drafts");
+    channel.onmessage = (event: MessageEvent<StoredDraft>) => keeper.heard(event.data);
+    news.current = channel;
+    return () => {
+      news.current = null;
+      channel.close();
+    };
+  }, [keeper]);
+
   const updateDrafts = useCallback(() => {
-    const paths = documents.drafts().map((d) => d.path);
+    const open = documents.drafts();
+    keeper.watch(open);
+    const paths = open.map((d) => d.path);
     // Typing in an already dirty document should not rerender every docked panel.
     setDrafts((prev) =>
       prev.length === paths.length && paths.every((path, i) => path === prev[i]) ? prev : paths,
     );
-  }, [documents]);
+  }, [documents, keeper]);
 
   // An analysis is of the whole program, so a change to any of its files, by
   // typing, a rename or a reload, ends it.
@@ -125,40 +162,47 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   /** Writes a document to disk, under its own name or another one. */
   const write = useCallback(
     async (doc: Document, path: string): Promise<boolean> => {
-      const version = doc.model.getAlternativeVersionId();
-      const text = doc.model.getValue();
       const own = path === doc.path;
-      let result = await saveFile(path, text, own ? doc.sha256 : "");
-      if ("error" in result && result.onDisk !== undefined && own) {
-        // The file is gone, which leaves nothing to lose, or someone else
-        // wrote it, and then the person decides whose text stays.
-        const again =
-          result.onDisk === "" ||
-          window.confirm(
-            `Another program wrote ${path} after you opened it. ` +
-              "Overwrite it with the text in this editor?",
-          );
-        if (again) result = await saveFile(path, text, result.onDisk);
+      const draft = await keeper.pause(doc);
+      let saved = false;
+      try {
+        const version = doc.model.getAlternativeVersionId();
+        const text = doc.model.getValue();
+        let result = await saveFile(path, text, own ? doc.sha256 : "", draft);
+        if ("error" in result && result.onDisk !== undefined && own) {
+          // The file is gone, which leaves nothing to lose, or someone else
+          // wrote it, and then the person decides whose text stays.
+          const again =
+            result.onDisk === "" ||
+            window.confirm(
+              `Another program wrote ${path} after you opened it. ` +
+                "Overwrite it with the text in this editor?",
+            );
+          if (again) result = await saveFile(path, text, result.onDisk, draft);
+        }
+        if ("error" in result) {
+          status(result.onDisk !== undefined && !own ? `${path} already exists.` : result.error);
+          return false;
+        }
+        saved = true;
+        if (documents.get(doc.path) !== doc) return false;
+        if (!own) {
+          const oldPath = doc.path;
+          const wasNew = !doc.sha256;
+          documents.move(doc, path);
+          setFiles((list) => [
+            ...new Set([...list.filter((p) => !wasNew || p !== oldPath), path]),
+          ].sort());
+          invalidate();
+        }
+        documents.saved(doc, result.sha256, version);
+      } finally {
+        keeper.resume(doc, saved);
       }
-      if ("error" in result) {
-        status(result.onDisk !== undefined && !own ? `${path} already exists.` : result.error);
-        return false;
-      }
-      if (documents.get(doc.path) !== doc) return false;
-      if (!own) {
-        const oldPath = doc.path;
-        const wasNew = !doc.sha256;
-        documents.move(doc, path);
-        setFiles((list) => [
-          ...new Set([...list.filter((p) => !wasNew || p !== oldPath), path]),
-        ].sort());
-        invalidate();
-      }
-      documents.saved(doc, result.sha256, version);
       updateDrafts();
       return true;
     },
-    [documents, invalidate, status, updateDrafts],
+    [documents, invalidate, keeper, status, updateDrafts],
   );
 
   const saveEach = useCallback(
@@ -232,13 +276,16 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     async (doc: Document, onDisk: string | null) => {
       const wasAway = doc.away !== null;
       documents.found(doc);
-      if (onDisk === null) {
-        documents.lost(doc);
-        status(`${doc.path} was deleted on disk. Save writes it again.`);
-      } else if (onDisk === doc.sha256) {
+      if (onDisk === (doc.sha256 || null)) {
         // It is there again, or the other program took its change back.
         doc.overtaken = false;
         if (wasAway) status(`${doc.path} is back on disk.`);
+      } else if (onDisk === null) {
+        documents.lost(doc);
+        status(`${doc.path} was deleted on disk. Save writes it again.`);
+      } else if (keeper.has(doc, onDisk)) {
+        documents.saved(doc, onDisk, doc.model.getAlternativeVersionId());
+        status(`${doc.path} was saved in another window`);
       } else if (!changed(doc)) {
         const same = doc.sha256;
         if ((await load(doc.path)) && doc.sha256 !== same)
@@ -250,17 +297,51 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
       updateDrafts();
       redraw();
     },
-    [documents, load, status, updateDrafts],
+    [documents, keeper, load, status, updateDrafts],
   );
+
+  /** Opens the texts that were unsaved when this project was open the last
+   *  time, the newest first, and says so. `null` when nitpickd could not be
+   *  asked. */
+  const restore = useCallback(async (): Promise<{
+    readonly docs: readonly Document[];
+    readonly said?: string;
+  } | null> => {
+    const stored = await fetchDrafts();
+    if (stored === "unreachable") return null;
+    if ("error" in stored)
+      return { docs: [], said: `Unsaved changes from before could not be read · ${stored.error}` };
+    if (!stored.length) return { docs: [] };
+    const list = await fetchFiles(stored.map(({ relPath }) => relPath));
+    if (typeof list === "string" || "otherProject" in list) return null;
+    const { onDisk = {} } = list;
+    const disks = await Promise.all(
+      stored.map(({ relPath }) => (onDisk[relPath] ? fetchFile(relPath) : null)),
+    );
+    ensureNitpickMonacoRegistered();
+    const docs = stored.flatMap((draft, i) => {
+      if (documents.get(draft.relPath)) return [];
+      const disk = disks[i] ?? null;
+      if (disk?.sha256 === draft.sha256) {
+        // It was saved after all.
+        void dropDraft(draft);
+        return [];
+      }
+      const doc = documents.restore(draft, disk);
+      keeper.found(doc, draft.sha256);
+      return [doc];
+    });
+    if (!docs.length) return { docs };
+    const what = docs.length === 1 ? docs[0]!.path : `${docs.length} files`;
+    return { docs, said: `Restored your unsaved changes to ${what}` };
+  }, [documents, keeper]);
 
   /** Reads the file list again, and what became of the open files. Returns
    *  whether the daemon answered. */
   const refreshFiles = useCallback(async (): Promise<boolean> => {
     const shown = current.current;
     const watched = [...new Set([...(shown ? [shown] : []), ...documents.drafts()])];
-    const before = new Map(
-      watched.filter((d) => d.sha256 || d.away).map((doc) => [doc, doc.sha256]),
-    );
+    const before = new Map(watched.map((doc) => [doc, doc.sha256]));
     const result = await fetchFiles([...before.keys()].map((doc) => doc.path));
     const was = contact.current;
     if (typeof result === "string" || "otherProject" in result) {
@@ -289,6 +370,18 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     if (was && was !== "reached") status("Connected to nitpickd");
     setWorkspaceRoot(result.workspaceRoot);
     setFilesTruncated(result.truncated === true);
+    let restored: Awaited<ReturnType<typeof restore>> = null;
+    if (!greeted.current) {
+      greeted.current = true;
+      const visit = visits.current;
+      restored = await restore();
+      if (visit !== visits.current) return false;
+      if (!restored) {
+        // It is asked again, or there would be a page without them.
+        greeted.current = false;
+        return false;
+      }
+    }
     setFiles((previous) => {
       const own = [current.current, ...documents.drafts()].flatMap((doc) => doc?.path ?? []);
       const merged = [...new Set([...result.files, ...own])].sort();
@@ -297,21 +390,27 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         ? previous
         : merged;
     });
-    if (!greeted.current) {
-      greeted.current = true;
-      const first = result.files.find((f) => f.endsWith(".npk")) ?? result.files[0];
+    if (restored) {
+      const first =
+        restored.docs[0]?.path ??
+        result.files.find((f) => f.endsWith(".npk")) ??
+        result.files[0];
       if (first) await open(first);
       else status("Empty workspace · create a file or load an example from Docs");
+      if (restored.said) status(restored.said);
     }
+    // What could not be stored before may be now.
+    keeper.watch(documents.drafts());
     for (const [doc, sha256] of before) {
       const now = result.onDisk?.[doc.path];
       // Saved, loaded or closed since the question was asked: it is settled.
       const settled = savePending.current || doc.sha256 !== sha256 || documents.get(doc.path) !== doc;
       if (settled || now === undefined) continue;
-      if (doc.overtaken || now !== (doc.away ? null : sha256)) await follow(doc, now);
+      const expected = doc.away ? null : sha256 || null;
+      if (doc.overtaken || now !== expected) await follow(doc, now);
     }
     return true;
-  }, [documents, follow, open, status]);
+  }, [documents, follow, keeper, open, restore, status]);
 
   function discardDraft() {
     const doc = current.current;
@@ -321,6 +420,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     current.current = null;
     setActive(null);
     invalidate();
+    keeper.forget(doc);
     documents.close(doc);
     updateDrafts();
     setFiles((list) => list.filter((path) => path !== doc.path));
@@ -347,12 +447,16 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   }, [refreshFiles]);
 
   useEffect(() => {
+    // What is unsaved is there again when the page is. Only a text that is
+    // not stored would be lost.
     function beforeUnload(e: BeforeUnloadEvent) {
-      if (documents.drafts().length) {
+      keeper.flush();
+      if (keeper.unkept().length) {
         e.preventDefault();
         e.returnValue = true;
       }
     }
+    const flush = () => keeper.flush();
     function keydown(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
@@ -364,21 +468,32 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     }
     window.addEventListener("beforeunload", beforeUnload);
     window.addEventListener("keydown", keydown, true);
+    // On the way to the button that closes the tab, or to another program.
+    const leaving = [
+      [document, "mouseleave"],
+      [document, "visibilitychange"],
+      [window, "blur"],
+      [window, "pagehide"],
+    ] as const;
+    for (const [target, name] of leaving) target.addEventListener(name, flush);
     return () => {
       window.removeEventListener("beforeunload", beforeUnload);
       window.removeEventListener("keydown", keydown, true);
+      for (const [target, name] of leaving) target.removeEventListener(name, flush);
     };
-  }, [documents, save, saveAll]);
+  }, [keeper, save, saveAll]);
 
   // The page is gone, or React is trying the effects out in development.
   useEffect(
     () => () => {
       ++loading.current;
+      ++visits.current;
       greeted.current = false;
       current.current = null;
+      keeper.close();
       documents.closeAll();
     },
-    [documents],
+    [documents, keeper],
   );
 
   return {
@@ -387,6 +502,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     filesTruncated,
     workspaceRoot,
     drafts,
+    unkept,
     moduleDrafts,
     texts,
     documentOf,

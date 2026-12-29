@@ -53,7 +53,8 @@ function startDaemonAndOpen() {
     console.error(`nitpickd stopped (${detail}).`);
     dialog.showErrorBox(
       "nitpickd stopped unexpectedly",
-      `The Nitpick daemon exited (${detail}). Save or copy any unsaved work before restarting Anvil.`,
+      `The Nitpick daemon exited (${detail}). Start Anvil again: the unsaved changes from before ` +
+        "come back with it. Copy what you type from now on.",
     );
     if (!window) app.exit(1);
   });
@@ -77,10 +78,12 @@ function startDaemonAndOpen() {
     window.on("closed", () => {
       window = null;
     });
+    // The page asks to stay only with changes that it could not store.
     window.webContents.on("will-prevent-unload", (event) => {
       const choice = dialog.showMessageBoxSync(window, {
         type: "warning",
         message: "Discard unsaved changes?",
+        detail: "Some of them are only in this window and are lost with it.",
         buttons: ["Keep editing", "Discard"],
         defaultId: 0,
         cancelId: 0,

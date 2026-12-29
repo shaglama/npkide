@@ -287,6 +287,7 @@ export function App() {
     filesTruncated,
     workspaceRoot,
     drafts,
+    unkept,
     moduleDrafts,
     texts,
     documentOf,
@@ -338,6 +339,8 @@ export function App() {
   const isNpk = path.endsWith(".npk");
   const title = path ? `${dirty ? "● " : ""}${path}` : "Editor";
   const proof = analysis?.proofStatus;
+  // What closing the page would lose, and why.
+  const lost = Object.entries(unkept);
   const show = (id: string) => {
     const api = dock.current;
     if (!api) return;
@@ -1455,7 +1458,18 @@ export function App() {
             changed on disk
           </span>
         )}
-        {drafts.length > 0 && <span className="npk-text-warn">{drafts.length} unsaved</span>}
+        {drafts.length > 0 && (
+          <span
+            className="npk-text-warn"
+            title={
+              lost.length
+                ? lost.map(([file, why]) => `${file}: ${why}`).join("\n")
+                : "These changes are here again when you open the project the next time"
+            }
+          >
+            {drafts.length} unsaved{lost.length > 0 && ` · ${lost.length} only in this window`}
+          </span>
+        )}
         {proof && (
           <span>
             Z3 · {proof.elisionSummary.discharged}/{proof.elisionSummary.total} discharged
