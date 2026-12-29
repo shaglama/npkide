@@ -819,6 +819,7 @@ mod tests {
             raw_escape_refs: String::new(),
             smt_rows: Vec::new(),
             emitted_ll_path: None,
+            files: Vec::new(),
         };
         let dag = FailsafeGraphAnalyzer::with_source("file:///a.npk", src)
             .compute_failsafe_dag(&bundle, None)?;
@@ -959,6 +960,7 @@ mod tests {
             raw_escape_refs: String::new(),
             smt_rows: Vec::new(),
             emitted_ll_path: None,
+            files: Vec::new(),
         };
         let dag = FailsafeGraphAnalyzer::with_source("file:///ws/main.npk", source)
             .compute_failsafe_dag(&bundle, None)?;
@@ -1057,6 +1059,7 @@ mod tests {
             raw_escape_refs: String::new(),
             smt_rows: Vec::new(),
             emitted_ll_path: None,
+            files: Vec::new(),
         }
     }
 
@@ -1132,6 +1135,7 @@ mod tests {
             raw_escape_refs: String::new(),
             smt_rows: Vec::new(),
             emitted_ll_path: None,
+            files: Vec::new(),
         };
         let dag = analyzer.compute_failsafe_dag(&bundle, None)?;
         Ok((analyzer, dag))
@@ -1469,6 +1473,7 @@ mod tests {
                     raw_escape_refs: String::new(),
                     smt_rows: Vec::new(),
                     emitted_ll_path: None,
+                    files: Vec::new(),
                 },
                 None,
             )
@@ -1487,6 +1492,7 @@ mod tests {
                 raw_escape_refs: String::new(),
                 smt_rows: Vec::new(),
                 emitted_ll_path: None,
+                files: Vec::new(),
             },
             None,
         )?;
@@ -1531,6 +1537,7 @@ mod tests {
                     raw_escape_refs: String::new(),
                     smt_rows: Vec::new(),
                     emitted_ll_path: None,
+                    files: Vec::new(),
                 },
                 None,
             )
@@ -1571,6 +1578,7 @@ mod tests {
                     raw_escape_refs: String::new(),
                     smt_rows: Vec::new(),
                     emitted_ll_path: None,
+                    files: Vec::new(),
                 },
                 None,
             )?;
@@ -1593,6 +1601,7 @@ mod tests {
                 raw_escape_refs: String::new(),
                 smt_rows: Vec::new(),
                 emitted_ll_path: None,
+                files: Vec::new(),
             },
             None,
         )?;
@@ -1618,6 +1627,7 @@ mod tests {
                 raw_escape_refs: String::new(),
                 smt_rows: Vec::new(),
                 emitted_ll_path: None,
+                files: Vec::new(),
             },
             None,
         )?;
@@ -1641,6 +1651,7 @@ mod tests {
                     raw_escape_refs: String::new(),
                     smt_rows: Vec::new(),
                     emitted_ll_path: None,
+                    files: Vec::new(),
                 },
                 None,
             )?;
@@ -1693,6 +1704,7 @@ mod tests {
                     raw_escape_refs: String::new(),
                     smt_rows: Vec::new(),
                     emitted_ll_path: None,
+                    files: Vec::new(),
                 },
                 None,
             )?;

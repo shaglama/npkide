@@ -1,6 +1,8 @@
 // @ts-expect-error Monaco ships these internals without type declarations.
 import { DefaultLinesDiffComputer } from "monaco-editor/editor/common/diff/defaultLinesDiffComputer/defaultLinesDiffComputer.js";
 import * as monaco from "monaco-editor/editor/editor.api.js";
+import type { DraftText } from "./apiClient.js";
+import type { Change } from "./moves.js";
 
 /** A file in the workbench. */
 export interface Document {
@@ -19,12 +21,20 @@ export interface Document {
    *  come back: `git switch` and many programs delete a file and write it
    *  again. */
   away: { readonly sha256: string; readonly savedVersion: number } | null;
+  /** The version from which on a save formats the text. `null` for a file
+   *  that has a layout of its own, which saving does not take from it. */
+  formattedSince: number | null;
 }
 
 export interface OnDisk {
   readonly content: string;
   readonly sha256: string;
+  /** Whether it has the formatter's layout, where that is known. */
+  readonly formatted?: boolean | null;
 }
+
+const formattedFrom = (formatted?: boolean | null): number | null =>
+  formatted === false ? null : 0;
 
 export function changed(doc: Document): boolean {
   return doc.model.getAlternativeVersionId() !== doc.savedVersion;
@@ -113,10 +123,14 @@ export class Documents {
   /** The one used last comes last. */
   private readonly open = new Map<string, Document>();
   private serial = 0;
-  private replacing = false;
+  /** What was changed so far, while the text on disk takes the place of
+   *  another one. */
+  private replacing: Change[] | null = null;
 
   /** `edited` is told of every change of a text, by typing or otherwise. */
-  constructor(private readonly edited: (doc: Document) => void) {}
+  constructor(
+    private readonly edited: (doc: Document, changes: readonly Change[]) => void,
+  ) {}
 
   get(path: string): Document | undefined {
     return this.open.get(path);
@@ -147,7 +161,12 @@ export class Documents {
   }
 
   /** Opens a file: its text on disk, or a new one that is not there yet. */
-  add(path: string, content: string, sha256: string | null): Document {
+  add(
+    path: string,
+    content: string,
+    sha256: string | null,
+    formatted?: boolean | null,
+  ): Document {
     const before = this.open.get(path);
     // A model's address is unique. The path in it is the one the file had
     // when it was opened, which a peek at a definition shows.
@@ -161,9 +180,17 @@ export class Documents {
       sha256: sha256 ?? "",
       overtaken: false,
       away: null,
+      formattedSince: formattedFrom(formatted),
     };
-    model.onDidChangeContent(() => {
-      if (!this.replacing) this.edited(doc);
+    model.onDidChangeContent(({ changes, isEolChange, isUndoing }) => {
+      // Undone past the formatting that a person had asked for.
+      if (isUndoing && model.getAlternativeVersionId() < (doc.formattedSince ?? 0))
+        doc.formattedSince = null;
+      // Other line endings count as a change of all the text. They move
+      // nothing in it.
+      const moving = isEolChange ? [] : changes;
+      if (this.replacing) this.replacing = [...this.replacing, ...moving];
+      else this.edited(doc, moving);
     });
     this.open.delete(path);
     this.open.set(path, doc);
@@ -171,18 +198,40 @@ export class Documents {
     return doc;
   }
 
-  /** Shows the text that is on disk now. */
-  replace(doc: Document, disk: OnDisk): void {
+  /** Opens a file with a text that was not saved when the page was closed.
+   *  `disk` is what the file holds now, `null` when it is not there. */
+  restore({ relPath, content, baseSha256 }: DraftText, disk: OnDisk | null): Document {
+    if (disk?.sha256 === baseSha256) {
+      const doc = this.add(relPath, disk.content, disk.sha256, disk.formatted);
+      // As someone typed it: undo goes back to the text on disk.
+      rewrite(doc.model, content);
+      return doc;
+    }
+    // How a file was laid out that is gone, nobody knows.
+    const doc = this.add(relPath, content, null, disk ? disk.formatted : !baseSha256);
+    if (disk) {
+      doc.sha256 = baseSha256;
+      doc.overtaken = true;
+    } else if (baseSha256) doc.away = { sha256: baseSha256, savedVersion: -1 };
+    return doc;
+  }
+
+  /** Shows the text that is on disk now. With `quiet`, catching up a clean
+   *  background buffer does not notify listeners as an edit of the program. */
+  replace(doc: Document, disk: OnDisk, quiet = false): void {
     const { model } = doc;
-    let different: boolean;
-    this.replacing = true;
+    this.replacing = [];
+    let different = false;
+    let changes: readonly Change[] = [];
     try {
       different = rewrite(model, disk.content);
+      changes = this.replacing;
     } finally {
-      this.replacing = false;
+      this.replacing = null;
     }
     this.saved(doc, disk.sha256, model.getAlternativeVersionId());
-    if (different) this.edited(doc);
+    doc.formattedSince = formattedFrom(disk.formatted);
+    if (different && !quiet) this.edited(doc, changes);
   }
 
   /** The text of this version of the model is the one on disk. */

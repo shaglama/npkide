@@ -643,6 +643,11 @@ pub mod domain {
         pub raw_escape_refs: String,
         pub smt_rows: Vec<SmtRowRecord>,
         pub emitted_ll_path: Option<String>,
+        /// What the program is made of: the file that was compiled and those
+        /// it imports, by their paths from the workspace. One that lies
+        /// outside has its absolute path.
+        #[serde(default)]
+        pub files: Vec<String>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

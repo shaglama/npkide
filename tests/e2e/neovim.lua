@@ -228,6 +228,18 @@ wait_for("diagnostics in the second project", function()
   return #vim.diagnostic.get(0) > 0
 end)
 
+-- The guide says how to have a file formatted on each save.
+local guide = table.concat(vim.fn.readfile(plugin .. "/README.md"), "\n")
+local on_save = guide:match('```lua\n(vim%.api%.nvim_create_autocmd%("BufWritePre".-)\n```')
+assert(load(assert(on_save, "the guide has nothing about saving")))()
+vim.fn.writefile({ "mod:loose;", "int32:x=1i32;" }, folder .. "/other/loose.npk")
+vim.cmd.edit(folder .. "/other/loose.npk")
+wait_for("a server for the file", function()
+  return #vim.lsp.get_clients({ bufnr = 0, name = "nitpickd" }) == 1
+end)
+vim.cmd.write()
+assert(vim.deep_equal(vim.fn.readfile(folder .. "/other/loose.npk"), { "mod:loose;", "int32:x = 1i32;" }), "saving did not format")
+
 vim.cmd("enew")
 vim.bo.filetype = "nitpick"
 vim.api.nvim_buf_set_lines(0, 0, -1, false, { "mod:a;int32:x=1i32+2i32;", "", "", "", "int32:y=x;", "int32:z=y;" })

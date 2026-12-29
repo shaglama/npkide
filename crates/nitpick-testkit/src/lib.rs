@@ -554,6 +554,7 @@ impl CompilerOraclePort for MockCompilerOracle {
                 smt2_path: "0001.smt2".to_owned(),
             }],
             emitted_ll_path: Some("/tmp/mock_shadow/pump_ctrl.ll".to_owned()),
+            files: Vec::new(),
         })
     }
 }

@@ -1,6 +1,6 @@
 // Run against the production assets and the real local daemon.
 import assert from "node:assert/strict";
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { agent, openBrowser, parts, project, serve, skipped } from "./workbench.mjs";
 
@@ -11,6 +11,13 @@ await copyFile("fixtures/npk/01_hello.npk", hello);
 await copyFile("fixtures/npk/12_divz_literal.npk", join(root, "divz_literal.npk"));
 await copyFile("packaging/onboarding/trapdemo.npk", join(root, "trapdemo.npk"));
 await writeFile(join(root, "note.md"), "# Notes\n");
+// This suite exercises explicit Analyze and Verify Z3 clicks; automatic
+// checks and verification are covered by checks.mjs and the other suites.
+await mkdir(join(root, ".nitpick"), { recursive: true });
+await writeFile(
+  join(root, ".nitpick/ide.toml"),
+  '[toolchain]\nshadow_debounce_ms = 0\n\n[verify]\ntrigger = "manual"\n',
+);
 let daemon, browser, page;
 try {
   daemon = await serve(work);

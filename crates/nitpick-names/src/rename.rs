@@ -195,8 +195,10 @@ impl Project<'_> {
                         }
                     }
                     Meaning::Unknown => {
-                        let alone =
-                            matches!(used.role, Role::Plain | Role::Type | Role::Imported(_));
+                        let alone = matches!(
+                            used.role,
+                            Role::Plain | Role::Type | Role::Struct | Role::Imported(_)
+                        );
                         if !alone || sees() {
                             found.unclear.insert(place);
                         }
@@ -475,13 +477,17 @@ impl Project<'_> {
     }
 
     /// A parameter hides a type or a constant of its name in the whole list,
-    /// where only types and constants can be meant.
+    /// where only types and constants can be meant. The compiler knows its own
+    /// types before it looks for a declaration.
     fn check_lists(
         &self,
         after: &Project<'_>,
         path: &Path,
         change: &Change<'_>,
     ) -> Result<(), String> {
+        if COMPILER_NAMES.contains(&change.new) {
+            return Ok(());
+        }
         let Some((was, file)) = self.file(path).zip(after.file(path)) else {
             return Ok(());
         };

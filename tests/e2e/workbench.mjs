@@ -94,25 +94,30 @@ export async function agent({ root }, { url }) {
   };
 }
 
-/** A browser page. What it reports as an error is kept in `errors`, but for
- *  the text that `allowed.text` names while it is set. */
+/** A browser with a page, and `newPage` for another window of it. What they
+ *  report as an error is kept in `errors`, but for the text that
+ *  `allowed.text` names while it is set. */
 export async function openBrowser() {
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome",
   });
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.setDefaultTimeout(12000);
+  const windows = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  windows.setDefaultTimeout(12000);
   const errors = [];
   const allowed = { text: null };
-  page.on("pageerror", (error) => {
-    errors.push(error.message);
-    console.error(error);
-  });
-  page.on("console", (msg) => {
-    if (msg.type() === "error" && !(allowed.text && msg.text().includes(allowed.text)))
-      errors.push(msg.text());
-  });
-  return { browser, page, errors, allowed };
+  const newPage = async () => {
+    const page = await windows.newPage();
+    page.on("pageerror", (error) => {
+      errors.push(error.message);
+      console.error(error);
+    });
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !(allowed.text && msg.text().includes(allowed.text)))
+        errors.push(msg.text());
+    });
+    return page;
+  };
+  return { browser, page: await newPage(), newPage, errors, allowed };
 }
 
 /** The parts of the workbench that the checks use. */
@@ -146,9 +151,15 @@ export function parts(page) {
         value,
       ),
     filesListed: () =>
-      page.waitForFunction(
-        () =>
-          (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
+      page.waitForFunction(() => {
+        const select = document.querySelector('select[aria-label="Workspace file"]');
+        return !!select && [...select.options].some((o) => o.value && !o.disabled);
+      }),
+    /** Waits until everything unsaved is stored, so that closing the page
+     *  would not ask. */
+    kept: () =>
+      page.waitForFunction(() =>
+        window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
       ),
     /** The page's state for a run that failed. */
     async report(name) {

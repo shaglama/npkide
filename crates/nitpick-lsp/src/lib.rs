@@ -935,21 +935,31 @@ fn answer_all(
                         .workspace
                         .document_changed(client, &uri, text, version)?;
                 }
-                // The compiler reads the file as last opened or saved, with
-                // every other open document's unsaved text laid over the disk.
-                let programs = match method.as_str() {
-                    _ if !compile_on_save => Vec::new(),
-                    "textDocument/didOpen" => vec![uri],
+                // Compile on open and save, and after a pause while typing
+                // when `toolchain.shadow_debounce_ms` is non-zero.
+                match method.as_str() {
+                    _ if !compile_on_save => {}
+                    "textDocument/didOpen" => {
+                        if let Some(root) = state.root_of(&document_path(&uri)) {
+                            state.workspace.compile_in_background(client, &root, &uri);
+                        }
+                    }
+                    "textDocument/didChange" => {
+                        if let Some(root) = state.root_of(&document_path(&uri)) {
+                            state.workspace.schedule_after_change(client, &root, &uri);
+                        }
+                    }
                     "textDocument/didSave" => {
                         let troubled = state.troubled_by(&uri);
-                        [vec![uri], troubled].concat()
+                        for target in [vec![uri], troubled].concat() {
+                            if let Some(root) = state.root_of(&document_path(&target)) {
+                                state
+                                    .workspace
+                                    .compile_in_background(client, &root, &target);
+                            }
+                        }
                     }
-                    _ => Vec::new(),
-                };
-                for uri in programs {
-                    if let Some(root) = state.root_of(&document_path(&uri)) {
-                        state.workspace.compile_in_background(client, &root, &uri);
-                    }
+                    _ => {}
                 }
             }
             Message::Response(_) => {}

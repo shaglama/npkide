@@ -484,6 +484,7 @@ impl NpkcOracle {
                 raw_escape_refs,
                 smt_rows,
                 emitted_ll_path: None,
+                files: stage.files(),
             },
             scripts,
         ))
@@ -625,6 +626,7 @@ mod tests {
                 extra_picky_no_wildx: false,
             })
             .await?;
+        assert_eq!(bundle.files, ["src/lib/helper.npk", "src/main.npk"]);
         let files: std::collections::BTreeSet<&str> = bundle
             .diagnostics
             .iter()

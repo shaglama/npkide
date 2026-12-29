@@ -749,6 +749,10 @@ body,
   flex-wrap: wrap;
 }
 
+.anvil-verdict {
+  flex-shrink: 0;
+}
+
 .anvil-statusbar [role="status"] {
   flex: 1;
   overflow: hidden;

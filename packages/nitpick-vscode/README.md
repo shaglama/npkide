@@ -20,16 +20,16 @@ The extension starts `nitpickd --lsp` over stdio. If startup fails, the message 
 - Completion offers what fits the place: the members of a value after a dot, the remaining fields of a struct literal, the variants or errors of a `pick`, labels after `break`, and otherwise every name in reach, the prelude and built-in functions, and the keywords. A name of another file is offered from its third letter and brings its `use` line with it. In a `use "./…"` path, the files and folders there are offered.
 - Inside the brackets of a call, the signature shows with the current parameter marked.
 - Use **Quick Fix** (`Ctrl+.`) to apply suggested edits, including replacing `0x`/`0b`/`0o` prefixes with Nitpick base suffixes, writing a call whose result is left over the way its function needs, and inserting missing `func:failsafe` arms.
-- **Nitpick: Format with npkfmt** (and selection range formatting) uses the project's formatter settings.
+- **Nitpick: Format with npkfmt** (and selection range formatting) uses the project's formatter settings. To have it done on each save, set `"[nitpick]": { "editor.formatOnSave": true }`.
 - Semantic tokens colour each name by what it is, and mark `wildMemory`, `fixedBinding`, `limitGuarded`, `neverFails` and `trappingSite` as modifiers that a theme can style.
 
 Names are followed through imports, scopes and types, as the compiler does. All open folders are searched together, and a file outside them with the project it is in: the nearest folder with a `nitpick.toml`, or its own. Symbolic links, hidden folders, `node_modules`, and the folders `target`, `build` and `dist` at the top of a project are skipped, and at most 20,000 source files are read. The file system root and the home folder are never searched; the server says so when one is opened.
 
 ## Compiler diagnostics and inspection commands
 
-With `npkc` available, the language server runs the compiler when you open or save a Nitpick file, including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. They go when you edit such a file, and when you save it, the open programs that import it and had problems are compiled again. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
+With `npkc` available, the language server runs the compiler when you open a Nitpick file, when you save it, and after a pause while you type (`toolchain.shadow_debounce_ms` in `.nitpick/ide.toml` or user settings, default 350 ms; set `0` to check only on open and save), including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. They go when you edit such a file, and when you save it, the open programs that import it and had problems are compiled again. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
 
-The compiler reads the current workspace profile and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and save the source again to check a new setting. Lexical diagnostics update as you type.
+The compiler reads the current workspace profile, `[toolchain].shadow_debounce_ms`, and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and edit or save the source again to check a new setting. Lexical diagnostics update immediately as you type.
 
 Available commands (when editing a `.npk` file). The reports open in the Nitpick output channel, with the places in the code as links:
 

@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod doctor;
+mod drafts;
 mod names;
 pub mod tools;
 pub mod transport;
@@ -12,6 +13,7 @@ pub use crate::auth::{
     generate_ephemeral_token_hex, remove_session_and_token_files, validate_loopback_bind,
     write_session_and_token_files,
 };
+pub use crate::drafts::{Draft, DraftStore};
 pub use crate::names::Names;
 pub use crate::transport::{build_router, workbench_link, AppState, UI_TOKEN_HEADER};
 pub use nitpick_hir::apply_user_toolchain;
@@ -315,13 +317,21 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            get_files_status(app.clone(), Some(bearer)).await?,
+            get_files_status(app.clone(), Some(bearer.clone())).await?,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
             get_files_status(app.clone(), Some(ui_token.clone())).await?,
             StatusCode::OK
         );
+        // Nor does it open what the person has not saved yet.
+        let drafts = "/api/workbench/drafts";
+        for (token, expected) in [
+            (&ui_token, StatusCode::OK),
+            (&bearer, StatusCode::UNAUTHORIZED),
+        ] {
+            assert_eq!(get_json(&app, token, drafts).await?.0, expected);
+        }
 
         // Every answer, page, asset, API or refusal, forbids framing and sniffing.
         std::fs::create_dir_all(dist.path().join("assets"))?;
@@ -503,6 +513,117 @@ mod tests {
         let huge = json!({"content": "x".repeat(transport::SOURCE_BODY_LIMIT + 1)}).to_string();
         let (status, _) = post_json(&app, &token, "/api/workbench/format", huge).await?;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
+
+    /// What a page has not saved is there for the next one, until it is saved
+    /// or thrown away, and two windows do not write over each other's.
+    #[tokio::test]
+    async fn an_unsaved_text_outlives_its_page() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let uri = "/api/workbench/drafts";
+        let hash = |text: &str| nitpick_wb_ipc::sha256_hex(text);
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        let keep = |rel: &str, text: &str, known: &str| {
+            let body = json!({"relPath": rel, "baseSha256": hash("mod:a;\n"), "content": text,
+                              "known": known});
+            post_json(&app, &token, uri, body.to_string())
+        };
+        assert_eq!(get_json(&app, &token, uri).await?.1, json!({"drafts": []}));
+
+        let (status, kept) = keep("a.npk", "mod:a;\n// mine\n", "").await?;
+        let mine = hash("mod:a;\n// mine\n");
+        assert_eq!((status, kept), (StatusCode::OK, json!({"sha256": mine})));
+        let stored = json!({"relPath": "a.npk", "baseSha256": hash("mod:a;\n"),
+                            "content": "mod:a;\n// mine\n", "sha256": mine});
+        let listed = get_json(&app, &token, uri).await?.1;
+        assert_eq!(listed, json!({"drafts": [stored]}));
+        // The project's folder holds what was saved, and nothing else.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.npk"))?,
+            "mod:a;\n"
+        );
+
+        // A window that knows of no draft learns that there is one.
+        let (status, refused) = keep("a.npk", "mod:a;\n// theirs\n", "").await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["stored"], *mine);
+        assert!(refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("a.npk")));
+        let gone = delete(&app, &token, &format!("{uri}?relPath=a.npk&sha256=")).await?;
+        assert_eq!(gone, StatusCode::CONFLICT);
+        let (status, _) = keep("../a.npk", "x", "").await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // A save takes the draft of its text away, and no other one.
+        let save = |text: &str, base: &str, draft: &str| {
+            let body = json!({"relPath": "a.npk", "content": text, "saveToDisk": true,
+                              "expectedBaseSha256": hash(base),
+                              "draft": {"relPath": "a.npk", "sha256": draft}});
+            post_json(&app, &token, "/api/workbench/file", body.to_string())
+        };
+        let (status, _) = save("mod:a;\n// theirs\n", "mod:a;\n", "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            get_json(&app, &token, uri).await?.1["drafts"],
+            json!([stored])
+        );
+        // One that is refused leaves it.
+        let (status, _) = save("mod:a;\n// mine\n", "mod:a;\n", &mine).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            get_json(&app, &token, uri).await?.1["drafts"],
+            json!([stored])
+        );
+        let (status, _) = save("mod:a;\n// mine\n", "mod:a;\n// theirs\n", &mine).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(get_json(&app, &token, uri).await?.1["drafts"], json!([]));
+
+        let (_, kept) = keep("new.npk", "", "").await?;
+        let known = kept["sha256"].as_str().unwrap_or_default();
+        let one = format!("{uri}?relPath=new.npk&sha256={known}");
+        assert_eq!(delete(&app, &token, &one).await?, StatusCode::NO_CONTENT);
+        assert_eq!(get_json(&app, &token, uri).await?.1["drafts"], json!([]));
+        Ok(())
+    }
+
+    /// The settings say whether a save formats, and a file says whether it has
+    /// the formatter's layout.
+    #[tokio::test]
+    async fn a_save_formats_where_the_settings_want_it() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let format = |on_save: bool| {
+            let body = json!({"content": "mod:a;\nint32:x=1i32;\n", "onSave": on_save});
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, "/api/workbench/format", body.to_string()).await }
+        };
+        let (_, answer) = format(true).await?;
+        assert_eq!(answer["formattedText"], "mod:a;\nint32:x = 1i32;\n");
+        std::fs::create_dir(dir.path().join(".nitpick"))?;
+        std::fs::write(
+            dir.path().join(".nitpick/ide.toml"),
+            "[formatter]\nformat_on_save = false\n",
+        )?;
+        let (status, answer) = format(true).await?;
+        assert_eq!(
+            (status, answer),
+            (StatusCode::OK, json!({"changed": false}))
+        );
+        // Asked for by hand, it is done all the same.
+        assert_eq!(format(false).await?.1["changed"], true);
+
+        for (rel, text, formatted) in [
+            ("neat.npk", "mod:neat;\nint32:x = 1i32;\n", json!(true)),
+            ("other.npk", "mod:other;\nint32:x=1i32;\n", json!(false)),
+            ("notes.md", "*  x\n", Value::Null),
+        ] {
+            std::fs::write(dir.path().join(rel), text)?;
+            let uri = format!("/api/workbench/file?relPath={rel}");
+            let (status, file) = get_json(&app, &token, &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{file}");
+            assert_eq!(file["formatted"], formatted, "{rel}");
+        }
         Ok(())
     }
 
@@ -735,6 +856,22 @@ mod tests {
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
         Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
+    async fn delete(
+        app: &axum::Router,
+        token: &str,
+        uri: &str,
+    ) -> Result<StatusCode, Box<dyn std::error::Error>> {
+        let request = Request::builder()
+            .method("DELETE")
+            .uri(uri)
+            .header(UI_TOKEN_HEADER, token);
+        Ok(app
+            .clone()
+            .oneshot(request.body(Body::empty())?)
+            .await?
+            .status())
     }
 
     /// Most people run no Ollama. That is an answer, not a failure of the

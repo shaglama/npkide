@@ -31,6 +31,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -46,7 +47,6 @@ import {
   fetchOllamaModels,
   fetchProofRepro,
   fetchReveal,
-  formatCode,
   patchConfig,
   postChat,
   proofProgress,
@@ -54,22 +54,23 @@ import {
   runDualOpt,
   runTrap,
   searchDocs,
-  type AnalyzePayload,
   type ConfigAnswer,
   type ChatSnapshot,
   type RevealRequest,
 } from "./apiClient.js";
-import { rewrite } from "./documents.js";
+import { Checks, verdict, type Daemon, type Program } from "./checks.js";
+import { format } from "./formatting.js";
 import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
 import { connectWorkbench, onMac, textEdit } from "./nameFeatures.js";
 import { findNames, type Place } from "./names.js";
 import { whyNotNamed } from "./newFile.js";
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
+import type { Work } from "./schedule.js";
 import { Trail, type Spot } from "./trail.js";
-import { changed, useWorkspace, type Document } from "./workspace.js";
+import { changed, useWorkspace, type Document, type Watcher } from "./workspace.js";
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
-import { markProven, mergeProgress, proofUpdate } from "./proofUpdate.js";
+import { markProven } from "./proofUpdate.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
@@ -89,6 +90,13 @@ const FIND_HELP =
 /** For this long after the last key or click in the editor, a place an agent
  *  points to is offered instead of shown. */
 const WORKING_MS = 30_000;
+
+const nitpickd: Daemon = {
+  analyze: analyzeCode,
+  progress: proofProgress,
+  cancel: cancelProof,
+  borrows: fetchBorrows,
+};
 
 const panels = createContext<Record<string, ReactNode>>({});
 const components = {
@@ -250,44 +258,69 @@ export function App() {
     readPreference("anvil.layout", layouts, "systems-builder"),
   );
   const [status, setStatus] = useState("Connecting…");
-  const [analysis, setAnalysis] = useState<AnalyzePayload | null>(null);
-  // The file the current analysis is of: its edits apply to that file only.
-  const analyzedPath = useRef<string | null>(null);
+  // What the checks ask of the page, which is only put together below.
+  const page = useRef({
+    front: (): Document | null => null,
+    program: (_path?: string): Program | null => null,
+    answer: (_what: Work) => {},
+  });
+  const [checks] = useState(
+    () =>
+      new Checks(
+        () => {
+          const doc = page.current.front();
+          return doc?.path.endsWith(".npk") ? doc.path : null;
+        },
+        (path) => page.current.program(path),
+        nitpickd,
+        { say: setStatus, answer: (what) => page.current.answer(what) },
+      ),
+  );
+  const known = useSyncExternalStore(checks.subscribe, checks.get);
+  const { result: analysis, doing } = known;
   const [trap, setTrap] = useState<TrapReport | { error: string } | null>(null);
   const [tracing, setTracing] = useState(false);
   const traceRevision = useRef(0);
   const [diffOpt, setDiffOpt] = useState<DualOptDiffResponse | null>(null);
-  // Busy and run numbers are kept per action: a long proof run must not
-  // lock Format, and starting Format or Compare must not retire it.
+  // Busy and run numbers are kept per action: starting one of them must not
+  // retire or lock another.
   const [busy, setBusy] = useState(IDLE_ACTIONS);
   const [runs] = useState(() => new ActionRuns());
-  const proofJob = useRef<string | null>(null);
-  const stopProof = useCallback(() => {
-    const job = proofJob.current;
-    proofJob.current = null;
-    if (job) void cancelProof(job);
-  }, []);
-  useEffect(() => stopProof, [stopProof]);
-  const invalidate = useCallback(() => {
-    runs.invalidate();
-    ++traceRevision.current;
-    setTrap(null);
-    setTracing(false);
-    stopProof();
-    setAnalysis(null);
-    analyzedPath.current = null;
-    setDiffOpt(null);
-    setBusy(IDLE_ACTIONS);
-    publishQuickfixes(null);
-    setStatus("Ready");
-  }, [runs, stopProof]);
+  const [watcher] = useState<Watcher>(() => {
+    /** What was found out by running a program is of the text it had then. */
+    const retire = () => {
+      runs.invalidate();
+      ++traceRevision.current;
+      setTrap(null);
+      setTracing(false);
+      setDiffOpt(null);
+      setBusy(IDLE_ACTIONS);
+      publishQuickfixes(null);
+      setStatus("Ready");
+    };
+    return {
+      changed: (path, changes) => {
+        retire();
+        checks.changed(path, changes);
+      },
+      opened: (jumped) => {
+        if (!jumped) retire();
+        checks.opened(jumped);
+      },
+      saved: (path, sha256) => checks.saved(path, sha256),
+      watch: (open) => checks.watch(open),
+      back: () => checks.back(),
+    };
+  });
   const {
     active,
     files,
     filesTruncated,
     workspaceRoot,
     drafts,
-    moduleDrafts,
+    unkept,
+    front,
+    documentAt,
     texts,
     documentOf,
     load,
@@ -300,7 +333,7 @@ export function App() {
     dialog,
     setDialog,
     refreshFiles,
-  } = useWorkspace(setStatus, invalidate);
+  } = useWorkspace(setStatus, watcher);
   const [proposalError, setProposalError] = useState<string | null>(null);
   const [docs, setDocs] = useState<{ hits: DocCard[]; examples: OfflineDocsExample[] }>({
     hits: [],
@@ -338,6 +371,8 @@ export function App() {
   const isNpk = path.endsWith(".npk");
   const title = path ? `${dirty ? "● " : ""}${path}` : "Editor";
   const proof = analysis?.proofStatus;
+  // What closing the page would lose, and why.
+  const lost = Object.entries(unkept);
   const show = (id: string) => {
     const api = dock.current;
     if (!api) return;
@@ -526,70 +561,86 @@ export function App() {
     return () => connectWorkbench(null);
   }, [documentOf, here, load, openSection, texts, trail]);
 
-  // Keep Monaco markers synced for whichever file is currently active (including cross-file jumps).
+  page.current = {
+    front,
+    program: (path = front()?.path ?? "") => {
+      const doc = documentAt(path);
+      if (!doc?.path.endsWith(".npk") || doc.model.isDisposed()) return null;
+      const shown = editor.current;
+      const cursor =
+        shown?.getModel() === doc.model
+          ? shown.getPosition()
+          : doc.view?.cursorState[0]?.position;
+      return { ...texts(doc), line: cursor?.lineNumber ?? 1 };
+    },
+    answer: (what) => {
+      show("problems");
+      if (what === "verify") return show("z3");
+      const reading = ["borrows", "limits"].some((p) => dock.current?.getPanel(p)?.api.isActive);
+      if (!reading) show("failsafe");
+    },
+  };
+  // When the settings say that a program is checked and verified. Without a
+  // compiler there is nothing to check with, and without a solver nothing to
+  // verify with.
+  const wanted = settings && !("error" in settings) ? settings.config : null;
+  const pause = doctor?.npkc?.ok === false ? null : wanted?.toolchain.shadow_debounce_ms;
+  const trigger =
+    doctor?.npkc?.ok === false || doctor?.z3?.ok === false ? "manual" : wanted?.verify.trigger;
+  useEffect(() => {
+    checks.adopt(
+      pause === undefined || pause === null || !trigger ? null : { pause, verify: trigger },
+    );
+  }, [checks, pause, trigger]);
+  useEffect(() => {
+    if (online) checks.back();
+  }, [checks, online]);
+  useEffect(() => {
+    const leave = () => void checks.cancel();
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      checks.close();
+    };
+  }, [checks]);
+
+  // The marks in the text are those of whichever file is shown, also after a
+  // jump. Monaco moves them along with the text, until there are newer ones.
+  const diagnostics = analysis?.diagnostics;
   useEffect(() => {
     if (!active || active.model.isDisposed()) return;
-    if (!analysis) {
-      monaco.editor.setModelMarkers(active.model, "nitpickd", []);
-      return;
-    }
-    monaco.editor.setModelMarkers(
-      active.model,
-      "nitpickd",
-      analysis.diagnostics
-        .filter((d) => !d.relPath || d.relPath === active.path)
-        .map((d) => ({
-          startLineNumber: d.range.startLine,
-          startColumn: d.range.startCol,
-          endLineNumber: d.range.endLine,
-          endColumn: d.range.endCol,
-          message: `[${d.code}] ${d.message}`,
+    const marks = (diagnostics ?? [])
+      .filter((d) => !d.relPath || d.relPath === active.path)
+      .map(({ code, message, severity, range }) => {
+        const from = checks.now(active.path, range.startLine, range.startCol);
+        const to = checks.now(active.path, range.endLine, range.endCol);
+        return {
+          startLineNumber: from.line,
+          startColumn: from.column,
+          endLineNumber: to.line,
+          endColumn: to.column,
+          message: `[${code}] ${message}`,
           severity:
-            d.severity === "error"
+            severity === "error"
               ? monaco.MarkerSeverity.Error
-              : d.severity === "warning"
+              : severity === "warning"
                 ? monaco.MarkerSeverity.Warning
-                : d.severity === "hint"
+                : severity === "hint"
                   ? monaco.MarkerSeverity.Hint
                   : monaco.MarkerSeverity.Info,
-        })),
-    );
-  }, [active, analysis]);
-
-  // Live cursor-following Borrows refresh (debounced 200ms) when cursor enters another function.
-  const borrowTimer = useRef<number | null>(null);
-  const borrowSeq = useRef(0);
-  const refreshBorrowsFor = useCallback(
-    async (fnName: string) => {
-      if (!active || !active.path.endsWith(".npk") || active.model.isDisposed()) return;
-      const seq = ++borrowSeq.current;
-      const res = await fetchBorrows(active.path, active.model.getValue(), fnName, analysis);
-      if (seq !== borrowSeq.current || !res) return;
-      setAnalysis((prev) =>
-        prev ? { ...prev, borrows: res.borrows, functions: res.functions } : prev,
-      );
-    },
-    [active, analysis],
-  );
-  const handleCursorLine = useCallback(
-    (line: number) => {
-      if (!active || !active.path.endsWith(".npk") || !analysis?.borrows) return;
-      // An edit drops the analysis, so its line numbers are the text's.
-      const fn = analysis.functions?.find((f) => f.startLine <= line && line <= f.endLine)?.name;
-      if (!fn || fn === analysis.borrows.fnName) return;
-      if (borrowTimer.current !== null) window.clearTimeout(borrowTimer.current);
-      borrowTimer.current = window.setTimeout(() => {
-        void refreshBorrowsFor(fn);
-      }, 200);
-    },
-    [active, analysis?.borrows, analysis?.functions, refreshBorrowsFor],
-  );
-  useEffect(
-    () => () => {
-      if (borrowTimer.current !== null) window.clearTimeout(borrowTimer.current);
-    },
-    [],
-  );
+        };
+      });
+    monaco.editor.setModelMarkers(active.model, "nitpickd", marks);
+  }, [active, checks, diagnostics]);
+  // Its fixes are of the text that was checked, and of no other one.
+  const { path: checkedPath, stale } = known;
+  const quickfixes = analysis?.quickfixes;
+  const armEdits = analysis?.armEdits;
+  useEffect(() => {
+    if (active && !stale && active.path === checkedPath && !active.model.isDisposed())
+      publishQuickfixes(active.model, quickfixes, armEdits);
+    else publishQuickfixes(null);
+  }, [active, armEdits, checkedPath, quickfixes, stale]);
 
   /** Puts the cursor somewhere in the open file, and the file in sight. */
   function place(line: number, column = 1) {
@@ -638,7 +689,7 @@ export function App() {
       pendingJump.current = jump;
       show("editor");
       // The list can lag behind the disk; opening is the real test.
-      void open(to.path, source, false, { keepAnalysis: source === undefined }).then(() =>
+      void open(to.path, source, false, source === undefined).then(() =>
         window.setTimeout(() => {
           // The file did not open (it is gone, or a save was under way).
           if (pendingJump.current === jump) pendingJump.current = null;
@@ -653,7 +704,13 @@ export function App() {
     if (spot) trail.leave(spot);
     return moveTo({ path: file || path, line, column });
   }
-  const jump = (line: number, column = 1) => void goTo(undefined, line, column);
+  /** Shows a place that an analysis names, wherever it is by now. */
+  function goToFound(file: string | undefined, line: number, column = 1) {
+    const of = file || known.path;
+    const now = checks.now(of, line, column);
+    void goTo(of, now.line, now.column);
+  }
+  const jump = (line: number, column = 1) => goToFound(undefined, line, column);
 
   /** Back to the place before the last jump, or forward again. */
   function step(way: "back" | "forward") {
@@ -725,7 +782,7 @@ export function App() {
 
   function apply(edits: readonly TextEditHunk[]) {
     if (!active || !edits.length) return;
-    const mismatch = editTargetMismatch(analyzedPath.current, active.path);
+    const mismatch = editTargetMismatch(checks.get(), active.path);
     if (mismatch) {
       setStatus(mismatch);
       return;
@@ -742,102 +799,13 @@ export function App() {
     setStatus("Edit applied · review and save when ready");
   }
 
-  async function cancelVerification() {
-    const job = proofJob.current;
-    if (!job) return;
-    proofJob.current = null;
-    setAnalysis((prev) => prev && prev.proofJobId === job
-      ? { ...prev, proofJobId: null, proofStatus: null } : prev);
-    const seen = runs.latestEvent;
-    const stopped = await cancelProof(job);
-    if (seen === runs.latestEvent) setStatus(stopped ? "Verification cancelled" : "Could not confirm cancellation");
-  }
-
-  async function analyze(verify: boolean, tier: 1 | 2 = 1) {
-    if (!active || !isNpk || busy.analyze) return;
-    const run = runs.start("analyze");
-    stopProof();
-    setBusy((b) => withBusy(b, "analyze", true));
-    setAnalysis(null);
-    analyzedPath.current = null;
-    setStatus(verify ? "Checking proof obligations…" : "Analyzing…");
-    const { model } = active;
-    monaco.editor.setModelMarkers(model, "nitpickd", []);
-    // Borrows are per-function: analyze the one around the cursor.
-    const cursorLine = editor.current?.getPosition()?.lineNumber ?? 1;
-    const result = await analyzeCode(
-      path,
-      model.getValue(),
-      verify,
-      cursorLine,
-      tier,
-      moduleDrafts(),
-    );
-    if (!runs.isCurrent(run)) {
-      if ("proofJobId" in result && result.proofJobId) void cancelProof(result.proofJobId);
-      return;
-    }
-    setBusy((b) => withBusy(b, "analyze", false));
-    if ("error" in result) {
-      setStatus(result.error);
-      return;
-    }
-    setAnalysis(result);
-    analyzedPath.current = path;
-    publishQuickfixes(model, result.quickfixes, result.armEdits);
-    setStatus(
-      result.analysisError ??
-        `npkc ${result.cleanExit ? "OK" : "failed"} · ${result.diagnostics.length} diagnostics`,
-    );
-    show("problems");
-    const activeRight = ["borrows", "limits"].some((p) => dock.current?.getPanel(p)?.api.isActive);
-    if (verify) {
-      show("z3");
-    } else if (!activeRight) {
-      show("failsafe");
-    }
-
-    // Poll only the job for this document revision. Edits, navigation and
-    // new runs retire the previous id, including any response in flight.
-    const job = result.proofJobId;
-    let proof = result.proofStatus;
-    if (!job || !proof) return;
-    proofJob.current = job;
-    let revision = 0;
-    while (proof.obligations.some((row) => row.state === "queued" || row.state === "verifying")) {
-      setStatus(`Verifying with Z3 · tier ${tier}…`);
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-      if (proofJob.current !== job) return;
-      const update = await proofProgress(job, revision);
-      if (proofJob.current !== job) return;
-      // Apply only the job's news: rebuilding from `result` would undo a
-      // Borrows function chosen at the cursor since it arrived.
-      if ("error" in update) {
-        stopProof();
-        setAnalysis(proofUpdate(result, { proofStatus: null, proofJobId: null, analysisError: update.error }));
-        setStatus(update.error);
-        return;
-      }
-      revision = update.revision;
-      if (!update.changed.length) continue;
-      proof = mergeProgress(proof, update);
-      setAnalysis(proofUpdate(result, { proofStatus: proof }));
-    }
-    proofJob.current = null;
-    const { discharged, total, open } = proof.elisionSummary;
-    setStatus(`Z3 tier ${tier} · ${discharged}/${total} discharged · ${open} open`);
-  }
-
-  async function format() {
+  async function formatActive() {
     if (!active || !isNpk || busy.format) return;
     const run = runs.start("format");
     setBusy((b) => withBusy(b, "format", true));
-    const result = await formatCode(active.model.getValue());
-    if (!runs.isCurrent(run)) return;
-    setBusy((b) => withBusy(b, "format", false));
-    if ("error" in result) return setStatus(`Format refused · ${result.error}`);
-    if (result.changed) rewrite(active.model, result.formattedText);
-    setStatus(result.changed ? "Formatted · undo with Ctrl/Cmd+Z" : "Already formatted");
+    const said = await format(active);
+    if (runs.isCurrent(run)) setBusy((b) => withBusy(b, "format", false));
+    setStatus(said);
   }
 
   async function traceTrap(args: readonly string[] = []) {
@@ -902,11 +870,8 @@ export function App() {
       const ok = decision.ok;
       if (!decision.ok) setProposalError(decision.error);
       const skippedReload = ok && approve && touches(path) && runs.documentRevision !== start;
-      if (ok && approve && proposal?.request.hunks.some((h) => h.relPath.endsWith(".npk"))) {
-        invalidate();
-        const model = editor.current?.getModel();
-        if (model) monaco.editor.setModelMarkers(model, "nitpickd", []);
-      }
+      if (ok && approve && proposal?.request.hunks.some((h) => h.relPath.endsWith(".npk")))
+        watcher.opened(false);
       setStatus(
         ok
           ? approve
@@ -950,16 +915,21 @@ export function App() {
 
   const prompt = (
     <Empty>
-      {isNpk ? (
-        <button className="npk-btn" disabled={busy.analyze} onClick={() => void analyze(false)}>
-          Analyze {path}
-        </button>
-      ) : (
+      {!isNpk ? (
         "Open a Nitpick file to analyze it."
+      ) : doing || known.stale ? (
+        `Checking ${path}…`
+      ) : (
+        <>
+          {known.failed && <p>{known.failed}</p>}
+          <button className="npk-btn" onClick={() => checks.ask("check")}>
+            Analyze {path}
+          </button>
+        </>
       )}
     </Empty>
   );
-  const fixes = analysis?.quickfixes;
+  const counter = verdict(known);
   const views: Record<string, ReactNode> = {
     editor: active ? (
       <EditorPanel
@@ -967,7 +937,7 @@ export function App() {
         editorRef={editor}
         cursorRef={cursor}
         theme={theme}
-        onCursorLine={handleCursorLine}
+        onCursorLine={(line) => checks.cursor(line)}
         onInput={() => {
           lastInput.current = performance.now();
         }}
@@ -988,7 +958,7 @@ export function App() {
       <div className="npk-pane">
         <div className="npk-pane-header">
           <strong>Diagnostics ({analysis.diagnostics.length})</strong>
-          <span>{path}</span>
+          <span>{known.path}</span>
         </div>
         {analysis.analysisError && (
           <div className="npk-alert npk-alert-err">{analysis.analysisError}</div>
@@ -1015,7 +985,7 @@ export function App() {
                     ? `Open ${d.relPath}`
                     : undefined
               }
-              onClick={() => goTo(d.relPath, d.range.startLine, d.range.startCol)}
+              onClick={() => goToFound(d.relPath, d.range.startLine, d.range.startCol)}
             >
               <strong>{d.code}</strong> · {d.relPath}:{d.range.startLine}:{d.range.startCol} ·{" "}
               {d.message}
@@ -1029,7 +999,7 @@ export function App() {
             </button>
           </div>
         ))}
-        {fixes?.map((f, i) => (
+        {quickfixes?.map((f, i) => (
           <button key={i} className="npk-btn quickfix" onClick={() => apply(f.edits)}>
             Fix line {f.edits[0]?.range.startLine} · {f.title}
           </button>
@@ -1047,9 +1017,9 @@ export function App() {
     ),
     failsafe: analysis?.failsafe ? (
       <FailsafePane
-        data={markProven(analysis.failsafe, analysis.proofStatus, path)}
+        data={markProven(analysis.failsafe, analysis.proofStatus, known.path)}
         onJumpToLine={jump}
-        onJumpToFile={(f, l) => goTo(f, l, 1)}
+        onJumpToFile={(f, l) => goToFound(f, l)}
         {...(analysis.armEdits.length
           ? { onSyncMissingArms: () => apply(analysis.armEdits) }
           : {})}
@@ -1063,7 +1033,7 @@ export function App() {
       <BorrowSwimlanePane
         data={analysis.borrows}
         {...(analysis.functions ? { functions: analysis.functions.map((f) => f.name) } : {})}
-        onSelectFunction={(fn) => void refreshBorrowsFor(fn)}
+        onSelectFunction={(fn) => void checks.showBorrows(fn)}
         onJumpToLine={jump}
       />
     ) : analysis?.sectionErrors?.borrows ? (
@@ -1076,8 +1046,9 @@ export function App() {
         data={analysis.limits}
         onJumpToLine={jump}
         onCheckSubsumption={async (subRule, superRule) => {
-          if (!active) return null;
-          const res = await evalLimitSamples(active.model.getValue(), { subRule, superRule });
+          const program = page.current.program(known.path);
+          if (!program) return null;
+          const res = await evalLimitSamples(program.content, { subRule, superRule });
           if ("error" in res) return { undecided: res.error };
           return res.subsumption
             ? {
@@ -1095,10 +1066,10 @@ export function App() {
     z3: proof ? (
       <Z3CockpitPane
         data={proof}
-        onRunObligations={() => void analyze(true)}
-        onRunTier2={() => void analyze(true, 2)}
-        onCancel={() => void cancelVerification()}
-        onOpenSite={(file, line) => goTo(file, line)}
+        onRunObligations={() => checks.ask("verify")}
+        onRunTier2={() => checks.ask("verify", 2)}
+        onCancel={() => void checks.cancel()}
+        onOpenSite={(file, line) => goToFound(file, line)}
         onGenerateRepro={(row) => {
           void fetchProofRepro({
             obligationId: row.id,
@@ -1125,8 +1096,22 @@ export function App() {
       />
     ) : (
       <Empty>
-        {analysis?.analysisError ?? "Verify the current file to see proof obligations."}
-        <button className="npk-btn" disabled={busy.analyze || !isNpk} onClick={() => void analyze(true)}>
+        {doing === "verify"
+          ? `Working out what there is to prove of ${path}…`
+          : (known.unproven ??
+            analysis?.analysisError ??
+            (analysis && !analysis.cleanExit
+              ? "There are proof obligations once the program compiles."
+              : trigger === "on_type"
+                ? "Proof obligations are verified with every check."
+                : trigger === "on_save"
+                  ? "Proof obligations are verified after each save."
+                  : "Verify the current file to see proof obligations."))}
+        <button
+          className="npk-btn"
+          disabled={!isNpk || doing === "verify" || known.awaited}
+          onClick={() => checks.ask("verify")}
+        >
           Run Z3
         </button>
       </Empty>
@@ -1207,8 +1192,7 @@ export function App() {
             setStatus(`Settings update failed · ${res.error}`);
             return res.error;
           }
-          invalidate();
-          if (active) monaco.editor.setModelMarkers(active.model, "nitpickd", []);
+          watcher.opened(false);
           setSettings(res);
           setStatus("Updated .nitpick/ide.toml");
           return null;
@@ -1377,15 +1361,19 @@ export function App() {
         <div className="anvil-toolbar-group">
           <button
             className="npk-btn npk-btn-primary"
-            disabled={!isNpk || busy.analyze}
-            onClick={() => void analyze(false)}
+            disabled={!isNpk || known.awaited}
+            onClick={() => checks.ask("check")}
           >
             Analyze
           </button>
-          <button className="npk-btn" disabled={!isNpk || busy.analyze} onClick={() => void analyze(true)}>
+          <button
+            className="npk-btn"
+            disabled={!isNpk || known.awaited}
+            onClick={() => checks.ask("verify")}
+          >
             Verify Z3
           </button>
-          <button className="npk-btn" disabled={!isNpk || busy.format} onClick={() => void format()}>
+          <button className="npk-btn" disabled={!isNpk || busy.format} onClick={() => void formatActive()}>
             Format
           </button>
           <button className="npk-btn" disabled={!isNpk || busy.compare} onClick={() => void compare()}>
@@ -1436,6 +1424,15 @@ export function App() {
       </main>
       <footer className="anvil-statusbar">
         <span ref={cursor} />
+        {isNpk && (
+          <button
+            className={`npk-link-btn anvil-verdict ${counter.worst ? `npk-text-${counter.worst === "error" ? "err" : "warn"}` : ""}`}
+            title={counter.title}
+            onClick={() => show("problems")}
+          >
+            {counter.text}
+          </button>
+        )}
         <span role="status" title={status}>
           {status}
         </span>
@@ -1455,10 +1452,24 @@ export function App() {
             changed on disk
           </span>
         )}
-        {drafts.length > 0 && <span className="npk-text-warn">{drafts.length} unsaved</span>}
-        {proof && (
+        {drafts.length > 0 && (
+          <span
+            className="npk-text-warn"
+            title={
+              lost.length
+                ? lost.map(([file, why]) => `${file}: ${why}`).join("\n")
+                : "These changes are here again when you open the project the next time"
+            }
+          >
+            {drafts.length} unsaved{lost.length > 0 && ` · ${lost.length} only in this window`}
+          </span>
+        )}
+        {(proof || doing === "verify") && (
           <span>
-            Z3 · {proof.elisionSummary.discharged}/{proof.elisionSummary.total} discharged
+            Z3 ·{" "}
+            {proof
+              ? `${proof.elisionSummary.discharged}/${proof.elisionSummary.total} discharged`
+              : "looking for proof obligations…"}
           </span>
         )}
       </footer>

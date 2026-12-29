@@ -177,12 +177,6 @@ fn layered_config(
                 55,
             ),
             (
-                "toolchain.shadow_debounce_ms",
-                u64::from(next.toolchain.shadow_debounce_ms),
-                50,
-                5000,
-            ),
-            (
                 "formatter.indent_spaces",
                 u64::from(next.formatter.indent_spaces),
                 1,
@@ -222,6 +216,11 @@ fn layered_config(
             if !(min..=max).contains(&value) {
                 return Err(wrong(format!("{key} must be in {min}..={max}")));
             }
+        }
+        if !matches!(next.toolchain.shadow_debounce_ms, 0 | 50..=5000) {
+            return Err(wrong(
+                "toolchain.shadow_debounce_ms must be 0 or in 50..=5000".to_owned(),
+            ));
         }
         cfg = next;
     }
@@ -901,6 +900,33 @@ mod tests {
                 "{patch}"
             );
             assert_eq!(std::fs::read_to_string(&path)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_can_wait_for_a_pause_or_be_off() -> Result<(), Box<dyn std::error::Error>> {
+        for (wait, allowed) in [
+            (0, true),
+            (1, false),
+            (49, false),
+            (50, true),
+            (5001, false),
+        ] {
+            let layer = format!("[toolchain]\nshadow_debounce_ms = {wait}\n").parse()?;
+            match layered_config(None, Some(&toml::Value::Table(layer))) {
+                Ok(cfg) => assert!(
+                    allowed && cfg.toolchain.shadow_debounce_ms == wait,
+                    "{wait}"
+                ),
+                Err(e) => {
+                    assert!(!allowed, "{wait}");
+                    assert!(
+                        e.to_string().contains("must be 0 or in 50..=5000"),
+                        "{wait}: {e}"
+                    );
+                }
+            }
         }
         Ok(())
     }

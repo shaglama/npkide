@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adoptUiToken,
+  analyzeCode,
+  dropDraft,
   evalLimitSamples,
   fetchChat,
+  fetchDrafts,
   fetchFiles,
   fetchOllamaModels,
   formatCode,
+  keepDraft,
   saveFile,
 } from "./apiClient.js";
 
@@ -72,6 +76,40 @@ describe("a refused request is not reported as a lost connection", () => {
     );
     const result = await saveFile("a.npk", "x", "");
     expect((result as { error: string }).error).toMatch(/connection/i);
+  });
+});
+
+describe("an analysis that nobody waits for any more", () => {
+  const program = { relPath: "a.npk", content: "", line: 1, moduleDrafts: {} };
+
+  it("ends the compiler, but not an answer that is on its way", async () => {
+    stubTab("http://127.0.0.1:4000/");
+    let answer!: (res: Response) => void;
+    let asked!: AbortSignal;
+    vi.stubGlobal(
+      "fetch",
+      (_: string, { signal }: { signal: AbortSignal }) =>
+        new Promise<Response>((resolve, reject) => {
+          [asked, answer] = [signal, resolve];
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+    const early = new AbortController();
+    const first = analyzeCode(program, true, 1, early.signal);
+    early.abort();
+    expect(asked.aborted).toBe(true);
+    expect(await first).toHaveProperty("error");
+    // It may name a proof job that has begun, which has to be stopped then.
+    const late = new AbortController();
+    const second = analyzeCode(program, true, 1, late.signal);
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    answer(new Response(new ReadableStream({ start: (stream) => void (body = stream) })));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    late.abort();
+    expect(asked.aborted).toBe(false);
+    body.enqueue(new TextEncoder().encode('{"proofJobId":"7"}'));
+    body.close();
+    expect(await second).toEqual({ proofJobId: "7" });
   });
 });
 
@@ -178,6 +216,57 @@ describe("a subsumption check that has no answer", () => {
     stubTab("http://127.0.0.1:4000/");
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
     expect(await evalLimitSamples("x", {})).toHaveProperty("error");
+  });
+});
+
+describe("unsaved texts", () => {
+  const draft = { relPath: "src/a b.npk", baseSha256: "1", content: "text" };
+  const json = "application/json";
+  const asked = () => vi.mocked(fetch).mock.calls[0]!;
+
+  it("are stored in place of the one the page knows", async () => {
+    answerWith(200, '{"sha256":"3"}', json);
+    expect(await keepDraft(draft, "2")).toEqual({ sha256: "3" });
+    const [path, init] = asked();
+    expect(path).toBe("/api/workbench/drafts");
+    expect(JSON.parse(String(init?.body))).toEqual({ ...draft, known: "2" });
+    // Another window has one.
+    answerWith(409, '{"error":"another window","stored":"4"}', json);
+    expect(await keepDraft(draft, "2")).toHaveProperty("stored", "4");
+    answerWith(500, '{"error":"the disk is full"}', json);
+    expect(await keepDraft(draft, "2")).toEqual({ error: "the disk is full" });
+  });
+
+  it("are dropped by name and hash", async () => {
+    stubTab("http://127.0.0.1:4000/");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
+    expect(await dropDraft({ relPath: draft.relPath, sha256: "3" })).toEqual({ sha256: "" });
+    const [path, init] = asked();
+    expect(path).toBe("/api/workbench/drafts?relPath=src%2Fa+b.npk&sha256=3");
+    expect(init?.method).toBe("DELETE");
+  });
+
+  it("reach nitpickd when the page closes, if they are not too long for that", async () => {
+    for (const [length, outlives] of [[100, true], [100_000, false]] as const) {
+      answerWith(200, '{"sha256":"3"}', json);
+      await keepDraft({ ...draft, content: "x".repeat(length) }, "");
+      expect(asked()[1]?.keepalive, `${length}`).toBe(outlives);
+    }
+  });
+
+  it("wait for the daemon they are for", async () => {
+    // Started again with another key, or one of another project.
+    for (const status of [401, 412]) {
+      answerWith(status, "{}", json);
+      expect(await keepDraft(draft, "")).toBe("unreachable");
+    }
+    answerWith(500, '{"error":"no such folder"}', json);
+    expect(await fetchDrafts()).toEqual({ error: "no such folder" });
+    answerWith(200, '{"drafts":[]}', json);
+    expect(await fetchDrafts()).toEqual([]);
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
+    expect(await fetchDrafts()).toBe("unreachable");
+    expect(await dropDraft({ relPath: "a.npk", sha256: "1" })).toBe("unreachable");
   });
 });
 

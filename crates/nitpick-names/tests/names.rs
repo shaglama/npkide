@@ -1418,6 +1418,195 @@ func:g = NIL(Item[]:items, string->:s) joins Duration{ ns: 1i64 } { items.ptr[1i
     }
 }
 
+/// The struct in front of the braces of a literal is one of the module, whatever
+/// the function calls by the same name. The compiler keeps the two apart, so a
+/// value can be renamed to it.
+#[test]
+fn a_literal_names_a_struct_of_the_module() {
+    let main = "\
+mod:main;
+struct:Point = { int32:x; };
+struct:Pair = { Point:p; };
+func:a = int32(int32:side) never fails { int32:n = side; Point:q = Point{ x: n }; pass q.x; };
+func:b = Pair(int32:Point) never fails { pass Pair{ p: Point{ x: Point } }; };
+func:c<Point> = Pair(Point->:v) never fails { pass Pair{ p: Point{ x: 5i32 } }; };
+func:d = int32() never fails { int32:Pair = 1i32; Pair:q = raw b(Pair); pass q.p.x; };
+func:e = int32(Point:q) never fails { int32:Point = 1i32; pick (q) { (Point { x }) { pass x; } } };
+func:failsafe = int32(Error:e) { pick (e) { (*) { exit 1i32; } } };
+";
+    let p = program(&[("main.npk", main)]);
+    for (cursor, declared) in [
+        ("p: |Point{ x: Point", "main.npk:2 Point"),
+        ("Point{ |x: Point", "main.npk:2 x"),
+        ("Point{ x: |Point", "main.npk:5 Point"),
+        ("p: |Point{ x: 5i32", "main.npk:2 Point"),
+        ("Point{ |x: 5i32", "main.npk:2 x"),
+        ("q = raw b(|Pair)", "main.npk:7 Pair"),
+        ("(|Point { x })", "main.npk:2 Point"),
+        ("{ pass |x; }", "main.npk:8 x"),
+    ] {
+        assert_eq!(p.declared("main.npk", cursor), declared, "{cursor}");
+    }
+    for (cursor, new, expected) in [
+        ("int32:|n = side", "Point", "renamed"),
+        ("int32:|side", "Point", "renamed"),
+        ("Point:|q = Point{ x: n", "Pair", "renamed"),
+        ("struct:|Pair", "n", "renamed"),
+        ("int32:|Point = 1i32", "Pair", "renamed"),
+        // Nothing hides the types that the language has without a declaration.
+        ("Error:|e)", "Error", "renamed"),
+    ] {
+        assert_eq!(
+            answer(&p, "main.npk", cursor, new),
+            expected,
+            "{cursor} as {new}"
+        );
+    }
+    let files = p
+        .renamed("main.npk", "int32:|n = side", "Point")
+        .must("a rename");
+    assert!(files[0].contains("int32:Point = side; Point:q = Point{ x: Point }; pass q.x;"));
+    // The field of the pattern is the struct's, and so is the name it binds.
+    let files = p.renamed("main.npk", "{ int32:|x; }", "y").must("a rename");
+    assert!(files[0].contains("(Point { y }) { pass y; }"));
+}
+
+/// Where the compiler looks for a name decides whether another one can be in
+/// its way, and it does not look for all of them in the same place.
+#[test]
+fn a_name_that_is_out_of_the_way_can_be_taken() {
+    let main = "\
+mod:main;
+enum:Either = { A(int32, int64); B(int32); };
+Rules<int32>:Even = { $ % 2i32 == 0i32 };
+func:a = int32(int32:p, limit<Even> int32:q, int32:r) never fails { pass p + q + r; };
+func:b = int32(Either:e) never fails { int32:r = pick (e) { (Either.A(x, k)) { give x; }, (Either.B(y)) { give y; } }; pass r; };
+func:c = int32() never fails { int32:n = 4i32; if (5.0dim256<Meters> < 1.0dim256<Meters>) { pass 1i32; } pass n; };
+func:d = int32() never fails { int32:m = 2i32; limit<Even> int32:o = m; pass o; };
+";
+    let p = program(&[("main.npk", main)]);
+    for (cursor, new, expected) in [
+        // A parameter is known from its own rule on.
+        ("int32:|r) never", "Even", "renamed"),
+        (
+            "int32:|q",
+            "Even",
+            "`Even` already means something else at main.npk:4",
+        ),
+        (
+            "int32:|p, limit",
+            "Even",
+            "`Even` already means something else at main.npk:4",
+        ),
+        // A local is known behind its declaration.
+        ("int32:|o = m", "Even", "renamed"),
+        (
+            "int32:|m = 2i32",
+            "Even",
+            "`Even` already means something else at main.npk:7",
+        ),
+        // What a pattern binds is known in its own arm.
+        ("Either.A(|x", "Either", "renamed"),
+        // The unit of a number is a type.
+        ("int32:|n = 4i32", "Meters", "renamed"),
+    ] {
+        assert_eq!(
+            answer(&p, "main.npk", cursor, new),
+            expected,
+            "{cursor} as {new}"
+        );
+    }
+}
+
+/// A macro that is used between declarations writes its own among them.
+#[test]
+fn a_name_that_a_macro_writes_is_taken_where_the_macro_is_used() {
+    let main = "\
+mod:main;
+use \"./lib.npk\".*;
+macro:types = () { pub struct:Two = { int32:x; }; };
+macro:outer = () { #types(); };
+macro:never_used = () { struct:Three = { int32:x; }; };
+macro:shows = () { func:shown = int32(Two:self) never fails { pass self.x; }; };
+#outer();
+impl:Two = { #shows(); func:own = int32(Two:self) never fails { pass 3i32; }; };
+func:f = int32() never fails { pass 2i32; };
+";
+    let lib = "\
+mod:lib;
+macro:made = () { pub func:make = int32() never fails { pass 1i32; }; };
+#made();
+pub func:other = int32() never fails { pass 1i32; };
+";
+    let p = program(&[("lib.npk", lib), ("main.npk", main)]);
+    for (file, cursor, new, expected) in [
+        (
+            "main.npk",
+            "func:|f ",
+            "Two",
+            "`Two` is already declared at main.npk:3",
+        ),
+        ("main.npk", "func:|f ", "Three", "renamed"),
+        // The other way round, and through an import.
+        (
+            "main.npk",
+            "struct:|Two",
+            "f",
+            "`f` is already declared at main.npk:9",
+        ),
+        (
+            "lib.npk",
+            "func:|other",
+            "make",
+            "`make` is already declared at lib.npk:2",
+        ),
+        (
+            "main.npk",
+            "func:|f ",
+            "make",
+            "`make` is already declared at lib.npk:2",
+        ),
+        (
+            "main.npk",
+            "func:|own",
+            "shown",
+            "`shown` is already declared at main.npk:6",
+        ),
+    ] {
+        assert_eq!(answer(&p, file, cursor, new), expected, "{cursor} as {new}");
+    }
+}
+
+/// What a macro is given takes the place of its parameter in all that it
+/// writes, a module included, which knows nothing else of what is around it.
+#[test]
+fn a_parameter_of_a_macro_is_known_in_a_module_it_writes() {
+    let main = "\
+mod:main;
+fixed int32:a = 1i32;
+macro:make = (V) { pub mod:inner = { fixed int32:b = 7i32; pub func:get = int32() never fails { pass V + b; }; }; };
+#make(a);
+func:f = int32() never fails { pass raw inner.get(); };
+";
+    let p = program(&[("main.npk", main)]);
+    for (cursor, declared) in [
+        ("pass |V + b", "main.npk:3 V"),
+        ("V + |b", "main.npk:3 b"),
+        ("#make(|a)", "main.npk:2 a"),
+        ("raw |inner.get", "main.npk:3 inner"),
+        ("inner.|get()", "main.npk:3 get"),
+    ] {
+        assert_eq!(p.declared("main.npk", cursor), declared, "{cursor}");
+    }
+    let files = p.renamed("main.npk", "= (|V) {", "W").must("a rename");
+    assert!(files[0].contains("= (W) {") && files[0].contains("pass W + b;"));
+    // It would be taken for the parameter there.
+    assert_eq!(
+        answer(&p, "main.npk", "fixed int32:|b", "V"),
+        "`V` already means something else at main.npk:3"
+    );
+}
+
 /// The type of what stands before the dot decides, through every way to
 /// unwrap a result and to call a function.
 #[test]

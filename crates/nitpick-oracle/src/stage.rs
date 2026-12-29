@@ -321,6 +321,19 @@ impl Stage {
             .replace('\\', "/")
     }
 
+    /// Every file of the program, by the editor's name for it.
+    pub(crate) fn files(&self) -> Vec<String> {
+        let mut all: Vec<_> = self
+            .modules
+            .values()
+            .flatten()
+            .map(|file| self.editor_name(&file.real))
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     /// The file that declares the function a proof is about, by the editor's
     /// name for it. The compiler spells the function `@"npk.<module>.<name>"`,
     /// and a module is called after its file. `None` when no file fits, as for
@@ -491,9 +504,22 @@ mod:inner = {
         assert!(fs::read_to_string(&gen)?.contains("new.npk"), "the draft");
         assert_eq!(stage.editor_name(&gen), "build/gen.npk");
         // A file outside the workspace is named by where it really is.
+        let beside = root.join("beside/y.npk").display().to_string();
         assert_eq!(
             stage.editor_name(&stage.opened("../../beside/y.npk")),
-            root.join("beside/y.npk").display().to_string()
+            beside
+        );
+        assert_eq!(
+            stage.files(),
+            [
+                ".nitpick/lib/x.npk",
+                ".nitpick/lib/x2.npk",
+                &beside,
+                "build/gen.npk",
+                "build/new.npk",
+                "src/main.npk",
+                "src/part/mod.npk",
+            ]
         );
         Ok(())
     }

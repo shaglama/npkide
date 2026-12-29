@@ -35,6 +35,17 @@ Nitpick buffers then use it by themselves. In a checkout of the repository, the 
 
 A Nitpick buffer is indented by four spaces, as `npkfmt` does it by default. Put other options into `after/ftplugin/nitpick.lua` of your configuration.
 
+To format each Nitpick file when you save it, add this to `init.lua`:
+
+```lua
+vim.api.nvim_create_autocmd("BufWritePre", {
+  pattern = "*.npk",
+  callback = function(event)
+    vim.lsp.buf.format({ bufnr = event.buf, name = "nitpickd" })
+  end,
+})
+```
+
 ## Commands
 
 | Command | Description |
@@ -47,6 +58,6 @@ A Nitpick buffer is indented by four spaces, as `npkfmt` does it by default. Put
 | `:NitpickFormat` | Format the current buffer asynchronously using `npkfmt`. |
 | `:NitpickRestart` | Stop and re-attach `nitpickd` on open Nitpick buffers. |
 
-Standard Neovim LSP actions are provided by `nitpickd --lsp`: `vim.lsp.buf.definition`, `references`, `document_highlight`, `rename`, `hover`, `signature_help`, `code_action`, `document_symbol` and `workspace_symbol`, completion, semantic tokens, and folding.
+Standard Neovim LSP actions are provided by `nitpickd --lsp`: `vim.lsp.buf.definition`, `references`, `document_highlight`, `rename`, `hover`, `signature_help`, `code_action`, `document_symbol` and `workspace_symbol`, completion, semantic tokens, and folding. With `npkc` available and `compiler_diagnostics = true`, the server compiles on open, on save, and after a pause while typing (`toolchain.shadow_debounce_ms`, default 350 ms; `0` checks only on open and save).
 
 Names are followed through imports, scopes and types. A rename covers every file of the project. It is tried out first, and refused with the reason when a name would then mean something else somewhere. Completion of a name from another file adds the `use` line it needs.

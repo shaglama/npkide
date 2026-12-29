@@ -477,8 +477,11 @@ impl<'a> Editor<'a> {
     ) -> Vec<(PathBuf, Symbol)> {
         let named = project.file(path).and_then(|file| {
             let used = &file.uses[file.use_at(offset)?];
-            matches!(used.role, Role::Plain | Role::Type | Role::Pattern(_))
-                .then(|| file.text(&used.span).to_owned())
+            let alone = matches!(
+                used.role,
+                Role::Plain | Role::Type | Role::Struct | Role::Pattern(_)
+            );
+            alone.then(|| file.text(&used.span).to_owned())
         });
         let Some(name) = named else {
             return Vec::new();

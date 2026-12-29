@@ -538,10 +538,12 @@ impl<'f> Project<'f> {
                         _ => in_module_scope(decl.kind) && decl.kind != DeclKind::Label,
                     }
             });
-            if let Some(decl) = found {
+            let is_module = scope.kind == ScopeKind::Module;
+            let given = || is_module.then(|| file.given(index, name)).flatten();
+            if let Some(decl) = found.or_else(given) {
                 return Some(Target::new(path, decl));
             }
-            if scope.kind == ScopeKind::Module {
+            if is_module {
                 // A name taken by name wins over one from a `.*`.
                 let mut imports: Vec<&Import> =
                     file.imports.iter().filter(|i| i.scope == index).collect();
@@ -593,7 +595,7 @@ impl<'f> Project<'f> {
         };
         let name = file.text(&used.span);
         match used.role {
-            Role::Plain | Role::Type | Role::Pattern(_) => {
+            Role::Plain | Role::Type | Role::Struct | Role::Pattern(_) => {
                 if let Role::Pattern(picked) = used.role {
                     if let Some((variant, _)) = self.variant(path, file, used.scope, picked, name) {
                         return Meaning::Known(vec![variant]);
@@ -601,7 +603,8 @@ impl<'f> Project<'f> {
                 }
                 let wanted = As::of(&used.role);
                 let at = used.span.start;
-                if let Some(found) = self.lookup(path, file, used.scope, at, name, wanted) {
+                let scope = file.looked_up_from(used);
+                if let Some(found) = self.lookup(path, file, scope, at, name, wanted) {
                     return Meaning::Known(vec![found]);
                 }
                 if COMPILER_NAMES.contains(&name) {
@@ -632,19 +635,11 @@ impl<'f> Project<'f> {
                 }
                 Meaning::Unknown
             }
-            Role::Macro => {
-                // A macro is known in its own module only.
-                let module = file.module_of(used.scope);
-                let found = file.named(name).iter().find(|&&i| {
-                    let decl = &file.decls[i];
-                    decl.kind == DeclKind::Macro && file.module_of(decl.scope) == module
-                });
-                match found {
-                    Some(&decl) => Meaning::Known(vec![Target::new(path, decl)]),
-                    // `#size_of`, `#ptr_add` and the like.
-                    None => Meaning::BuiltIn,
-                }
-            }
+            Role::Macro => match file.macro_of(used) {
+                Some(decl) => Meaning::Known(vec![Target::new(path, decl)]),
+                // `#size_of`, `#ptr_add` and the like.
+                None => Meaning::BuiltIn,
+            },
             Role::FieldOf(owner) => match self.place(path, file, used.scope, owner) {
                 Some(Place::Type(of)) => Meaning::one(self.own_member(&of, name)),
                 _ if matches!(file.token(owner), Some((SyntaxKind::Keyword, _))) => {
@@ -876,7 +871,7 @@ impl<'f> Project<'f> {
 
     /// The declarations whose members a value of a type has: the type, its
     /// `impl`s and its traits.
-    fn holders(&self, from: &Path, of: &Head) -> Vec<Target> {
+    pub(crate) fn holders(&self, from: &Path, of: &Head) -> Vec<Target> {
         let mut found: Vec<Target> = Vec::new();
         let mut open: Vec<Target> = Vec::new();
         if let Head::Declared(of, _) = of {
@@ -1072,6 +1067,8 @@ impl<'f> Project<'f> {
                 }
                 SyntaxKind::Ident => {
                     let at = file.token_start(end);
+                    let used = file.use_of_token(end);
+                    let scope = used.map_or(scope, |used| file.looked_up_from(used));
                     let found = self.lookup(path, file, scope, at, text, As::Value)?;
                     self.place_of(&found, Rc::default())
                 }
@@ -1783,21 +1780,6 @@ impl<'f> Project<'f> {
             })?,
             _ => Some(Head::Declared(holder, Rc::default())),
         }
-    }
-
-    /// Every member of this name that a type has in the program of `from`,
-    /// also those that another one hides.
-    pub(crate) fn members_named(&self, from: &Path, of: &Head, name: &str) -> Vec<Target> {
-        let mut found = Vec::new();
-        for holder in self.holders(from, of) {
-            let Some(file) = self.file(&holder.path) else {
-                continue;
-            };
-            let named = file.named(name).iter();
-            let named = named.filter(|&&i| file.decls[i].parent == Some(holder.decl));
-            found.extend(named.map(|&i| Target::new(&holder.path, i)));
-        }
-        found
     }
 }
 

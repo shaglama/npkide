@@ -1,18 +1,21 @@
+import type { Known } from "./checks.js";
+
 /**
- * Quick fixes and missing failsafe arms come from the analysis of one file,
- * at that file's line numbers. A jump into another file keeps the analysis
- * on screen, so its edits must not be applied to whatever file is open now.
- * Returns why the edits cannot be applied to `activePath`, or null.
+ * Quick fixes and missing failsafe arms come from the analysis of one text of
+ * one file, at that text's line numbers. A jump into another file keeps the
+ * analysis on screen, and so does typing until there is a newer one, so its
+ * edits must not be applied to whatever is in the editor now. Returns why the
+ * edits cannot be applied to `activePath`, or null.
  */
 export function editTargetMismatch(
-  analyzedPath: string | null,
+  { path, result, stale }: Pick<Known, "path" | "result" | "stale">,
   activePath: string | undefined,
 ): string | null {
-  if (analyzedPath === null || activePath === undefined) {
+  if (!result || activePath === undefined) {
     return "Analyze this file again before applying its fixes";
   }
-  if (analyzedPath !== activePath) {
-    return `These edits are for ${analyzedPath}. Open it and analyze it again to apply them.`;
+  if (path !== activePath) {
+    return `These edits are for ${path}. Open it and analyze it again to apply them.`;
   }
-  return null;
+  return stale ? "The text has changed since. The next check brings these edits up to date." : null;
 }

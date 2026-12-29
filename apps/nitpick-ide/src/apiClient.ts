@@ -20,6 +20,8 @@ import type {
   UiChatMessage,
   UiDiffProposal,
 } from "@nitpick/ui-views";
+import type { Program, Tier } from "./checks.js";
+import type { OnDisk } from "./documents.js";
 import type { Texts } from "./names.js";
 
 /**
@@ -84,7 +86,9 @@ export async function apiFetch(
   const headers = new Headers(init.headers);
   headers.set("x-nitpick-ui-token", uiToken());
   if (workspace !== null) headers.set("x-nitpick-workspace", workspace);
-  return fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) });
+  const late = AbortSignal.timeout(timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, late]) : late;
+  return fetch(path, { ...init, headers, signal });
 }
 
 export interface AnalyzePayload {
@@ -105,6 +109,9 @@ export interface AnalyzePayload {
   readonly proofStatus?: ProofStatusResponse | null;
   readonly proofJobId?: string | null;
   readonly packageGraph?: PackageGraphResponse | null;
+  /** The files of the program: the one that was analyzed and those it
+   *  imports. One outside the workspace has its full path. */
+  readonly files?: readonly string[];
 }
 
 /** A function of the analyzed file and the lines it is declared on. */
@@ -116,22 +123,15 @@ export interface FunctionLines {
 
 /** The borrows of one function, with what `analysis` says of the same text. */
 export async function fetchBorrows(
-  relPath: string,
-  content: string,
+  { relPath, content }: Program,
   fnName: string,
-  analysis: AnalyzePayload | null,
+  { cleanExit, diagnostics }: AnalyzePayload,
 ): Promise<{ borrows: BorrowRangesResponse; functions: FunctionLines[] } | null> {
   try {
     const res = await apiFetch("/api/workbench/borrows", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        relPath,
-        content,
-        fnName,
-        cleanExit: analysis?.cleanExit ?? false,
-        diagnostics: analysis?.diagnostics ?? [],
-      }),
+      body: JSON.stringify({ relPath, content, fnName, cleanExit, diagnostics }),
     });
     if (!res.ok) return null;
     return (await res.json()) as { borrows: BorrowRangesResponse; functions: FunctionLines[] };
@@ -234,9 +234,7 @@ export async function fetchFiles(
   }
 }
 
-export async function fetchFile(
-  relPath: string,
-): Promise<{ content: string; sha256: string } | null> {
+export async function fetchFile(relPath: string): Promise<OnDisk | null> {
   try {
     const res = await apiFetch(`/api/workbench/file?relPath=${encodeURIComponent(relPath)}`);
     if (!res.ok) return null;
@@ -261,19 +259,97 @@ async function refusal(res: Response, what: string): Promise<string> {
     : `${what} (HTTP ${res.status}).`;
 }
 
+/** An unsaved text that the daemon keeps, by the file it is of and the hash
+ *  of the text. */
+export interface StoredDraft {
+  readonly relPath: string;
+  readonly sha256: string;
+}
+
+/** What to keep: a text, and the hash of the one on disk it began with,
+ *  empty for a file that was never saved. */
+export interface DraftText {
+  readonly relPath: string;
+  readonly baseSha256: string;
+  readonly content: string;
+}
+
+/** Why a draft was not stored or dropped. `stored` is the hash of the one the
+ *  daemon has instead, from another window; empty when it has none. */
+export type DraftRefusal =
+  | { readonly stored: string }
+  | { readonly error: string }
+  | "unreachable";
+
+/** The texts that no page has saved or thrown away, the newest first. */
+export async function fetchDrafts(): Promise<
+  readonly (StoredDraft & DraftText)[] | { readonly error: string } | "unreachable"
+> {
+  try {
+    const res = await apiFetch("/api/workbench/drafts");
+    if (!res.ok) return { error: await refusal(res, "nitpickd did not list them") };
+    return ((await res.json()) as { drafts: (StoredDraft & DraftText)[] }).drafts;
+  } catch {
+    return "unreachable";
+  }
+}
+
+/** How many characters a request can have to go on when its page is closed.
+ *  Browsers let 64 KB do so, and a character has up to three bytes. */
+const OUTLIVES_PAGE = 20_000;
+
+async function changeDraft(
+  query: string,
+  init: RequestInit,
+): Promise<{ sha256: string } | DraftRefusal> {
+  try {
+    const keepalive = String(init.body ?? "").length < OUTLIVES_PAGE;
+    const res = await apiFetch(`/api/workbench/drafts${query}`, { ...init, keepalive });
+    // Refused as a whole: this page is not of that daemon, or not any more.
+    if (res.status === 401 || res.status === 412) return "unreachable";
+    if (res.status === 204) return { sha256: "" };
+    if (res.status === 409) return (await res.json()) as { stored: string };
+    if (!res.ok) return { error: await refusal(res, "nitpickd did not store it") };
+    return (await res.json()) as { sha256: string };
+  } catch {
+    return "unreachable";
+  }
+}
+
+/** Has the daemon keep an unsaved text in place of the one with the hash
+ *  `known` (empty for none). Answers with the hash of the new one. */
+export function keepDraft(
+  draft: DraftText,
+  known: string,
+): Promise<{ sha256: string } | DraftRefusal> {
+  return changeDraft("", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...draft, known }),
+  });
+}
+
+/** Has the daemon forget an unsaved text. */
+export function dropDraft({ relPath, sha256 }: StoredDraft): Promise<{ sha256: string } | DraftRefusal> {
+  const query = new URLSearchParams({ relPath, sha256 });
+  return changeDraft(`?${query}`, { method: "DELETE" });
+}
+
 /** Saves a text that started from the one with this hash (empty for a new
  *  file). When another is on disk nothing is written, and `onDisk` is its
- *  hash, or empty when the file is gone. */
+ *  hash, or empty when the file is gone. The daemon forgets `draft`, the
+ *  unsaved text it kept of this one, when the save is done. */
 export async function saveFile(
   relPath: string,
   content: string,
   expectedBaseSha256: string,
+  draft?: StoredDraft,
 ): Promise<{ sha256: string } | { error: string; onDisk?: string }> {
   try {
     const res = await apiFetch("/api/workbench/file", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
+      body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256, draft }),
     });
     if (res.status === 409) return (await res.json()) as { error: string; onDisk?: string };
     if (!res.ok) return { error: await refusal(res, "Save failed") };
@@ -286,6 +362,7 @@ export async function saveFile(
 async function askFormatter<T>(body: {
   content: string;
   range?: LineColRange;
+  onSave?: boolean;
 }): Promise<T | { error: string }> {
   try {
     const res = await apiFetch("/api/workbench/format", {
@@ -304,6 +381,14 @@ export function formatCode(
   content: string,
 ): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
   return askFormatter({ content });
+}
+
+/** The same for a text that is about to be saved. There is no text in the
+ *  answer when the settings do not want files formatted then. */
+export function formatForSave(
+  content: string,
+): Promise<{ formattedText?: string; changed: boolean } | { error: string }> {
+  return askFormatter({ content, onSave: true });
 }
 
 /** What formatting would change in the lines of `range`, and only there. */
@@ -369,23 +454,28 @@ export async function proofProgress(
   }
 }
 
+/** Ends a proof job, also when the page that wanted it is being closed. */
 export async function cancelProof(job: string): Promise<boolean> {
   try {
-    return (await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`, { method: "DELETE" })).ok;
+    const route = `/api/workbench/proof/${encodeURIComponent(job)}`;
+    return (await apiFetch(route, { method: "DELETE", keepalive: true })).ok;
   } catch {
     return false;
   }
 }
 
+/** Compiles a program, and with `runObligations` begins to prove it. The
+ *  compiler stops when `signal` says so. Once the answer is on its way it is
+ *  read to the end: it may name a proof job that has to be stopped too. */
 export async function analyzeCode(
-  relPath: string,
-  content: string,
+  program: Program,
   runObligations: boolean,
-  /** The cursor's line: the borrows are those of the function around it. */
-  line: number,
-  proofTier: 1 | 2 = 1,
-  moduleDrafts: Readonly<Record<string, string>> = {},
+  proofTier: Tier,
+  signal: AbortSignal,
 ): Promise<AnalyzePayload | { error: string }> {
+  const compiling = new AbortController();
+  const stop = () => compiling.abort();
+  signal.addEventListener("abort", stop);
   try {
     const res = await apiFetch(
       "/api/workbench/analyze",
@@ -393,18 +483,17 @@ export async function analyzeCode(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          relPath,
-          content,
+          ...program,
           runObligations,
-          moduleDrafts,
           ...(runObligations ? { proofTier } : {}),
           includeSemanticTokens: false,
-          line,
         }),
+        signal: compiling.signal,
       },
       // Compiler runs cap at 120s server-side; Z3 batches add their own.
       runObligations ? 900_000 : 300_000,
     );
+    signal.removeEventListener("abort", stop);
     if (res.status === 413)
       return { error: "Analysis request exceeds 16 MiB. Save some module drafts and try again." };
     if (!res.ok) {
@@ -414,6 +503,8 @@ export async function analyzeCode(
     return (await res.json()) as AnalyzePayload;
   } catch {
     return { error: "Analysis failed · check the connection to nitpickd" };
+  } finally {
+    signal.removeEventListener("abort", stop);
   }
 }
 
