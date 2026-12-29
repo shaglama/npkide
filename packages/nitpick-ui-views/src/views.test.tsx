@@ -201,6 +201,21 @@ describe("Limit scratchpad", () => {
     expect(evalClause("$ == 0Bnon", -2n)).toBe(true);
   });
 
+  it("says whether a struct field may have a rule, and when it cannot tell", () => {
+    const badge = (includesVacantZero: boolean | null) =>
+      renderToStaticMarkup(
+        <LimitStudioPane
+          data={{
+            ...MOCK_LIMIT_INFERENCE,
+            rules: [{ ...MOCK_LIMIT_INFERENCE.rules[0]!, includesVacantZero }],
+          }}
+        />,
+      );
+    expect(badge(true)).toContain("VACANT-ZERO SAFE");
+    expect(badge(false)).toContain("NO STRUCT FIELD");
+    expect(badge(null)).toContain("VACANT-ZERO NOT CHECKED");
+  });
+
   it("renders Rule Subsumption Check controls when two or more rules exist", () => {
     const html = renderToStaticMarkup(
       <LimitStudioPane

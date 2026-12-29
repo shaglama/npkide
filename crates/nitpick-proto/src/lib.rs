@@ -740,7 +740,9 @@ pub mod domain {
         pub rule_name: String,
         pub target_type: String,
         pub clauses: Vec<String>,
-        pub includes_vacant_zero: bool,
+        /// Whether a struct field may have the rule: a field starts as zero.
+        /// `None` when a clause is not one the analyser reads.
+        pub includes_vacant_zero: Option<bool>,
         pub interval_summary: String,
     }
 

@@ -298,7 +298,9 @@ export interface RuleAnalysis {
   readonly ruleName: string;
   readonly targetType: string;
   readonly clauses: readonly string[];
-  readonly includesVacantZero: boolean;
+  /** Whether a struct field may have the rule: a field starts as zero.
+   *  `null` when a clause is not one the analyser reads. */
+  readonly includesVacantZero: boolean | null;
   readonly intervalSummary: string;
 }
 
