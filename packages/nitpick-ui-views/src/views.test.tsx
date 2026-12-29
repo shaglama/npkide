@@ -473,6 +473,25 @@ describe("Proof and trap reports", () => {
     expect(crossFile).toContain("Balanced nonary");
   });
 
+  it("asks a module without main for no arms", () => {
+    const module = renderToStaticMarkup(
+      <FailsafePane
+        data={{
+          ...MOCK_FAILSAFE_PATHS,
+          requiredArms: [
+            { errorId: "HeapOom", category: "unconditional_system", coveredInPick: false },
+            { errorId: "lib.EBoom", category: "user_error", coveredInPick: false },
+          ],
+          missingArms: [],
+        }}
+      />,
+    );
+    expect(module).toContain("A program that uses it must name these errors");
+    expect(module).not.toContain("MISSING");
+    const program = renderToStaticMarkup(<FailsafePane data={MOCK_FAILSAFE_PATHS} />);
+    expect(program).not.toContain("A program that uses it");
+  });
+
   it("renders dead failsafe arms, standalone package graph, and interactive settings controls", () => {
     const fsHtml = renderToStaticMarkup(
       <FailsafePane
