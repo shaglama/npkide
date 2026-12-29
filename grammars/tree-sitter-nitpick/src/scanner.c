@@ -50,6 +50,12 @@ bool tree_sitter_nitpick_external_scanner_scan(void *payload, TSLexer *lexer, co
     }
   }
 
+  // Whitespace is an extra of its own, and this scanner runs before it is skipped.
+  while (valid_symbols[BLOCK_COMMENT] && (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+         lexer->lookahead == '\n' || lexer->lookahead == '\r')) {
+    lexer->advance(lexer, true);
+  }
+
   if (valid_symbols[BLOCK_COMMENT] && lexer->lookahead == '/') {
     lexer->advance(lexer, false);
     if (lexer->lookahead != '*') {

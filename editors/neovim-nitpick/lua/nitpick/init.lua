@@ -264,6 +264,24 @@ function M.open_docs()
   end, "No matching Nitpick documentation")
 end
 
+--- 'indentexpr': a step deeper after an opening bracket at the end of the line
+--- above, and a step back for a line that begins with a closing one.
+function M.indent()
+  local above = vim.fn.prevnonblank(vim.v.lnum - 1)
+  local code = vim.fn.getline(above):gsub("//.*$", "")
+  local indent = vim.fn.indent(above)
+  if above == 0 then
+    return 0
+  end
+  if code:match("[{(%[]%s*$") then
+    indent = indent + vim.fn.shiftwidth()
+  end
+  if vim.fn.getline(vim.v.lnum):match("^%s*[})%]]") then
+    indent = indent - vim.fn.shiftwidth()
+  end
+  return math.max(indent, 0)
+end
+
 function M.format_buffer()
   -- Asynchronous, so a large buffer is not abandoned at the synchronous
   -- default of one second: the edit is applied when the server answers.

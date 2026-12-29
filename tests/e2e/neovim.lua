@@ -87,12 +87,30 @@ local function has(text, ...)
   end
 end
 
+-- The parser needs a C compiler and nothing else. It goes where Neovim finds
+-- it, with the queries that the packed plugin brings along.
+local have_cc = vim.fn.executable("cc") == 1
+if have_cc then
+  local grammar = "grammars/tree-sitter-nitpick/"
+  vim.fn.mkdir(folder .. "/site/parser", "p")
+  vim.fn.mkdir(folder .. "/site/queries/nitpick", "p")
+  vim.fn.system({
+    "cc", "-shared", "-fPIC", "-O2", "-I", grammar .. "src", grammar .. "src/parser.c", grammar .. "src/scanner.c",
+    "-o", folder .. "/site/parser/nitpick.so",
+  })
+  assert(vim.v.shell_error == 0, "the parser does not compile")
+  for name in vim.fs.dir(grammar .. "queries") do
+    assert(vim.uv.fs_copyfile(grammar .. "queries/" .. name, folder .. "/site/queries/nitpick/" .. name))
+  end
+  vim.opt.runtimepath:prepend(folder .. "/site")
+end
+
 -- As lazy.nvim does it on `ft = "nitpick"`: the buffer is there first, then
 -- the plugin's files are sourced, then the user's setup() runs. The server it
 -- names is the one that must be started, with its options.
 vim.opt.runtimepath:prepend(plugin)
 dofile(plugin .. "ftdetect/nitpick.lua")
-vim.cmd("filetype on")
+vim.cmd("filetype plugin indent on")
 vim.cmd.edit(folder .. "/project/broken.npk")
 assert(vim.bo.filetype == "nitpick", "file type detection failed")
 dofile(plugin .. "plugin/nitpick.lua")
@@ -139,6 +157,22 @@ for i = 1, #tokens.data, 5 do
 end
 local call_at = place("doubled(x)")
 assert(kinds[call_at.line .. ":" .. call_at.character] == "function", vim.inspect(kinds))
+
+-- Lines are indented as they are typed, and comments known as such.
+assert(vim.bo.commentstring == "// %s" and vim.bo.expandtab)
+go_to("int32:x")
+vim.cmd("normal! oif (x > 0i32) { // positive\x0ddiscard(x);\x0d}\x0dpass x;")
+has(
+  table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"),
+  "\n    if (x > 0i32) { // positive\n        discard(x);\n    }\n    pass x;\n"
+)
+vim.cmd("undo")
+if have_cc then
+  assert(vim.treesitter.highlighter.active[vim.api.nvim_get_current_buf()], "no colours from the grammar")
+  local at = place("func:main")
+  local captures = vim.treesitter.get_captures_at_pos(0, at.line, at.character + 5)
+  assert(captures[1] and captures[1].capture == "function", vim.inspect(captures))
+end
 
 -- The inspection commands, on a program that compiles.
 vim.cmd.edit(folder .. "/project/flow.npk")
@@ -210,5 +244,8 @@ end
 vim.fn.delete(folder, "rf")
 if not have_npkc then
   print("skipped: compiler diagnostics and the failsafe report (no npkc)")
+end
+if not have_cc then
+  print("skipped: colours from the Tree-sitter grammar (no cc)")
 end
 print("Neovim checks passed")

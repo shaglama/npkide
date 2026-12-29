@@ -1,0 +1,327 @@
+===================
+Modules and imports
+===================
+
+mod:files;
+pub mod:inner = { error:EIn; };
+use "./helper.npk".*;
+use "io.npk".{print, println};
+use inner.EIn;
+pub use "a/b.npk" as other;
+
+---
+
+(source_file
+  (mod_decl
+    (identifier))
+  (mod_decl
+    (identifier)
+    (item_block
+      (error_decl
+        (identifier))))
+  (use_decl
+    (string_literal))
+  (use_decl
+    (string_literal)
+    (identifier)
+    (identifier))
+  (use_decl
+    (identifier)
+    (identifier))
+  (use_decl
+    (string_literal)
+    (identifier)))
+
+==========================
+A function with every part
+==========================
+
+#[test]
+pub thread async func:largest<T: Order & Copy, comptime int64:N> = T(T[]:_~items, limit<Small> int32:y, ..*int32:rest)
+    requires y > 0i32 ensures result >= old(y) acquires <= 3i32 decreases y joins J pure gives never fails
+{ pass items[0]; };
+
+---
+
+(source_file
+  (func_decl
+    (attribute
+      (identifier))
+    (identifier)
+    (generic_params
+      (generic_param
+        (identifier)
+        (type_expr
+          (identifier))
+        (type_expr
+          (identifier)))
+      (generic_param
+        (type_expr
+          (builtin_type))
+        (identifier)))
+    (type_expr
+      (identifier))
+    (param_list
+      (param
+        (type_expr
+          (identifier))
+        (identifier))
+      (param
+        (limit_attr
+          (identifier))
+        (type_expr
+          (builtin_type))
+        (identifier))
+      (variadic_param
+        (type_expr
+          (builtin_type))
+        (identifier)))
+    (contract_clause
+      (expr
+        (binary_expr
+          (expr
+            (identifier))
+          (expr
+            (number_literal)))))
+    (contract_clause
+      (expr
+        (binary_expr
+          (expr
+            (constant_literal))
+          (expr
+            (call_expr
+              (expr
+                (constant_literal))
+              (expr
+                (identifier)))))))
+    (contract_clause
+      (expr
+        (number_literal)))
+    (contract_clause
+      (expr
+        (identifier)))
+    (contract_clause
+      (expr
+        (identifier)))
+    (contract_clause)
+    (contract_clause)
+    (contract_clause)
+    (block
+      (pass_stmt
+        (expr
+          (index_expr
+            (expr
+              (identifier))
+            (expr
+              (number_literal))))))))
+
+=================================
+Structs, enums and what they hold
+=================================
+
+#[derive(Copy)]
+struct:Node<T> = {
+    fixed int32:id;
+    hidden wild T->:next = NULL;
+    limit<Small> int32:size;
+};
+opaque struct:File;
+enum:Shape = { Dot; Circle(flt64); Line = 3i32; };
+
+---
+
+(source_file
+  (struct_decl
+    (attribute
+      (identifier)
+      (expr
+        (identifier)))
+    (identifier)
+    (generic_params
+      (generic_param
+        (identifier)))
+    (field_decl
+      (memory_qualifier)
+      (type_expr
+        (builtin_type))
+      (identifier))
+    (field_decl
+      (memory_qualifier)
+      (memory_qualifier)
+      (type_expr
+        (identifier))
+      (identifier)
+      (expr
+        (constant_literal)))
+    (field_decl
+      (limit_attr
+        (identifier))
+      (type_expr
+        (builtin_type))
+      (identifier)))
+  (opaque_decl
+    (identifier))
+  (enum_decl
+    (identifier)
+    (enum_variant
+      (identifier))
+    (enum_variant
+      (identifier)
+      (type_expr
+        (builtin_type)))
+    (enum_variant
+      (identifier)
+      (expr
+        (number_literal)))))
+
+===================================
+Traits, impls and foreign functions
+===================================
+
+trait:Show = Named & { func:show = string(Self:self); assoc:Out; };
+impl:<T: Show>:List<T>:Show = { func:show = string(List<T>:self) { pass "[]"; }; };
+extern:"c" = { func:read = int64(int32:fd, ..*) fails on result < 0i64 with errno; opaque struct:DIR; };
+
+---
+
+(source_file
+  (trait_decl
+    (identifier)
+    (type_expr
+      (identifier))
+    (item_block
+      (func_decl
+        (identifier)
+        (type_expr
+          (builtin_type))
+        (param_list
+          (param
+            (type_expr)
+            (identifier))))
+      (assoc_decl
+        (identifier))))
+  (impl_decl
+    (generic_params
+      (generic_param
+        (identifier)
+        (type_expr
+          (identifier))))
+    (type_expr
+      (identifier)
+      (type_args
+        (type_expr
+          (identifier))))
+    (type_expr
+      (identifier))
+    (item_block
+      (func_decl
+        (identifier)
+        (type_expr
+          (builtin_type))
+        (param_list
+          (param
+            (type_expr
+              (identifier)
+              (type_args
+                (type_expr
+                  (identifier))))
+            (identifier)))
+        (block
+          (pass_stmt
+            (expr
+              (string_literal)))))))
+  (extern_decl
+    (string_literal)
+    (extern_fn
+      (identifier)
+      (type_expr
+        (builtin_type))
+      (param
+        (type_expr
+          (builtin_type))
+        (identifier))
+      (expr
+        (binary_expr
+          (expr
+            (constant_literal))
+          (expr
+            (number_literal))))
+      (identifier))
+    (opaque_decl
+      (identifier))))
+
+========================================
+Errors, rules, units, globals and macros
+========================================
+
+error:ENoFile;
+Rules<int32>:Small = { $ >= 0i32, limit<Even>, $ % 2i32 == 0i32 };
+unit:Metre = 1.0;
+pub fixed int32:LIMIT = 0FFhex;
+#[cfg(debug)]
+macro:twice = (x) { discard(x); discard(x); };
+#twice(1i32);
+
+---
+
+(source_file
+  (error_decl
+    (identifier))
+  (rules_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (binary_expr
+        (expr
+          (checked_value))
+        (expr
+          (number_literal))))
+    (limit_attr
+      (identifier))
+    (expr
+      (binary_expr
+        (expr
+          (binary_expr
+            (expr
+              (checked_value))
+            (expr
+              (number_literal))))
+        (expr
+          (number_literal)))))
+  (unit_decl
+    (identifier)
+    (expr
+      (number_literal)))
+  (global_decl
+    (memory_qualifier)
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (macro_decl
+    (attribute
+      (identifier)
+      (expr
+        (identifier)))
+    (identifier)
+    (identifier)
+    (block
+      (expr_stmt
+        (expr
+          (unary_result_expr
+            (expr
+              (expr
+                (identifier))))))
+      (expr_stmt
+        (expr
+          (unary_result_expr
+            (expr
+              (expr
+                (identifier))))))))
+  (macro_splice
+    (builtin_expr
+      (identifier)
+      (expr
+        (number_literal)))))

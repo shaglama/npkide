@@ -1,6 +1,6 @@
 # Nitpick for Neovim
 
-Neovim 0.10+ filetype detection, LSP integration (`nitpickd --lsp`), and inspection commands for Nitpick (`.npk`).
+Filetype detection, indentation, comments, a Tree-sitter grammar, LSP integration (`nitpickd --lsp`), and inspection commands for Nitpick (`.npk`), for Neovim 0.10 or newer.
 
 ## Installation
 
@@ -20,6 +20,20 @@ Extract `neovim-nitpick-<version>.tar.gz` into your Neovim plugin path or load i
 ```
 
 Ensure `nitpickd` (from `npkide-<version>-linux-x86_64.tar.gz`) is on `PATH`, or pass its absolute path in `cmd`. Without a call of `setup()`, the options shown here apply.
+
+## Colours
+
+The language server colours every name by what it is (semantic tokens). For colours without it, and for folds, indents and text objects, build the Tree-sitter parser once. It needs a C compiler:
+
+```sh
+cd /path/to/neovim-nitpick
+mkdir -p parser
+cc -shared -fPIC -O2 -I tree-sitter tree-sitter/parser.c tree-sitter/scanner.c -o parser/nitpick.so
+```
+
+Nitpick buffers then use it by themselves. In a checkout of the repository, the grammar and its queries are in `grammars/tree-sitter-nitpick`, for this and for other editors that read Tree-sitter grammars.
+
+A Nitpick buffer is indented by four spaces, as `npkfmt` does it by default. Put other options into `after/ftplugin/nitpick.lua` of your configuration.
 
 ## Commands
 

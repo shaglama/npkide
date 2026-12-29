@@ -125,7 +125,7 @@ Set `nitpick.serverPath` if needed, open a `.npk` file and check the `Nitpick` s
 
 ### Neovim
 
-Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.1.1/neovim-nitpick-0.1.1.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/` (or load with `lazy.nvim` — `setup()` attaches already-open `nitpick` buffers automatically). In Neovim 0.10 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe`, `:NitpickSyncFailsafe`, `:NitpickBorrows`, `:NitpickLimits`, `:NitpickFormat`, or `:NitpickRestart`. `K` shows hover cards, and a folder with `nitpick.toml`, `.nitpick` or `.git` marks the project root. See the [Neovim guide](editors/neovim-nitpick/README.md). To override the default command, add this to `init.lua`.
+Extract the [Neovim plugin](https://github.com/shaglama/npkide/releases/download/0.1.1/neovim-nitpick-0.1.1.tar.gz) into a directory on your package path, such as `~/.local/share/nvim/site/pack/nitpick/start/` (or load with `lazy.nvim` — `setup()` attaches already-open `nitpick` buffers automatically). In Neovim 0.10 or later, open a `.npk` file and use `:NitpickDocs`, `:NitpickFailsafe`, `:NitpickSyncFailsafe`, `:NitpickBorrows`, `:NitpickLimits`, `:NitpickFormat`, or `:NitpickRestart`. `K` shows hover cards, and a folder with `nitpick.toml`, `.nitpick` or `.git` marks the project root. The [Neovim guide](editors/neovim-nitpick/README.md) also has the one command that builds the Tree-sitter parser, for colours without the server. To override the default command, add this to `init.lua`.
 
 ```lua
 require("nitpick").setup({
@@ -133,6 +133,10 @@ require("nitpick").setup({
   compiler_diagnostics = true, -- false keeps the compiler out of the editor
 })
 ```
+
+### Other editors
+
+Any editor with a language client can run `nitpickd --lsp`. Two grammars colour the text without it: [TextMate](grammars/textmate) and [Tree-sitter](grammars/tree-sitter-nitpick), which has its generated parser and queries for highlights, folds, indents and text objects, and reads every program of the compiler's own repository.
 
 ## Command-line tools
 
@@ -209,6 +213,12 @@ python3 scripts/check_lexer_parity.py --fuzz 20000
 ```
 
 The first run compares every `.npk` file of the compiler repository, this repository's fixtures and lessons and the written cases in `tools/lexer-parity/cases.json`, token by token and diagnostic by diagnostic, then formats each file and checks that the compiler still reads the same tokens. It takes about six minutes. The second damages snippets of those files at random, which is where the nine lexical diagnostics get exercised.
+
+After a change to `grammars/tree-sitter-nitpick/grammar.js`, write its parser anew and check it against the corpus tests and every `.npk` file of both repositories. This needs the [`tree-sitter`](https://github.com/tree-sitter/tree-sitter/releases) command, 0.27.3, and a C compiler.
+
+```sh
+python3 scripts/check_tree_sitter.py --write
+```
 
 The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. `npm test` also runs Monaco's Nitpick tokenizer. Run `nitpickd --doctor` to check available tools. The API suite reports skipped compiler, solver and native checks. Browser verification needs `npkc` and Z3 and skips the trace when its optional tools are missing.
 

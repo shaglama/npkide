@@ -7,9 +7,13 @@
   (extern_decl)
   (macro_decl)
   (block)
+  (item_block)
+  (macro_items)
   (pick_stmt)
   (while_stmt)
   (for_stmt)
   (loop_stmt)
+  (till_stmt)
+  (when_stmt)
   (if_stmt)
 ] @fold

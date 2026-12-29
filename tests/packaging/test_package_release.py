@@ -216,6 +216,18 @@ class ShippedScripts(unittest.TestCase):
                         "--workspace", "my project",
                     ])
 
+    def test_the_neovim_plugin_brings_the_grammar_along(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = package_release.build_neovim_bundle("1.2.3", Path(tmp))
+            with tarfile.open(bundle) as tf:
+                names = {name.removeprefix("neovim-nitpick-1.2.3/") for name in tf.getnames()}
+        self.assertLessEqual({
+            "LICENSE", "README.md", "ftdetect/nitpick.lua", "ftplugin/nitpick.lua",
+            "indent/nitpick.lua", "lua/nitpick/init.lua", "plugin/nitpick.lua",
+            "queries/nitpick/highlights.scm", "tree-sitter/parser.c", "tree-sitter/scanner.c",
+            "tree-sitter/tree_sitter/parser.h",
+        }, names)
+
     def test_the_lldb_formatters_pass_their_own_checks(self) -> None:
         subprocess.run(
             [sys.executable, "-B", str(REPO / "tools" / "lldb" / "npk_lldb_formatters.py"), "--self-test"],
