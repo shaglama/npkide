@@ -183,7 +183,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             object(json!({ "entryRelPath": text(ENTRY) }), &[]),
         ),
         "nitpick.docs.lookup" => (
-            "Search the offline Nitpick reference, or fetch the page for one diagnostic code. Each result is the start of a section and carries its `sectionId`; pass that id back to read the section whole, with its subsections. Works with no network.",
+            "Search the offline Nitpick reference, or fetch the page for one diagnostic code. A search returns its best matches in `results`. Each is the start of a section and carries its `sectionId`; pass that id back to read the section whole, with its subsections. Works with no network.",
             object(
                 json!({
                     "query": text("Words to search for, such as `failsafe` or `limit rules`."),

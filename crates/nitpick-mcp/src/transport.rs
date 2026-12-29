@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{
     generate_ephemeral_token_hex, validate_mcp_header_parity, verify_bearer_constant_time,
-    verify_origin_allowed, verify_token_constant_time,
+    verify_origin_allowed, verify_token_constant_time, MCP_VERSIONS,
 };
 use crate::tools::{
     dispatch_tool_call, get_prompt, list_prompts_payload, list_resource_templates_payload,
@@ -408,29 +408,43 @@ async fn handle_mcp_post(
     if method.starts_with("notifications/") && body.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
-    let requested_version = params.get("protocolVersion").and_then(Value::as_str);
-    let version = match requested_version {
-        None | Some(MCP_VERSION_2026_07_28) => Ok(MCP_VERSION_2026_07_28),
-        Some(MCP_VERSION_2025_11_25) => Ok(MCP_VERSION_2025_11_25),
-        Some(other) => Err((
-            MCP_ERR_UNSUPPORTED_VERSION,
-            format!("unsupported MCP protocolVersion `{other}`"),
-        )),
+    // 2026-07-28 names the version with every request.
+    if let Some(asked) = params
+        .pointer("/_meta/io.modelcontextprotocol~1protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|asked| !MCP_VERSIONS.contains(asked))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "jsonrpc": "2.0", "id": id, "error": {
+                "code": MCP_ERR_UNSUPPORTED_VERSION,
+                "message": format!("unsupported MCP protocolVersion `{asked}`"),
+                "data": { "supported": MCP_VERSIONS, "requested": asked },
+            } })),
+        )
+            .into_response();
+    }
+    // Older versions settle on one with `initialize`: the client's own when
+    // this server has it, else the newest that has this handshake.
+    let version = match params.get("protocolVersion").and_then(Value::as_str) {
+        None => MCP_VERSION_2026_07_28,
+        Some(asked) => MCP_VERSIONS
+            .into_iter()
+            .find(|known| *known == asked)
+            .unwrap_or(MCP_VERSION_2025_11_25),
     };
     let result: Result<Value, (i32, String)> = match method {
         "ping" => Ok(json!({})),
-        "server/discover" | "initialize" => version.map(|ver| {
-            json!({
-                "protocolVersion": ver,
-                "supportedVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25],
-                "serverInfo": { "name": "nitpickd", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false },
-                    "prompts": { "listChanged": false }
-                }
-            })
-        }),
+        "server/discover" | "initialize" => Ok(json!({
+            "protocolVersion": version,
+            "supportedVersions": MCP_VERSIONS,
+            "serverInfo": { "name": "nitpickd", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false },
+                "prompts": { "listChanged": false }
+            }
+        })),
         "tools/list" => Ok(list_tools_payload()),
         "tools/call" => {
             let tn = tool_name.unwrap_or("");
@@ -502,71 +516,90 @@ fn tool_report() -> Json<Value> {
     Json(Value::Object(report))
 }
 
-fn collect_ws_files(root: &Path, cur: &Path, out: &mut Vec<String>) {
-    let mut visited = 0usize;
-    collect_ws_files_at(root, cur, out, 0, &mut visited);
-}
+/// Most files the workbench's file list holds.
+pub(crate) const MAX_LISTED_FILES: usize = 4_000;
 
-fn collect_ws_files_at(
-    root: &Path,
-    cur: &Path,
-    out: &mut Vec<String>,
-    depth: usize,
-    visited: &mut usize,
-) {
+/// The project's `.npk`, `.toml` and `.md` files, sorted, and whether a limit
+/// left some out.
+///
+/// Folders near the top are read first and hidden ones last, so what a limit
+/// leaves out is deep down or in a cache, not `src/main.npk`.
+fn list_ws_files(root: &Path) -> (Vec<String>, bool) {
     const MAX_VISITED: usize = 20_000;
-    if depth > 24 || out.len() >= 4_000 || *visited >= MAX_VISITED {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(cur) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *visited >= MAX_VISITED || out.len() >= 4_000 {
-            break;
-        }
-        *visited += 1;
-        let p = entry.path();
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git" | "target" | "node_modules" | "dist" | "build" | ".nitpick"
-        ) {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
+    const MAX_DEPTH: usize = 24;
+    let mut files = Vec::new();
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut folders = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut hidden = std::collections::VecDeque::new();
+    'folders: while let Some((folder, depth)) = folders.pop_front().or_else(|| hidden.pop_front()) {
+        let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            collect_ws_files_at(root, &p, out, depth + 1, visited);
-        } else if kind.is_file()
-            && matches!(
-                p.extension().and_then(|s| s.to_str()),
-                Some("npk" | "toml" | "md")
-            )
-        {
-            if let Ok(rel) = p.strip_prefix(root) {
-                out.push(rel.display().to_string());
+        // One folder can hold more entries than are read in all.
+        let mut entries: Vec<_> = entries.flatten().take(MAX_VISITED + 1).collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                ".git" | "target" | "node_modules" | "dist" | "build" | ".nitpick"
+            ) {
+                continue;
+            }
+            if visited >= MAX_VISITED {
+                truncated = true;
+                break 'folders;
+            }
+            visited += 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if depth >= MAX_DEPTH {
+                    truncated = true;
+                } else if name.starts_with('.') || hidden_below(root, &folder) {
+                    hidden.push_back((path, depth + 1));
+                } else {
+                    folders.push_back((path, depth + 1));
+                }
+            } else if kind.is_file()
+                && matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("npk" | "toml" | "md")
+                )
+            {
+                if files.len() >= MAX_LISTED_FILES {
+                    truncated = true;
+                    break 'folders;
+                }
+                if let Ok(rel) = path.strip_prefix(root) {
+                    files.push(rel.display().to_string());
+                }
             }
         }
     }
+    files.sort();
+    (files, truncated)
+}
+
+/// Whether `folder` is a hidden folder of the project or lies in one.
+fn hidden_below(root: &Path, folder: &Path) -> bool {
+    folder.strip_prefix(root).is_ok_and(|rel| {
+        rel.components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+    })
 }
 
 async fn api_list_files(State(state): State<AppState>) -> Json<Value> {
     let root = state.wb.workspace_root().to_path_buf();
     let root_display = root.display().to_string();
-    let files = tokio::task::spawn_blocking(move || {
-        let mut files = Vec::new();
-        collect_ws_files(&root, &root, &mut files);
-        files.sort();
-        files
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "workspaceRoot": root_display, "files": files }))
+    let (files, truncated) = tokio::task::spawn_blocking(move || list_ws_files(&root))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "workspaceRoot": root_display, "files": files, "truncated": truncated }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1474,15 +1507,15 @@ async fn api_config_post(
     }
 }
 
-async fn api_ollama_models(State(state): State<AppState>) -> Response {
-    match state.outbound.list_local_ollama_models().await {
-        Ok(models) => Json(json!({ "models": models, "reachable": true })).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("Ollama unreachable: {e}"), "models": [], "reachable": false })),
-        )
-            .into_response(),
-    }
+/// The local models, or why there are none. No Ollama is an ordinary answer:
+/// an error status would put a failure in the browser's console.
+async fn api_ollama_models(State(state): State<AppState>) -> Json<Value> {
+    Json(match state.outbound.list_local_ollama_models().await {
+        Ok(models) => json!({ "models": models, "reachable": true }),
+        Err(e) => json!({
+            "models": [], "reachable": false, "detail": format!("Ollama unreachable: {e}"),
+        }),
+    })
 }
 
 fn content_type_for(path: &Path) -> &'static str {

@@ -766,7 +766,7 @@ def main() -> None:
             ), templates
 
             # The reference: a result's section comes back whole, by id or as a page.
-            hit = call("nitpick.docs.lookup", {"query": "D-142 npk_trap route"})[0]
+            hit = call("nitpick.docs.lookup", {"query": "D-142 npk_trap route"})["results"][0]
             whole = call("nitpick.docs.lookup", {"sectionId": hit["sectionId"]})
             assert whole["title"] == hit["title"] and whole["markdown"] == d142["markdown"]
             page = mcp("resources/read", {"uri": "nitpick://docs/spec/D-142%20npk_trap%20route"})

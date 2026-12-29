@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { adoptUiToken, evalLimitSamples, formatCode, saveFile } from "./apiClient.js";
+import {
+  adoptUiToken,
+  evalLimitSamples,
+  fetchOllamaModels,
+  formatCode,
+  saveFile,
+} from "./apiClient.js";
 
 /** A tab's sessionStorage, address and history, as far as the client uses them. */
 function stubTab(href: string): { replaced: string[]; stored: Map<string, string> } {
@@ -110,5 +116,15 @@ describe("a subsumption check that has no answer", () => {
     stubTab("http://127.0.0.1:4000/");
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
     expect(await evalLimitSamples("x", {})).toHaveProperty("error");
+  });
+});
+
+describe("local models", () => {
+  it("tells an Ollama with no models from no Ollama", async () => {
+    const answer = (body: object) => answerWith(200, JSON.stringify(body), "application/json");
+    answer({ models: [], reachable: true });
+    expect(await fetchOllamaModels()).toEqual([]);
+    answer({ models: [], reachable: false, detail: "Ollama unreachable: refused" });
+    expect(await fetchOllamaModels()).toBeNull();
   });
 });

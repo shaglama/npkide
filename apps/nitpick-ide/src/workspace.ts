@@ -30,6 +30,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   const previousPath = useRef<string | null>(null);
   const [active, setActive] = useState<Document | null>(null);
   const [files, setFiles] = useState<string[]>([]);
+  const [filesTruncated, setFilesTruncated] = useState(false);
   const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [drafts, setDrafts] = useState<string[]>([]);
   const [online, setOnline] = useState(false);
@@ -180,6 +181,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
     }
     setOnline(true);
     setWorkspaceRoot(result.workspaceRoot);
+    setFilesTruncated(result.truncated === true);
     setFiles((previous) => {
       const merged = [...new Set([...result.files, ...documents.current.keys()])].sort();
       return previous.length === merged.length &&
@@ -221,6 +223,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
         return;
       }
       setWorkspaceRoot(result.workspaceRoot);
+      setFilesTruncated(result.truncated === true);
       setFiles(result.files);
       const first = result.files.find((f) => f.endsWith(".npk")) ?? result.files[0];
       if (first) void open(first);
@@ -258,6 +261,7 @@ export function useWorkspace(status: (message: string) => void, invalidate: () =
   return {
     active,
     files,
+    filesTruncated,
     workspaceRoot,
     drafts,
     moduleDrafts,

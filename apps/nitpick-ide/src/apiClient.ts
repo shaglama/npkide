@@ -191,14 +191,18 @@ export async function fetchDoctor(): Promise<Record<string, DoctorEntry> | null>
   }
 }
 
-export async function fetchFiles(): Promise<{
-  workspaceRoot: string;
-  files: string[];
-} | null> {
+export interface FileList {
+  readonly workspaceRoot: string;
+  readonly files: string[];
+  /** The project has more files than the daemon lists. */
+  readonly truncated?: boolean;
+}
+
+export async function fetchFiles(): Promise<FileList | null> {
   try {
     const res = await apiFetch("/api/workbench/files");
     if (!res.ok) return null;
-    return (await res.json()) as { workspaceRoot: string; files: string[] };
+    return (await res.json()) as FileList;
   } catch {
     return null;
   }
@@ -511,8 +515,8 @@ export async function fetchOllamaModels(): Promise<string[] | null> {
   try {
     const res = await apiFetch("/api/workbench/ollama");
     if (!res.ok) return null;
-    const data = (await res.json()) as { models: string[] };
-    return data.models;
+    const data = (await res.json()) as { models: string[]; reachable: boolean };
+    return data.reachable ? data.models : null;
   } catch {
     return null;
   }

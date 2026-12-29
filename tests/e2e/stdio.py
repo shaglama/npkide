@@ -355,6 +355,97 @@ def mcp(root: Path) -> None:
                 server.terminate()
 
 
+def bridge(root: Path) -> None:
+    """One bridge process: slow calls, cancelled calls, and a restarted server."""
+    with tempfile.TemporaryDirectory(prefix="npk-rt-") as rt_td:
+        env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(root),
+               "XDG_STATE_HOME": rt_td}
+
+        def start() -> subprocess.Popen:
+            server = subprocess.Popen(
+                [BIN / "nitpickd", "--mcp", "--workspace", root],
+                stdout=subprocess.PIPE, text=True, env=env,
+            )
+            assert server.stdout and "listening" in server.stdout.readline()
+            return server
+
+        server = start()
+        client = subprocess.Popen(
+            [BIN / "nitpick-mcp-stdio", "--workspace", root],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+        )
+        assert client.stdin and client.stdout
+        # A reply that never comes must fail the run, not hang it.
+        watchdog = threading.Timer(60, client.kill)
+        watchdog.daemon = True
+        watchdog.start()
+
+        def send(message: Any) -> None:
+            client.stdin.write(json.dumps(message) + "\n")
+            client.stdin.flush()
+
+        def reply() -> dict[str, Any]:
+            line = client.stdout.readline()
+            assert line, "the bridge closed its output"
+            return json.loads(line)
+
+        def ask(question: str, wait: int, seq: int) -> dict[str, Any]:
+            return request("tools/call", {"name": "ide.chat.await_user_reply", "arguments": {
+                "promptMarkdown": question, "timeoutSec": wait,
+            }}, seq)
+
+        try:
+            # A call that waits for a person must not hold up the others.
+            send(ask("Which port?", 3, 1))
+            send(request("ping", {}, 2))
+            send(request("tools/list", {}, 3))
+            order = [reply()["id"] for _ in range(3)]
+            assert order == [2, 3, 1], order
+
+            # A cancelled call gets no reply, and the bridge does not wait for it.
+            send(ask("Still there?", 50, 4))
+            send(request("notifications/cancelled", {"requestId": 4, "reason": "changed my mind"}))
+            send(request("ping", {}, 5))
+            assert reply()["id"] == 5
+
+            # Messages posted without waiting for each reply arrive in order.
+            for n in range(20):
+                send(request("tools/call", {"name": "ide.chat.post_message", "arguments": {
+                    "markdown": f"{n};", "correlationId": "stream-1",
+                    "stream": {"chunkIndex": n, "final": n == 19},
+                }}, 100 + n))
+            for n in range(20):
+                posted = reply()
+                assert posted["id"] == 100 + n and "result" in posted, posted
+
+            # What is not a request is refused, not left without an answer.
+            send([request("ping", {}, 6)])
+            refused = reply()
+            assert refused["id"] is None and refused["error"]["code"] == -32600, refused
+
+            # The server goes away: the next call says so and the bridge stays.
+            server.terminate()
+            assert server.wait(timeout=10) == 0
+            send(request("ping", {}, 7))
+            gone = reply()
+            assert gone["id"] == 7 and gone["error"]["code"] == -32000, gone
+            assert "start nitpickd" in gone["error"]["message"], gone
+
+            # It comes back with another socket and token: the same bridge finds it.
+            server = start()
+            send(request("ping", {}, 8))
+            assert reply() == {"jsonrpc": "2.0", "id": 8, "result": {}}
+
+            client.stdin.close()
+            assert client.wait(timeout=10) == 0
+        finally:
+            watchdog.cancel()
+            client.kill()
+            client.wait()
+            server.kill()
+            server.wait()
+
+
 if __name__ == "__main__":
     lsp()
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
@@ -362,4 +453,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
         invalid_args(Path(temp))
         mcp(Path(temp))
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
+        bridge(Path(temp))
     print("LSP and MCP stdio checks passed")

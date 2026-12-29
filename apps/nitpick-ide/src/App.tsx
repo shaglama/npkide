@@ -246,6 +246,7 @@ export function App() {
   const {
     active,
     files,
+    filesTruncated,
     workspaceRoot,
     drafts,
     moduleDrafts,
@@ -1106,6 +1107,11 @@ export function App() {
                 {f}
               </option>
             ))}
+            {filesTruncated && (
+              <option disabled value="…">
+                More files are not listed. Serve a subfolder to see them.
+              </option>
+            )}
           </select>
           <button
             className="npk-btn"

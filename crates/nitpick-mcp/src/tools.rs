@@ -571,7 +571,12 @@ pub async fn dispatch_tool_call(
                 .get("pane")
                 .and_then(Value::as_str)
                 .unwrap_or("failsafe");
-            pane_snapshot(state, pane).await?
+            let snapshot = pane_snapshot(state, pane).await?;
+            if snapshot.is_array() {
+                json!({ "pane": pane, pane: snapshot })
+            } else {
+                snapshot
+            }
         }
         "nitpick.graph.failsafe" => {
             let entry = args
@@ -664,7 +669,14 @@ pub async fn dispatch_tool_call(
                     .doc_for_error_code(code)
                     .await
                     .map_err(|e| (-32000, e.to_string()))?;
-                serde_json::to_value(card).unwrap_or_default()
+                match card {
+                    Some(card) => serde_json::to_value(card).unwrap_or_default(),
+                    None => json!({
+                        "found": false,
+                        "errorCode": code,
+                        "message": format!("The bundled reference has no section about `{code}`."),
+                    }),
+                }
             } else {
                 let q = args
                     .get("query")
@@ -676,7 +688,7 @@ pub async fn dispatch_tool_call(
                     .search_docs(q, 5)
                     .await
                     .map_err(|e| (-32000, e.to_string()))?;
-                serde_json::to_value(hits).unwrap_or_default()
+                json!({ "results": hits })
             }
         }
         "nitpick.build.run_gated" => {
@@ -686,6 +698,12 @@ pub async fn dispatch_tool_call(
         _ => return Err((-32601, format!("unknown MCP tool `{name}`"))),
     };
 
+    // MCP 2025-11-25 allows only an object in `structuredContent`.
+    let payload = if payload.is_object() {
+        payload
+    } else {
+        json!({ "result": payload })
+    };
     Ok(json!({
         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
         "structuredContent": payload
@@ -729,6 +747,70 @@ mod tests {
         let part = read(json!({"relPath": "a.npk", "startLine": 2, "endLine": 2})).await?;
         assert_eq!(part["content"], "int32:x = 1i32;\r\n");
         assert_eq!(part["numberedContent"], "2 | int32:x = 1i32;\n");
+        Ok(())
+    }
+
+    /// MCP 2025-11-25 asks for an object in `structuredContent`; a client
+    /// that checks replies against it refuses a list or a `null`.
+    #[tokio::test]
+    async fn structured_results_are_objects() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::build_with_state(
+            dir.path().into(),
+            "test".into(),
+            None,
+            dir.path().join("state"),
+        )?;
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        state
+            .wb
+            .set_pane_snapshot("diagnostics", json!([{"code": "NITPICK-LEX-001"}]));
+        let mut results = Vec::new();
+        for (name, args) in [
+            ("nitpick.docs.lookup", json!({"query": "failsafe"})),
+            (
+                "nitpick.docs.lookup",
+                json!({"errorCode": "NITPICK-REACH-002"}),
+            ),
+            (
+                "nitpick.docs.lookup",
+                json!({"errorCode": "NITPICK-NONE-999"}),
+            ),
+            ("nitpick.docs.lookup", json!({"sectionId": 0})),
+            ("ide.pane.get_snapshot", json!({"pane": "diagnostics"})),
+            ("ide.pane.get_snapshot", json!({"pane": "failsafe"})),
+            ("ide.chat.list_threads", json!({})),
+            ("ide.chat.read_thread", json!({})),
+            ("ide.workbench.get_context", json!({})),
+            ("ide.workbench.read_buffer", json!({"relPath": "a.npk"})),
+            ("nitpick.graph.borrows", json!({"relPath": "a.npk"})),
+            ("nitpick.limits.evaluate", json!({"relPath": "a.npk"})),
+        ] {
+            let result = dispatch_tool_call(&state, name, &args)
+                .await
+                .map_err(|(_, why)| format!("{name}: {why}"))?;
+            let structured = result["structuredContent"].clone();
+            assert!(structured.is_object(), "{name} {args}: {structured}");
+            let text = result["content"][0]["text"].as_str().unwrap_or_default();
+            assert_eq!(serde_json::from_str::<Value>(text)?, structured, "{name}");
+            results.push(structured);
+        }
+        assert!(results[0]["results"]
+            .as_array()
+            .is_some_and(|hits| !hits.is_empty()));
+        assert!(results[1]["sectionId"].is_number());
+        assert_eq!(results[2]["found"], false);
+        assert!(
+            results[2]["message"]
+                .as_str()
+                .is_some_and(|why| why.contains("NITPICK-NONE-999")),
+            "{}",
+            results[2]
+        );
+        assert_eq!(
+            results[4]["diagnostics"],
+            json!([{"code": "NITPICK-LEX-001"}])
+        );
         Ok(())
     }
 

@@ -207,6 +207,74 @@ mod tests {
         Ok(())
     }
 
+    /// A client offers the newest version it knows. The answer to one this
+    /// server does not have is one it does have, not an error: the client
+    /// decides whether it can go on.
+    #[tokio::test]
+    async fn initialize_settles_on_a_version() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let token = "deadbeef".repeat(8);
+        let app = build_router(AppState::build_with_state(
+            dir.path().to_path_buf(),
+            token.clone(),
+            None,
+            dir.path().join("state"),
+        )?);
+        let post = |header: Option<&'static str>, body: Value| {
+            let app = app.clone();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"));
+            if let Some(version) = header {
+                request = request.header("mcp-protocol-version", version);
+            }
+            async move {
+                let res = app
+                    .oneshot(request.body(Body::from(body.to_string()))?)
+                    .await?;
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+                Ok::<_, Box<dyn std::error::Error>>((
+                    status,
+                    serde_json::from_slice::<Value>(&bytes)?,
+                ))
+            }
+        };
+        for (asked, settled) in [
+            ("2025-11-25", "2025-11-25"),
+            ("2025-06-18", "2025-06-18"),
+            ("2024-11-05", "2025-11-25"),
+            ("2031-01-01", "2025-11-25"),
+            ("2026-07-28", "2026-07-28"),
+        ] {
+            let (_, answer) = post(
+                None,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": asked}}),
+            )
+            .await?;
+            assert_eq!(answer["result"]["protocolVersion"], settled, "{asked}");
+        }
+        // The version that was settled on is then named with each request.
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let (status, _) = post(Some("2025-06-18"), ping.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post(Some("2024-11-05"), ping).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // 2026-07-28 has no such handshake and names the version in `_meta`.
+        let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover", "params":
+            {"_meta": {"io.modelcontextprotocol/protocolVersion": "2031-01-01"}}});
+        let (_, refused) = post(None, discover).await?;
+        assert_eq!(refused["error"]["code"], -32022, "{refused}");
+        assert_eq!(refused["error"]["data"]["requested"], "2031-01-01");
+        assert!(refused["error"]["data"]["supported"]
+            .as_array()
+            .is_some_and(|known| known.contains(&json!("2026-07-28"))));
+        Ok(())
+    }
+
     async fn get_files_status(
         app: axum::Router,
         token: Option<String>,
@@ -433,6 +501,100 @@ mod tests {
         let huge = json!({"content": "x".repeat(transport::SOURCE_BODY_LIMIT + 1)}).to_string();
         let (status, _) = post_json(&app, &token, "/api/workbench/format", huge).await?;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
+
+    async fn get_json(
+        app: &axum::Router,
+        token: &str,
+        uri: &str,
+    ) -> Result<(StatusCode, Value), Box<dyn std::error::Error>> {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(UI_TOKEN_HEADER, token)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
+    /// Most people run no Ollama. That is an answer, not a failure of the
+    /// server: a 502 is written to the browser's console as an error each
+    /// time the page loads.
+    #[tokio::test]
+    async fn no_ollama_is_an_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let dist = tempfile::tempdir()?;
+        std::fs::write(dist.path().join("index.html"), "<html></html>")?;
+        // A port that was just free, so that nothing answers on it.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let mut state = AppState::build_with_state(
+            dir.path().to_path_buf(),
+            "cafebabe".repeat(8),
+            Some(dist.path().to_path_buf()),
+            dir.path().join("state"),
+        )?;
+        state.outbound = std::sync::Arc::new(nitpick_harness_out::OutboundHarnessService::new(
+            closed.to_string(),
+            1.0,
+            0,
+        ));
+        let token = state.ui_token.clone();
+        let app = build_router(state);
+        let (status, answer) = get_json(&app, &token, "/api/workbench/ollama").await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["reachable"], false);
+        assert_eq!(answer["models"], json!([]));
+        assert!(
+            answer["detail"]
+                .as_str()
+                .is_some_and(|why| why.contains("Ollama")),
+            "{answer}"
+        );
+        Ok(())
+    }
+
+    /// The file list has a limit. What it leaves out must be the deepest
+    /// files and those in hidden folders, and the list must say it is cut.
+    #[tokio::test]
+    async fn a_file_list_cut_short_says_so() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let write = |rel: &str| -> std::io::Result<()> {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap_or(dir.path()))?;
+            std::fs::write(path, "")
+        };
+        write("zz/last.npk")?;
+        write("src/main.npk")?;
+        write(".github/notes.md")?;
+        let (_, whole) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(
+            whole["files"],
+            json!([".github/notes.md", "src/main.npk", "zz/last.npk"])
+        );
+        assert_eq!(whole["truncated"], false);
+
+        for n in 0..transport::MAX_LISTED_FILES {
+            write(&format!("aa/deep/m{n}.npk"))?;
+            write(&format!(".cache/x/m{n}.md"))?;
+        }
+        let (_, cut) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(cut["truncated"], true);
+        let files: Vec<&str> = cut["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(files.len(), transport::MAX_LISTED_FILES);
+        assert!(files.contains(&"src/main.npk") && files.contains(&"zz/last.npk"));
+        assert!(!files.iter().any(|f| f.starts_with(".cache/")));
+        assert!(files.is_sorted());
         Ok(())
     }
 
