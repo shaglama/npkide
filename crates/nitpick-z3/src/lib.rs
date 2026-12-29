@@ -6,7 +6,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 mod batch;
@@ -184,50 +184,107 @@ pub struct Z3VerifierService {
     omit_lp_dio: Arc<AtomicBool>,
 }
 
-/// Older Z3 builds (Ubuntu 24.04 ships 4.8.12) have no `lp` parameter module
-/// and exit before reading the script when given `lp.dio=false`.
-fn refused_a_parameter(output: &std::process::Output) -> bool {
-    if output.status.success() {
-        return false;
-    }
-    let said = |bytes: &[u8]| {
-        let text = String::from_utf8_lossy(bytes);
-        text.contains("invalid parameter")
-            || text.contains("unknown module")
-            || text.contains("unknown parameter")
-    };
-    said(&output.stderr) || said(&output.stdout)
-}
-
-/// How one Z3 run ended.
-enum Z3Run {
-    Finished(std::process::Output),
-    /// The wall-clock budget ran out. `stdout` holds what Z3 had printed
-    /// by then: in a batch, the verdicts of the checks it finished.
-    TimedOut {
-        stdout: Vec<u8>,
-    },
+/// One Z3 run.
+struct Z3Run {
+    /// What Z3 printed: a verdict for each check it finished.
+    stdout: String,
+    /// How long each line of `stdout` took, in milliseconds.
+    took: Vec<u64>,
+    /// How long the run went on after the last line.
+    waited: u64,
+    stderr: String,
+    /// `None` when a check took longer than it may, which ended the run.
+    status: Option<std::process::ExitStatus>,
 }
 
 impl Z3Run {
-    fn finished(self) -> Option<std::process::Output> {
-        match self {
-            Self::Finished(output) => Some(output),
-            Self::TimedOut { .. } => None,
+    fn failed(&self) -> bool {
+        self.status.is_some_and(|status| !status.success())
+    }
+
+    /// Older Z3 builds (Ubuntu 24.04 ships 4.8.12) have no `lp` parameter
+    /// module and exit before reading the script when given `lp.dio=false`.
+    fn refused_a_parameter(&self) -> bool {
+        let said = |text: &str| {
+            text.contains("invalid parameter")
+                || text.contains("unknown module")
+                || text.contains("unknown parameter")
+        };
+        self.failed() && (said(&self.stderr) || said(&self.stdout))
+    }
+}
+
+/// What a solver has printed so far, and when it last printed a line.
+struct Heard {
+    stdout: Vec<u8>,
+    took: Vec<u64>,
+    at: Instant,
+    /// How long the solver had been working by then.
+    worked: Option<Duration>,
+}
+
+impl Heard {
+    fn add(&mut self, bytes: &[u8], worked: Option<Duration>) {
+        self.stdout.extend_from_slice(bytes);
+        let lines = bytes.iter().filter(|byte| **byte == b'\n').count();
+        if lines > 0 {
+            // Lines that come together took the time of the first of them.
+            self.took.push(elapsed_ms(self.at));
+            self.took.resize(self.took.len() + lines - 1, 0);
+            (self.at, self.worked) = (Instant::now(), worked);
         }
     }
 }
 
-/// Reads a pipe to its end into `buf` a piece at a time, so that whatever
-/// has arrived is in `buf` even if this is cut short.
-async fn read_pipe(pipe: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> std::io::Result<()> {
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How long a process has been running on a processor, where the system tells.
+fn time_worked(pid: Option<u32>) -> Option<Duration> {
+    let counted = std::fs::read_to_string(format!("/proc/{}/schedstat", pid?)).ok()?;
+    let nanos = counted.split(' ').next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
+/// Returns once the solver has worked on one check for `limit`.
+///
+/// On a busy machine, and beside other solvers, a process waits for a
+/// processor for much of the time that passes. That time is not held against
+/// the check, up to four times the limit: the same script then gets the same
+/// verdicts whatever else the machine is doing.
+async fn overdue(pid: Option<u32>, limit: Duration, heard: &Mutex<Heard>) {
+    let patience = limit * 4;
+    loop {
+        let (at, before) = {
+            let heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+            (heard.at, heard.worked)
+        };
+        let passed = at.elapsed();
+        let worked = match (before, time_worked(pid)) {
+            (Some(before), Some(now)) => now.saturating_sub(before),
+            _ => passed,
+        };
+        if worked >= limit || passed >= patience {
+            return;
+        }
+        let wait = (limit - worked).min(patience - passed);
+        tokio::time::sleep(wait.max(Duration::from_millis(1))).await;
+    }
+}
+
+/// Reads a pipe to its end, handing on each piece as it arrives.
+async fn read_pipe(
+    pipe: &mut (impl AsyncRead + Unpin),
+    mut take: impl FnMut(&[u8]),
+) -> std::io::Result<()> {
     let mut chunk = [0u8; 8192];
     loop {
         let n = pipe.read(&mut chunk).await?;
         if n == 0 {
             return Ok(());
         }
-        buf.extend_from_slice(&chunk[..n]);
+        take(&chunk[..n]);
     }
 }
 
@@ -286,9 +343,9 @@ impl Z3VerifierService {
         })
     }
 
-    /// Runs one script through Z3, until it exits or the wall-clock budget
-    /// runs out. A Z3 too old to know `lp.dio` is run again without it, once,
-    /// and that is remembered for the rest of the session.
+    /// Runs one script through Z3, until it exits or has worked on one check
+    /// for `timeout_ms`. A Z3 too old to know `lp.dio` is run again without
+    /// it, once, and that is remembered for the rest of the session.
     async fn run_z3(
         &self,
         z3: &Path,
@@ -325,42 +382,54 @@ impl Z3VerifierService {
                 .stderr
                 .take()
                 .ok_or_else(|| error("no Z3 stderr".into()))?;
-            let mut stdout = Vec::new();
+            let pid = child.id();
+            let heard = Mutex::new(Heard {
+                stdout: Vec::new(),
+                took: Vec::new(),
+                at: Instant::now(),
+                worked: Some(Duration::ZERO),
+            });
             let mut stderr = Vec::new();
             // Drain the pipes while writing so large inputs cannot deadlock. A
             // Z3 that exits early closes its stdin; that is not the error to report.
             // The output is kept outside this future, so what Z3 printed
-            // before the budget ran out survives it.
+            // before a check ran out of time survives it.
             let solve = async {
                 let send = async {
                     let _ = stdin.write_all(script.as_bytes()).await;
                     drop(stdin);
                 };
+                let hear = |bytes: &[u8]| {
+                    let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+                    heard.add(bytes, time_worked(pid));
+                };
                 let (_, out, err, status) = tokio::join!(
                     send,
-                    read_pipe(&mut stdout_pipe, &mut stdout),
-                    read_pipe(&mut stderr_pipe, &mut stderr),
+                    read_pipe(&mut stdout_pipe, hear),
+                    read_pipe(&mut stderr_pipe, |bytes| stderr.extend_from_slice(bytes)),
                     child.wait()
                 );
                 out?;
                 err?;
                 status
             };
-            let Ok(result) = tokio::time::timeout(Duration::from_millis(timeout_ms), solve).await
-            else {
-                return Ok(Z3Run::TimedOut { stdout });
+            let ended = tokio::select! {
+                ended = solve => Some(ended.map_err(|e| error(format!("Z3 I/O error: {e}")))?),
+                () = overdue(pid, Duration::from_millis(timeout_ms), &heard) => None,
             };
-            let status = result.map_err(|e| error(format!("Z3 I/O error: {e}")))?;
-            let output = std::process::Output {
-                status,
-                stdout,
-                stderr,
+            let heard = heard.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let run = Z3Run {
+                stdout: String::from_utf8_lossy(&heard.stdout).into_owned(),
+                took: heard.took,
+                waited: elapsed_ms(heard.at),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                status: ended,
             };
-            if !omit_lp_dio && refused_a_parameter(&output) {
+            if !omit_lp_dio && run.refused_a_parameter() {
                 self.omit_lp_dio.store(true, Ordering::Relaxed);
                 continue;
             }
-            return Ok(Z3Run::Finished(output));
+            return Ok(run);
         }
     }
 
@@ -443,32 +512,27 @@ impl Z3VerifierService {
         } else {
             format!("{smt2}\n(get-model)\n")
         };
-        let output = self
-            .run_z3(z3, &script, rlimit, timeout_ms)
-            .await?
-            .finished()
-            .ok_or_else(|| NitpickProtoError::OracleExecFailed {
+        let run = self.run_z3(z3, &script, rlimit, timeout_ms).await?;
+        if run.status.is_none() {
+            return Err(NitpickProtoError::OracleExecFailed {
                 detail: format!("z3 timed out after {timeout_ms}ms"),
-            })?;
+            });
+        }
 
-        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let wall_ms = elapsed_ms(started);
+        let stdout = &run.stdout;
         let first_verdict = stdout.lines().next().unwrap_or("").trim();
         // A failed solver run with no verdict is an error, not an
         // `Unencoded` result. (A run that *did* print a verdict can still
         // exit nonzero: the appended `(get-model)` errors after `unsat`.)
-        if !output.status.success() && !matches!(first_verdict, "sat" | "unsat" | "unknown") {
+        if run.failed() && !matches!(first_verdict, "sat" | "unsat" | "unknown") {
             return Err(NitpickProtoError::OracleExecFailed {
-                detail: format!(
-                    "Z3 failed: {}{}",
-                    String::from_utf8_lossy(&output.stderr),
-                    stdout
-                ),
+                detail: format!("Z3 failed: {}{stdout}", run.stderr),
             });
         }
         let (state, state_str, model) = match first_verdict {
             "unsat" => (ProofState::Discharged, "discharged", None),
-            "sat" => (ProofState::Open, "open", Some(parse_simple_model(&stdout))),
+            "sat" => (ProofState::Open, "open", Some(parse_simple_model(stdout))),
             "unknown" => (ProofState::Budget, "budget", None),
             _ => (ProofState::Unencoded, "unencoded", None),
         };

@@ -4,9 +4,10 @@
 //! push/check/pop block for each obligation. The scripts do not depend on
 //! each other, so several run side by side.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
 use nitpick_proto::domain::{
     ProofScript, ProofScripts, ProofState, ProofStatusResponse, SmtRowRecord,
@@ -37,12 +38,29 @@ impl RowUpdate {
     }
 }
 
-/// How hard to try: the setting's budget per check and per script.
+/// How hard to try: the setting's budget for each check, in Z3's own steps
+/// and in time.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Effort {
     pub(crate) tier: u8,
     pub(crate) rlimit: u64,
     pub(crate) timeout_ms: u64,
+}
+
+/// How many checks of one script may run out of time before the rest are left
+/// too. A solver that gets nowhere with a function would otherwise be started
+/// again for each of its checks.
+const MAX_OVERDUE: usize = 10;
+
+/// How much work one solver takes on when several look for the models of a
+/// script's open checks, in milliseconds.
+const SHARE_MS: u64 = 1_000;
+
+/// The answer to one check, and how long it took if it was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Verdict {
+    state: ProofState,
+    ms: Option<u64>,
 }
 
 type News = (usize, RowUpdate);
@@ -92,6 +110,9 @@ impl Z3VerifierService {
                 by_file.entry(&row.file_index).or_default().push(i);
             }
         }
+        // The function with the most checks takes longest, so it goes first.
+        let mut by_file: Vec<_> = by_file.into_iter().collect();
+        by_file.sort_by_key(|(_, indices)| Reverse(indices.len()));
         let mut running = JoinSet::new();
         let (sender, mut inbox) = unbounded_channel();
         for (file, mut indices) in by_file {
@@ -198,91 +219,145 @@ impl Z3VerifierService {
             };
             return Ok(states.into_iter().enumerate().map(update).collect());
         }
-        let started = Instant::now();
-        let (mut states, mut complete) = self.verdicts(&script.text, count, effort).await?;
-        let wall_ms = elapsed_ms(started);
-        let cut_off = !complete;
+        let (mut verdicts, mut complete) = self.verdicts(&script.text, count, effort).await?;
 
         // A check that the budget did not settle may have a second form, over
         // the reals, that is easier. It can only show that a check holds.
         if let Some(twin) = &script.twin {
             let unsettled = |row: &u32| {
                 let at = numbers.iter().position(|n| n == row)?;
-                (states[at] == ProofState::Budget).then_some(at)
+                (verdicts[at].state == ProofState::Budget).then_some(at)
             };
             let places: Vec<_> = twin.rows.iter().map(unsettled).collect();
             if places.iter().any(Option::is_some) {
                 let (second, finished) = self.verdicts(&twin.text, twin.rows.len(), effort).await?;
                 complete &= finished;
-                for (place, state) in places.into_iter().zip(second) {
-                    if let (Some(at), ProofState::Discharged) = (place, state) {
-                        states[at] = state;
+                for (place, second) in places.into_iter().zip(second) {
+                    if let (Some(at), ProofState::Discharged) = (place, second.state) {
+                        verdicts[at].state = second.state;
+                        verdicts[at].ms = verdicts[at].ms.max(second.ms);
                     }
                 }
             }
         }
 
-        let open: BTreeSet<usize> = (0..count)
-            .filter(|&i| states[i] == ProofState::Open)
-            .collect();
-        let mut models = BTreeMap::new();
-        if !open.is_empty() {
-            let ask = model_script(&script.text, &open);
-            // The verdicts stand without a counterexample, so a solver that
-            // fails here only leaves the examples out.
-            match self.solve(&ask, effort).await {
-                Ok(Z3Run::Finished(output)) => {
-                    models = parse_models(&String::from_utf8_lossy(&output.stdout), &open);
-                }
-                Ok(Z3Run::TimedOut { stdout }) => {
-                    models = parse_models(&String::from_utf8_lossy(&stdout), &open);
-                    complete = false;
-                }
-                Err(_) => complete = false,
-            }
-        }
+        let (mut models, finished) = self.models(&script.text, &verdicts, effort).await;
+        complete &= finished;
         // The same script with the same budget gives the same answer again,
-        // "unknown" included. Only the clock makes a run unrepeatable.
+        // "unknown" included. Only the time makes a run unrepeatable.
         if complete {
-            let text: String = states.iter().map(|s| verdict_line(*s)).collect();
+            let text: String = verdicts.iter().map(|v| verdict_line(v.state)).collect();
             let models = serde_json::to_string(&models).unwrap_or_default();
             self.remember(&key, &text, &models);
         }
-        let per_check = (wall_ms / count.max(1) as u64).max(u64::from(wall_ms > 0));
-        let update = |(i, state)| RowUpdate {
-            state,
-            // A check the clock cut off took the whole run's time.
-            wall_ms: Some(if cut_off && state == ProofState::Budget {
-                wall_ms
-            } else {
-                per_check
-            }),
+        let update = |(i, verdict): (usize, Verdict)| RowUpdate {
+            state: verdict.state,
+            // 0 stands for an answer from the cache.
+            wall_ms: verdict.ms.map(|ms| ms.max(1)),
             counterexample: models.remove(&i),
         };
-        Ok(states.into_iter().enumerate().map(update).collect())
+        Ok(verdicts.into_iter().enumerate().map(update).collect())
     }
 
-    /// One verdict per check, and whether Z3 got through all of them. When
-    /// the time runs out, the checks it had answered keep their verdicts and
-    /// the rest are `Budget`.
+    /// One verdict per check, and whether each is Z3's own. A check that takes
+    /// longer than it may is `Budget`, and the ones behind it are asked again
+    /// in a new run, so that each has the time to itself.
     async fn verdicts(
         &self,
         script: &str,
         count: usize,
         effort: Effort,
-    ) -> ProtoResult<(Vec<ProofState>, bool)> {
-        match self.solve(script, effort).await? {
-            Z3Run::Finished(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(error(format!("Z3 failed: {stderr}{stdout}")));
-                }
-                Ok((parse_batch(&stdout, count)?, true))
+    ) -> ProtoResult<(Vec<Verdict>, bool)> {
+        let mut verdicts: Vec<Verdict> = Vec::with_capacity(count);
+        let mut late = 0;
+        while verdicts.len() < count && late < MAX_OVERDUE {
+            let done = verdicts.len();
+            let rest = match done {
+                0 => Cow::Borrowed(script),
+                _ => Cow::Owned(only(script, |check| check >= done, "")),
+            };
+            let run = self.solve(&rest, effort).await?;
+            if run.failed() {
+                return Err(error(format!("Z3 failed: {}{}", run.stderr, run.stdout)));
             }
-            Z3Run::TimedOut { stdout } => {
-                let stdout = String::from_utf8_lossy(&stdout);
-                Ok((parse_partial_batch(&stdout, count), false))
+            let states = match run.status {
+                Some(_) => parse_batch(&run.stdout, count - done)?,
+                None => parse_partial_batch(&run.stdout, count - done),
+            };
+            let took = run.took.iter().copied().chain(std::iter::repeat(0));
+            let answered = states.into_iter().zip(took);
+            verdicts.extend(answered.map(|(state, ms)| Verdict {
+                state,
+                ms: Some(ms),
+            }));
+            if run.status.is_none() {
+                late += 1;
+                if verdicts.len() < count {
+                    verdicts.push(Verdict {
+                        state: ProofState::Budget,
+                        ms: Some(run.waited),
+                    });
+                }
+            }
+        }
+        let left = Verdict {
+            state: ProofState::Budget,
+            ms: None,
+        };
+        verdicts.resize(count, left);
+        Ok((verdicts, late == 0))
+    }
+
+    /// A model for each open check, as far as there is one, and whether Z3
+    /// got through all of them. The compiler's script asks for none, and
+    /// printing them there would change how the later checks turn out. So
+    /// each open check is solved once more, which can take as long as the
+    /// first time: solvers that nobody else waits for take a share of it.
+    async fn models(
+        &self,
+        script: &str,
+        verdicts: &[Verdict],
+        effort: Effort,
+    ) -> (BTreeMap<usize, Model>, bool) {
+        let mut shares = shares(verdicts);
+        let (mut models, mut complete) = (BTreeMap::new(), true);
+        let mut asking = JoinSet::new();
+        // The caller's own turn in the pool is free to begin with.
+        let mut own_turn = true;
+        loop {
+            while !shares.is_empty() {
+                let borrowed = if own_turn {
+                    None
+                } else if let Ok(turn) = Arc::clone(&self.solvers).try_acquire_owned() {
+                    Some(turn)
+                } else {
+                    break;
+                };
+                own_turn = false;
+                let share = shares.pop_front().unwrap_or_default();
+                let ask = only(script, |check| share.contains(&check), "(get-model)\n");
+                let service = self.clone();
+                asking.spawn(async move {
+                    let run = service.solve(&ask, effort).await;
+                    (share, run, borrowed)
+                });
+            }
+            let Some(ended) = asking.join_next().await else {
+                return (models, complete);
+            };
+            let Ok((share, run, borrowed)) = ended else {
+                (own_turn, complete) = (true, false);
+                continue;
+            };
+            own_turn |= borrowed.is_none();
+            // The verdicts stand without a counterexample, so a solver that
+            // fails here only leaves the examples out.
+            match run {
+                Ok(run) => {
+                    models.extend(parse_models(&run.stdout, &share));
+                    complete &= run.status.is_some();
+                }
+                Err(_) => complete = false,
             }
         }
     }
@@ -321,10 +396,6 @@ pub(crate) fn solver_slots() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(slots))
 }
 
-fn elapsed_ms(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
 fn verdict_line(state: ProofState) -> &'static str {
     match state {
         ProofState::Discharged => "unsat\n",
@@ -349,39 +420,59 @@ fn parse_batch(output: &str, count: usize) -> ProtoResult<Vec<ProofState>> {
         .ok_or_else(|| error(format!("Z3 verdicts do not match {count} compiler checks")))
 }
 
-/// The verdicts a batch printed before its time ran out, one per line in
-/// check order, with every check it did not reach marked Budget. Output that
-/// is not one verdict per line cannot be matched to the checks, and then
-/// every check is Budget.
+/// The open checks in shares of about the same work, going by how long each
+/// took to settle.
+fn shares(verdicts: &[Verdict]) -> VecDeque<BTreeSet<usize>> {
+    let mut shares = VecDeque::new();
+    let mut room = 0;
+    for (check, verdict) in verdicts.iter().enumerate() {
+        if verdict.state != ProofState::Open {
+            continue;
+        }
+        let ms = verdict.ms.unwrap_or(0);
+        if shares.is_empty() || ms > room {
+            shares.push_back(BTreeSet::new());
+            room = SHARE_MS;
+        }
+        room = room.saturating_sub(ms);
+        if let Some(share) = shares.back_mut() {
+            share.insert(check);
+        }
+    }
+    shares
+}
+
+/// The verdicts a run printed before a check ran out of time, one per line in
+/// check order. Output that is not one verdict per line cannot be matched to
+/// the checks, and then there are none.
 fn parse_partial_batch(output: &str, count: usize) -> Vec<ProofState> {
     // A last line without its newline may still have been in progress.
     let whole = output.rfind('\n').map_or("", |end| &output[..=end]);
     let read: Option<Vec<_>> = whole.lines().map(verdict).collect();
-    let mut states = read.filter(|s| s.len() <= count).unwrap_or_default();
-    states.resize(count, ProofState::Budget);
-    states
+    read.filter(|s| s.len() <= count).unwrap_or_default()
 }
 
-/// The script with a question for the model after each check in `open`, and
-/// without the blocks of the other checks.
-fn model_script(script: &str, open: &BTreeSet<usize>) -> String {
+/// The script without the blocks of the checks that are not `wanted`, and
+/// with `question` after each check that is.
+fn only(script: &str, wanted: impl Fn(usize) -> bool, question: &str) -> String {
     let mut out = String::with_capacity(script.len() / 2);
     let mut depth = 0usize;
     let mut block = 0;
-    let mut wanted = false;
+    let mut keep = false;
     let mut check = 0;
     for line in script.split_inclusive('\n') {
         let command = line.trim();
         if command.starts_with("(push") {
             if depth == 0 {
-                (block, wanted) = (out.len(), false);
+                (block, keep) = (out.len(), false);
             }
             depth += 1;
         }
         if command == "(check-sat)" {
-            if open.contains(&check) {
-                out.push_str("(check-sat)\n(get-model)\n");
-                wanted = true;
+            if wanted(check) {
+                out.push_str("(check-sat)\n");
+                out.push_str(question);
+                keep = true;
             }
             check += 1;
             continue;
@@ -389,7 +480,7 @@ fn model_script(script: &str, open: &BTreeSet<usize>) -> String {
         out.push_str(line);
         if command.starts_with("(pop") {
             depth = depth.saturating_sub(1);
-            if depth == 0 && !wanted {
+            if depth == 0 && !keep {
                 out.truncate(block);
             }
         }
@@ -397,8 +488,8 @@ fn model_script(script: &str, open: &BTreeSet<usize>) -> String {
     out
 }
 
-/// Reads the answers to `model_script`: for each open check a verdict and
-/// then its model, or an error where there is none.
+/// Reads the answers for the open checks: for each a verdict and then its
+/// model, or an error where there is none.
 fn parse_models(output: &str, open: &BTreeSet<usize>) -> BTreeMap<usize, Model> {
     let bytes = output.as_bytes();
     let mut models = BTreeMap::new();
@@ -475,7 +566,7 @@ mod tests {
     fn a_model_is_asked_for_only_where_a_check_is_open() {
         let script = "(declare-const x Int)\n(push)\n(assert (= x 1))\n(check-sat)\n(pop)\n(push)\n(push)\n(assert (= x 2))\n(check-sat)\n(pop)\n(check-sat)\n(pop)\n(assert (> x 0))\n(check-sat)\n(push)\n(check-sat)\n(pop)\n";
         assert_eq!(
-            model_script(script, &BTreeSet::from([2, 4])),
+            only(script, |check| [2, 4].contains(&check), "(get-model)\n"),
             "(declare-const x Int)\n(push)\n(push)\n(assert (= x 2))\n(pop)\n(check-sat)\n(get-model)\n(pop)\n(assert (> x 0))\n(push)\n(check-sat)\n(get-model)\n(pop)\n"
         );
         // An answer may be missing, refused, or cut short.
@@ -497,34 +588,137 @@ mod tests {
         Ok(service)
     }
 
+    /// Answers every check at once with what `; say` told it last, but for one
+    /// behind `; think N` it waits N seconds first, and one behind `; compute`
+    /// keeps it busy for good. It notes in `runs` how many run at each start.
+    #[cfg(unix)]
+    const READS_THE_SCRIPT: &str = "d=\"${0%/*}\"; mkdir -p \"$d/busy\"; : > \"$d/busy/$$\"
+ls \"$d/busy\" | wc -l >> \"$d/runs\"; v=unsat
+while read -r a b c; do case \"$b\" in
+say) v=$c;; think) sleep \"$c\";; compute) while :; do :; done;; *) case \"$a\" in
+'(check-sat)') echo \"$v\";; '(get-model)') echo '((define-fun x () Int 7))';; esac;; esac; done
+rm \"$d/busy/$$\"";
+
+    #[cfg(unix)]
+    fn runs(dir: &std::path::Path) -> std::io::Result<usize> {
+        std::fs::read_to_string(dir.join("runs")).map(|ran| ran.lines().count())
+    }
+
+    /// The checks of a function used to share one time limit, so that a few
+    /// long ones took it from all behind them.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_script_cut_off_by_the_clock_keeps_its_verdicts_and_is_asked_again() -> TestResult {
+    async fn a_check_that_takes_too_long_costs_no_other_its_verdict() -> TestResult {
+        use ProofState::{Budget, Discharged};
         let dir = tempfile::tempdir()?;
-        let service = stand_in(
-            dir.path(),
-            "cat >/dev/null; echo run >> \"${0%/*}/runs\"; echo unsat; echo unsat; exec sleep 30",
-        )?;
-        let text = script("(check-sat)\n(check-sat)\n(check-sat)\n");
+        let service = stand_in(dir.path(), READS_THE_SCRIPT)?;
+        let quick = "(push)\n(check-sat)\n(pop)\n";
+        let slow = "(push)\n; compute\n(check-sat)\n(pop)\n";
+        let text = script(&[quick, quick, slow, quick, slow, quick].concat());
         let effort = Effort {
-            timeout_ms: 300,
+            timeout_ms: 100,
             ..QUICK
         };
-        for runs in 1..=2 {
-            let settled = service.settle(&text, &[1, 2, 3], effort).await?;
+        for asked in 1..=2 {
+            let settled = service.settle(&text, &[1, 2, 3, 4, 5, 6], effort).await?;
             let states: Vec<_> = settled.iter().map(|u| u.state).collect();
-            assert_eq!(
-                states,
-                [
-                    ProofState::Discharged,
-                    ProofState::Discharged,
-                    ProofState::Budget
-                ]
-            );
-            assert!(settled[2].wall_ms >= Some(300));
-            let ran = std::fs::read_to_string(dir.path().join("runs"))?;
-            assert_eq!(ran.lines().count(), runs, "never answered from the cache");
+            let expected = [
+                Discharged, Discharged, Budget, Discharged, Budget, Discharged,
+            ];
+            assert_eq!(states, expected);
+            assert!(settled[2].wall_ms >= Some(100), "{settled:?}");
+            assert_eq!(runs(dir.path())?, 3 * asked, "nothing from the cache");
         }
+        Ok(())
+    }
+
+    /// Looking for the counterexamples takes as long as finding that there
+    /// are some, which one solver used to do alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn free_solvers_help_to_find_the_counterexamples() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut service = stand_in(dir.path(), READS_THE_SCRIPT)?;
+        let long = "(push)\n; say sat\n; think 0.51\n(check-sat)\n(pop)\n";
+        let holds = "(push)\n; say unsat\n(check-sat)\n(pop)\n";
+        let quick = "(push)\n; say sat\n(check-sat)\n(pop)\n";
+        let text = script(&[long, holds, long, quick, long].concat());
+        // One free beside the turn that the script itself has.
+        service.solvers = Arc::new(tokio::sync::Semaphore::new(1));
+        let settled = service.settle(&text, &[1, 2, 3, 4, 5], QUICK).await?;
+        for (at, update) in settled.iter().enumerate() {
+            let model = update.counterexample.as_ref();
+            let x = model.and_then(|m| m.get("x")).map(String::as_str);
+            assert_eq!(x, (at != 1).then_some("7"), "{at}");
+        }
+        // The verdicts, and three shares of which two were asked together.
+        let runs = std::fs::read_to_string(dir.path().join("runs"))?;
+        let mut beside: Vec<_> = runs.split_whitespace().collect();
+        assert_eq!(beside.len(), 4, "{runs}");
+        beside.sort_unstable();
+        assert_eq!(beside.last(), Some(&"2"), "{runs}");
+        assert_eq!(service.solvers.available_permits(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn open_checks_are_shared_out_by_how_long_they_took() {
+        let verdict = |state, ms| Verdict { state, ms };
+        let verdicts = [
+            verdict(ProofState::Open, Some(0)),
+            verdict(ProofState::Discharged, Some(9_000)),
+            verdict(ProofState::Open, Some(600)),
+            verdict(ProofState::Open, Some(400)),
+            verdict(ProofState::Open, Some(1)),
+            verdict(ProofState::Open, Some(2_500)),
+            verdict(ProofState::Budget, None),
+            verdict(ProofState::Open, Some(3)),
+        ];
+        let parts: Vec<Vec<usize>> = shares(&verdicts)
+            .into_iter()
+            .map(|share| share.into_iter().collect())
+            .collect();
+        assert_eq!(parts, [vec![0, 2, 3], vec![4], vec![5], vec![7]]);
+        assert!(shares(&verdicts[1..2]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_solver_that_gets_nowhere_is_not_started_for_every_check() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let service = stand_in(dir.path(), READS_THE_SCRIPT)?;
+        let text = script(&"(push)\n; compute\n(check-sat)\n(pop)\n".repeat(40));
+        let effort = Effort {
+            timeout_ms: 30,
+            ..QUICK
+        };
+        let numbers: Vec<u32> = (1..=40).collect();
+        let settled = service.settle(&text, &numbers, effort).await?;
+        assert_eq!(settled.len(), 40);
+        assert!(settled.iter().all(|u| u.state == ProofState::Budget));
+        assert_eq!(settled[39].wall_ms, None, "it was never asked");
+        assert_eq!(runs(dir.path())?, MAX_OVERDUE);
+        Ok(())
+    }
+
+    /// On a busy machine a solver waits for its turn for much of the time
+    /// that passes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn waiting_is_not_held_against_a_check_for_a_while() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let service = stand_in(dir.path(), READS_THE_SCRIPT)?;
+        let effort = Effort {
+            timeout_ms: 400,
+            ..QUICK
+        };
+        let waits = script("; think 0.8\n(check-sat)\n");
+        let settled = service.settle(&waits, &[1], effort).await?;
+        assert_eq!(settled[0].state, ProofState::Discharged);
+        assert!(settled[0].wall_ms >= Some(800), "{settled:?}");
+        let hangs = script("; think 5\n(check-sat)\n");
+        let settled = service.settle(&hangs, &[1], effort).await?;
+        assert_eq!(settled[0].state, ProofState::Budget);
         Ok(())
     }
 
