@@ -17,7 +17,7 @@ Who did the work:
 ## Names
 
 - **Every name is followed to its declaration**, through scopes and shadowing, `use` in all its forms, `mod:name;` files, inline modules, generics, traits and `impl` blocks, and members by the type of the value. Before, names were matched by their spelling, so two things with the same name were mixed up. A name that cannot be followed is reported as such and never guessed at.
-- **Rename** changes a name in the whole project, or nothing: it is refused, with the reason, when the new name already means something else in one of the places.
+- **Rename** changes a name in the whole project, or nothing. The change is tried out first, and refused with the reason when a name would then mean something else, when the compiler does not take two such names beside each other, or when a file that has to change is not the project's own. Text you type while the rename is worked out is not passed over: it changes nothing then and asks you to try again.
 - **Completion** offers what fits the place: members after a dot, the remaining fields of a struct literal, the variants or errors of a `pick`, labels, import paths, and otherwise the names in reach. A name of another file brings its `use` line with it.
 - **The signature of the function being called** is shown between its parentheses, with the current parameter marked. A hover says where a name is declared and shows the comment above it.
 - **All open folders are served**, also ones added while the language server runs. Only the first one counted before. The outline has fields, variants and methods below their type.
@@ -86,6 +86,7 @@ Who did the work:
 ## VS Code and Neovim
 
 - **The inspection commands show what the server says.** They read fields it never sends, so a program with nine reachable errors had "Reachable errors (0)", and borrows and rules came out empty.
+- A rename or a quick fix says which version of each text it is for, so an editor does not apply it to a text that you have typed in since.
 - VS Code: a corrected `nitpick.serverPath` is taken up at once.
 - Neovim: options given to `setup()` through lazy.nvim count. They were dropped, because the plugin had started a server with the defaults before. It also sets comments and indentation, and colours files without the server once the Tree-sitter parser is built.
 

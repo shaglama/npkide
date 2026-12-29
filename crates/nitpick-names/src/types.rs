@@ -104,9 +104,24 @@ pub(crate) fn matching_angle(tokens: &[TokenAt<'_>], open: usize, limit: usize) 
     None
 }
 
+/// How many types one type may have inside each other. The compiler refuses
+/// more than 64 lists of type arguments in each other.
+const MAX_DEPTH: usize = 100;
+
 /// Reads the type at `from`. Returns it with the index of the first token
 /// after it, or `None` when what stands there is not a type.
 pub(crate) fn type_at(tokens: &[TokenAt<'_>], from: usize, limit: usize) -> Option<(Type, usize)> {
+    type_within(tokens, from, limit, MAX_DEPTH)
+}
+
+/// [`type_at`] with at most `depth` types inside each other.
+fn type_within(
+    tokens: &[TokenAt<'_>],
+    from: usize,
+    limit: usize,
+    depth: usize,
+) -> Option<(Type, usize)> {
+    let mut depth = depth.checked_sub(1)?;
     let mut at = from;
     let get = |i: usize| (i < limit).then(|| tokens.get(i)).flatten();
     loop {
@@ -131,7 +146,7 @@ pub(crate) fn type_at(tokens: &[TokenAt<'_>], from: usize, limit: usize) -> Opti
     let first = get(at)?;
     let mut ty = match (first.kind, first.text) {
         (SyntaxKind::Keyword, "func") => {
-            let (result, after) = type_at(tokens, at + 1, limit)?;
+            let (result, after) = type_within(tokens, at + 1, limit, depth)?;
             if get(after)?.kind != SyntaxKind::LParen {
                 return None;
             }
@@ -145,7 +160,7 @@ pub(crate) fn type_at(tokens: &[TokenAt<'_>], from: usize, limit: usize) -> Opti
         }
         // `(dyn Speaks)[2]`
         (SyntaxKind::LParen, _) => {
-            let (inner, after) = type_at(tokens, at + 1, limit)?;
+            let (inner, after) = type_within(tokens, at + 1, limit, depth)?;
             if get(after)?.kind != SyntaxKind::RParen {
                 return None;
             }
@@ -153,9 +168,9 @@ pub(crate) fn type_at(tokens: &[TokenAt<'_>], from: usize, limit: usize) -> Opti
             inner
         }
         (SyntaxKind::Keyword, "dyn") => {
-            let (trait_named, mut after) = type_at(tokens, at + 1, limit)?;
+            let (trait_named, mut after) = type_within(tokens, at + 1, limit, depth)?;
             while get(after).is_some_and(|t| t.kind == SyntaxKind::Amp) {
-                after = type_at(tokens, after + 1, limit)?.1;
+                after = type_within(tokens, after + 1, limit, depth)?.1;
             }
             at = after;
             trait_named
@@ -168,12 +183,12 @@ pub(crate) fn type_at(tokens: &[TokenAt<'_>], from: usize, limit: usize) -> Opti
                 token += 2;
             }
             at = token + 1;
-            named(tokens, token, &mut at, limit)?
+            named(tokens, token, &mut at, limit, depth)?
         }
         (SyntaxKind::Keyword, word) if is_type_word(word) => {
             let token = at;
             at += 1;
-            named(tokens, token, &mut at, limit)?
+            named(tokens, token, &mut at, limit, depth)?
         }
         _ => return None,
     };
@@ -183,27 +198,38 @@ pub(crate) fn type_at(tokens: &[TokenAt<'_>], from: usize, limit: usize) -> Opti
             SyntaxKind::LBracket => (Type::Array(Box::new(ty)), matching(tokens, at, limit)? + 1),
             _ => break,
         };
+        depth = depth.checked_sub(1)?;
     }
     Some((ty, at))
 }
 
 /// The types in the `<…>` or `(…)` between `open` and `close`.
 pub(crate) fn types_between(tokens: &[TokenAt<'_>], open: usize, close: usize) -> Vec<Type> {
+    types_within(tokens, open, close, MAX_DEPTH)
+}
+
+fn types_within(tokens: &[TokenAt<'_>], open: usize, close: usize, depth: usize) -> Vec<Type> {
     let mut types = Vec::new();
     let mut from = open + 1;
     while from < close {
         let end = next_comma(tokens, from, close);
-        types.push(type_at(tokens, from, end).map_or(Type::Other, |(ty, _)| ty));
+        types.push(type_within(tokens, from, end, depth).map_or(Type::Other, |(ty, _)| ty));
         from = end + 1;
     }
     types
 }
 
-fn named(tokens: &[TokenAt<'_>], token: usize, at: &mut usize, limit: usize) -> Option<Type> {
+fn named(
+    tokens: &[TokenAt<'_>],
+    token: usize,
+    at: &mut usize,
+    limit: usize,
+    depth: usize,
+) -> Option<Type> {
     let mut args = Vec::new();
     if *at < limit && tokens[*at].kind == SyntaxKind::LAngle {
         let close = matching_angle(tokens, *at, limit)?;
-        args = types_between(tokens, *at, close);
+        args = types_within(tokens, *at, close, depth);
         *at = close + 1;
     }
     Some(Type::Named {
@@ -306,6 +332,31 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    /// A type that no one writes by hand must not exhaust the stack, neither
+    /// while it is read nor when it is thrown away.
+    #[test]
+    fn a_type_can_be_nested_as_deeply_as_it_likes() {
+        const DEEP: usize = 50_000;
+        for (before, inner, after) in [
+            ("Box<", "int32", ">"),
+            ("(", "int32", ")"),
+            ("func ", "int32", "()"),
+            ("dyn ", "Shape", ""),
+            ("", "int32", "->"),
+            ("", "int32", "[]"),
+            ("Box<(func ", "int32", "())>"),
+        ] {
+            let source = [&before.repeat(DEEP), inner, &after.repeat(DEEP), ":x"].concat();
+            let tokens = tokens(&source);
+            drop(type_at(&tokens, 0, tokens.len()));
+            drop(types_between(&tokens, 0, tokens.len()));
+        }
+        // What people write is far from the limit.
+        let nested = |n: usize| ["Box<".repeat(n), "int32".to_owned(), ">".repeat(n)].concat();
+        let (ty, _) = read(&format!("{}:x", nested(20))).unwrap_or_default();
+        assert_eq!(ty, nested(20));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nitpick_names::{DeclKind, FileNames, Files, Meaning, Place, Project, Target};
+use nitpick_names::{DeclKind, FileNames, Files, Meaning, Place, Project, Reach, Target};
 
 /// Takes out what a test cannot go on without.
 trait Must<T> {
@@ -106,8 +106,8 @@ impl Program {
     /// The program after a rename, or why it was refused.
     fn renamed(&self, name: &str, around: &str, new: &str) -> Result<Vec<String>, String> {
         let path = Path::new("/p").join(name);
-        let places =
-            Project::new(self).rename(&self.paths(), &path, self.offset(name, around), new)?;
+        let reach: Reach = self.paths().into_iter().collect();
+        let places = Project::new(self).rename(&reach, &path, self.offset(name, around), new)?;
         let mut texts: BTreeMap<PathBuf, String> = self
             .0
             .iter()
@@ -558,12 +558,6 @@ fn a_rename_that_would_change_the_program_is_refused() {
         ),
         (
             "shapes.npk",
-            "{ int32:|x; int32:y",
-            "flip",
-            "`flip` is already declared at shapes.npk:12",
-        ),
-        (
-            "shapes.npk",
             "struct:|Secret",
             "Point",
             "`Point` is already declared at shapes.npk:5",
@@ -581,15 +575,17 @@ fn a_rename_that_would_change_the_program_is_refused() {
             "`Error` belongs to the language",
         ),
         (
-            "shapes.npk",
-            "struct:|Secret",
-            "grid",
-            "`grid` already means something else at main.npk:9",
+            "units.npk",
+            "int32:|ONE",
+            "argv",
+            "`argv` is already declared at main.npk:5",
         ),
     ] {
         let refused = p.renamed(file, cursor, new).err().must(cursor);
         assert_eq!(refused, why, "{cursor} as {new}");
     }
+    // What a file keeps to itself can have any name of another file.
+    assert!(p.renamed("shapes.npk", "struct:|Secret", "grid").is_ok());
     // A local or a field may have the name of a built-in function.
     assert!(p.renamed("main.npk", "int32:|a = p", "read").is_ok());
     assert!(p
@@ -623,9 +619,550 @@ fn a_rename_that_would_change_the_program_is_refused() {
     let main = PathBuf::from("/p/main.npk");
     let at = q.offset("main.npk", "|Point:p = ");
     assert_eq!(
-        Project::new(&q).rename(std::slice::from_ref(&main), &main, at, "Dot"),
+        Project::new(&q).rename(&Reach::from_iter([&main]), &main, at, "Dot"),
         Err("`Point` is declared outside the open folders".to_owned())
     );
+}
+
+/// The answer to a rename: the new name was free, or why it was not.
+fn answer(p: &Program, file: &str, cursor: &str, new: &str) -> String {
+    p.renamed(file, cursor, new)
+        .err()
+        .unwrap_or_else(|| "renamed".to_owned())
+}
+
+/// `p.measure()` calls the function `measure` as long as `p` has no method of
+/// that name, so a method and a function can take each other's calls.
+#[test]
+fn a_rename_never_makes_a_call_run_another_function() {
+    let shapes = "\
+mod:shapes;
+pub struct:Point = { int32:x; };
+impl:Point = { pub func:area = int32(Point->:self) never fails { pass self.x; }; };
+pub func:measure = int32(Point->:p) never fails { pass 2i32; };
+pub func:both = int32(Point->:p) never fails { pass p.measure() + p.area(); };
+pub func:apart = int32(int32:n) never fails { pass n; };
+";
+    let main = "\
+mod:main;
+use \"./shapes.npk\".*;
+func:norm = int32(Point->:p) never fails { pass 3i32; };
+func:f = int32(Point->:p) never fails { pass p.norm(); };
+";
+    let side = "\
+mod:side;
+use \"./shapes.npk\".*;
+trait:Edges = { func:perimeter = int32(Self->:self); };
+impl:Point:Edges = { func:perimeter = int32(Point->:self) { pass 4i32; }; };
+func:g = int32(Point->:p) { pass raw p.perimeter(); };
+";
+    let p = program(&[
+        ("main.npk", main),
+        ("shapes.npk", shapes),
+        ("side.npk", side),
+    ]);
+    for (cursor, new, expected) in [
+        // The renamed call would find the method first.
+        (
+            "func:|measure",
+            "area",
+            "`area` is already declared at shapes.npk:3",
+        ),
+        // The method would take the calls of the function.
+        (
+            "func:|area",
+            "measure",
+            "`measure` already means something else at shapes.npk:5",
+        ),
+        // The same from another file, with a function of its own.
+        (
+            "func:|area",
+            "norm",
+            "`norm` already means something else at main.npk:4",
+        ),
+        // A trait in a third file gives the type a method of this name.
+        (
+            "func:|area",
+            "perimeter",
+            "`perimeter` is already declared at side.npk:4",
+        ),
+        ("func:|area", "size", "renamed"),
+        ("func:|measure", "size", "renamed"),
+        // `apart` takes a number, so no point's method is in its way.
+        ("func:|apart", "area", "renamed"),
+    ] {
+        assert_eq!(
+            answer(&p, "shapes.npk", cursor, new),
+            expected,
+            "{cursor} as {new}"
+        );
+    }
+    let files = p.renamed("shapes.npk", "func:|measure", "size");
+    assert!(files.must("a rename")[1].contains("p.size() + p.area()"));
+}
+
+/// The compiler refuses a program in which one name is declared twice, even
+/// where nothing uses it.
+#[test]
+fn a_name_that_is_taken_is_refused_where_nothing_uses_it() {
+    let main = "\
+mod:main;
+use \"./units.npk\".*;
+use \"./more.npk\".*;
+func:own = int32() never fails { pass 1i32; };
+func:f = int32() never fails { pass scale(2i32); };
+macro:put = () { discard(1i32); };
+";
+    let units = "\
+mod:units;
+pub func:scale = int32(int32:n) never fails { pass n; };
+func:kept = int32() never fails { pass 1i32; };
+error:Lost;
+pub macro:shared = () { discard(1i32); };
+";
+    let more = "\
+mod:more;
+pub func:extra = int32() never fails { pass 1i32; };
+func:inner = int32() never fails { pass 1i32; };
+error:Gone;
+pub use \"./deep.npk\".*;
+";
+    let deep = "mod:deep;\npub func:below = int32() never fails { pass 1i32; };\n";
+    let named = "mod:named;\nuse \"./units.npk\".{scale};\nerror:Mine;\nfunc:n = int32() never fails { pass scale(1i32); };\n";
+    let p = program(&[
+        ("deep.npk", deep),
+        ("main.npk", main),
+        ("more.npk", more),
+        ("named.npk", named),
+        ("units.npk", units),
+    ]);
+    for (file, cursor, new, expected) in [
+        // A declaration of a file that imports this one.
+        (
+            "units.npk",
+            "func:|scale",
+            "own",
+            "`own` is already declared at main.npk:4",
+        ),
+        // What another import brings into such a file, also by a detour.
+        (
+            "units.npk",
+            "func:|scale",
+            "extra",
+            "`extra` is already declared at more.npk:2",
+        ),
+        (
+            "units.npk",
+            "func:|scale",
+            "below",
+            "`below` is already declared at deep.npk:2",
+        ),
+        (
+            "deep.npk",
+            "func:|below",
+            "scale",
+            "`scale` is already declared at units.npk:2",
+        ),
+        // The other way round: what this file's own imports bring in.
+        (
+            "main.npk",
+            "func:|own",
+            "extra",
+            "`extra` is already declared at more.npk:2",
+        ),
+        (
+            "named.npk",
+            "error:|Mine",
+            "scale",
+            "`scale` is already declared at units.npk:2",
+        ),
+        // What a file keeps to itself is in nobody's way.
+        ("units.npk", "func:|scale", "inner", "renamed"),
+        ("units.npk", "func:|kept", "own", "renamed"),
+        // Two files may name their errors alike.
+        ("units.npk", "error:|Lost", "Gone", "renamed"),
+        ("named.npk", "error:|Mine", "Lost", "renamed"),
+        // A macro shares the names of its module and passes them on.
+        (
+            "main.npk",
+            "macro:|put",
+            "own",
+            "`own` is already declared at main.npk:4",
+        ),
+        (
+            "main.npk",
+            "macro:|put",
+            "scale",
+            "`scale` is already declared at units.npk:2",
+        ),
+        (
+            "main.npk",
+            "func:|own",
+            "shared",
+            "`shared` is already declared at units.npk:5",
+        ),
+        (
+            "main.npk",
+            "macro:|put",
+            "list_push",
+            "`list_push` belongs to the language",
+        ),
+    ] {
+        assert_eq!(
+            answer(&p, file, cursor, new),
+            expected,
+            "{file}: {cursor} as {new}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_module_has_names_of_its_own() {
+    let main = "\
+mod:main;
+func:outer = int32() never fails { pass 1i32; };
+mod:geo = {
+    use \"./units.npk\".{scale};
+    pub func:size = int32(int32:v) never fails { pass scale(v); };
+    pub func:twice = int32(int32:n) never fails { pass size(n) + size(n); };
+};
+func:f = int32() never fails { pass geo.twice(2i32); };
+";
+    let units = "mod:units;\npub func:scale = int32(int32:n) never fails { pass n; };\n";
+    let p = program(&[("main.npk", main), ("units.npk", units)]);
+    for (cursor, new, expected) in [
+        ("func:|size", "n", "`n` is already declared at main.npk:6"),
+        (
+            "func:|size",
+            "scale",
+            "`scale` is already declared at units.npk:2",
+        ),
+        (
+            "func:|size",
+            "twice",
+            "`twice` is already declared at main.npk:6",
+        ),
+        // The file around it is another module.
+        ("func:|size", "outer", "renamed"),
+        ("func:|size", "main", MAIN_IS_AN_ENTRY),
+        ("mod:|geo", "std", "`std` belongs to the language"),
+        ("mod:|geo", "shapes", "renamed"),
+    ] {
+        assert_eq!(
+            answer(&p, "main.npk", cursor, new),
+            expected,
+            "{cursor} as {new}"
+        );
+    }
+}
+
+const MAIN_IS_AN_ENTRY: &str =
+    "`main` is the function a program starts with, at the top of its first file";
+
+/// In a parameter list, a parameter hides a type of the same name.
+#[test]
+fn a_parameter_and_a_type_beside_it_keep_apart() {
+    let main = "\
+mod:main;
+struct:Point = { int32:x; };
+fixed int64:SIZE = 3i64;
+func:f = int32(Point:at, int32[SIZE]:all, int32:n) never fails { pass n + at.x; };
+func:g = Point(int32:side) never fails { Point:made = Point{ x: side }; pass made; };
+";
+    let p = program(&[("main.npk", main)]);
+    for (cursor, new, expected) in [
+        (
+            "struct:|Point",
+            "n",
+            "`n` is already declared at main.npk:4",
+        ),
+        (
+            "struct:|Point",
+            "at",
+            "`at` is already declared at main.npk:4",
+        ),
+        ("int64:|SIZE", "n", "`n` is already declared at main.npk:4"),
+        (
+            "int32:|n)",
+            "Point",
+            "`Point` already means something else at main.npk:4",
+        ),
+        (
+            "Point:|at",
+            "SIZE",
+            "`SIZE` already means something else at main.npk:4",
+        ),
+        // The result is written before the list; the body is behind it.
+        ("int32:|side", "SIZE", "renamed"),
+        ("int32:|n)", "side", "renamed"),
+    ] {
+        assert_eq!(
+            answer(&p, "main.npk", cursor, new),
+            expected,
+            "{cursor} as {new}"
+        );
+    }
+}
+
+/// `x.floor()` is what a `tfp32` does by itself, also beside a function that
+/// would fit, and so is `c.send(…)` of a channel.
+#[test]
+fn a_member_of_the_language_comes_before_a_function() {
+    let p = program(&[(
+        "main.npk",
+        "mod:main;\nfunc:floor = tfp32(tfp32:v) never fails { pass v; };\n\
+         func:level = tfp32(tfp32:v) never fails { pass v; };\n\
+         func:send = int32(Channel<int32, 1i32, 4i64>:c) { pass 1i32; };\n\
+         func:f = NIL(tfp32:x, Channel<int32, 1i32, 4i64>:c) {\n    \
+             drop x.floor(); drop x.level(); drop c.send(1i32, 0i64); pass NIL;\n};\n",
+    )]);
+    assert_eq!(p.declared("main.npk", "drop x.|floor()"), "built in");
+    assert_eq!(
+        p.declared("main.npk", "drop x.|level()"),
+        "main.npk:3 level"
+    );
+    assert_eq!(p.declared("main.npk", "drop c.|send(1i32"), "built in");
+    // So a function's name is free to change where only the type's own is used.
+    for (at, new, kept) in [
+        ("func:|floor", "low", "drop x.floor(); drop x.level();"),
+        ("func:|send", "pass_on", "drop c.send(1i32, 0i64);"),
+        ("func:|level", "low", "drop x.floor(); drop x.low();"),
+    ] {
+        let files = p.renamed("main.npk", at, new).must("a rename");
+        assert!(files[0].contains(kept), "{at}: {}", files[0]);
+    }
+    // One that is called through the value must not end up behind it.
+    assert_eq!(
+        answer(&p, "main.npk", "func:|level", "trunc"),
+        "`trunc` belongs to the language"
+    );
+}
+
+/// What a type of the language does by itself comes before a method that a
+/// trait gives it, and an atomic, a lock or a channel does nothing else: D-152
+/// and D-257 of the language's decisions, and `type_method_call` in the
+/// compiler for the types they do not name.
+#[test]
+fn a_member_of_the_language_comes_before_a_method() {
+    let p = program(&[(
+        "main.npk",
+        "mod:main;\ntrait:Flat = { func:flat = tfp32(Self:self) never fails; };\n\
+         impl:tfp32:Flat = { func:flat = tfp32(tfp32:self) never fails { pass self; }; };\n\
+         trait:Long = { func:len = int32(Self:self) never fails; };\n\
+         impl:string:Long = { func:len = int32(string:self) never fails { pass 7i32; }; };\n\
+         func:twice = int32(atomic<int32>->:c) never fails { pass 1i32; };\n\
+         func:f = NIL(tfp32:x, string:s, atomic<int32>->:c, dim256<Meters>:d) {\n    \
+             drop x.flat(); drop x.floor(); drop s.len(); drop s.len; drop c.twice(); drop d.trunc();\n    \
+             pass NIL;\n};\n",
+    )]);
+    assert_eq!(p.declared("main.npk", "drop x.|flat()"), "main.npk:3 flat");
+    assert_eq!(p.declared("main.npk", "drop x.|floor()"), "built in");
+    assert_eq!(p.declared("main.npk", "drop d.|trunc()"), "built in");
+    // `len` of a text is a field, so a call of it is the trait's.
+    assert_eq!(p.declared("main.npk", "drop s.|len()"), "main.npk:5 len");
+    assert_eq!(p.declared("main.npk", "drop s.|len;"), "built in");
+    assert_eq!(p.declared("main.npk", "drop c.|twice()"), "unknown");
+    // `x.flat()` would become the language's own `x.floor()`.
+    assert_eq!(
+        answer(&p, "main.npk", "trait:Flat = { func:|flat", "floor"),
+        "`floor` belongs to the language"
+    );
+    assert_eq!(
+        answer(&p, "main.npk", "trait:Flat = { func:|flat", "level"),
+        "renamed"
+    );
+}
+
+/// `s.area` is a field and `s.area()` a method. A call looks for a method, then
+/// for a field that holds a function, then for a function of the module.
+#[test]
+fn a_call_is_told_from_a_field() {
+    let p = program(&[(
+        "main.npk",
+        "mod:main;\nstruct:S = { int32:area; int32:side; int32:n; func int32(int32) never fails:grow; };\n\
+         impl:S = {\n    func:area = int32(S:self) never fails { pass 2i32; };\n    \
+             func:wide = int32(S:self, int32:by) never fails { pass by; };\n};\n\
+         func:side = int32(S:s) never fails { pass 5i32; };\n\
+         func:grow = int32(S:s, int32:by) never fails { pass by; };\n\
+         func:f = NIL(S:s) {\n    \
+             drop s.area; drop s.area(); drop s.side; drop s.side();\n    \
+             drop s.grow(1i32); drop s.wide(1i32); drop s.n; pass NIL;\n};\n",
+    )]);
+    for (at, is) in [
+        ("drop s.|area;", "main.npk:2 area"),
+        ("drop s.|area()", "main.npk:4 area"),
+        ("drop s.|side;", "main.npk:2 side"),
+        ("drop s.|side()", "main.npk:7 side"),
+        ("drop s.|grow(1i32)", "main.npk:2 grow"),
+    ] {
+        assert_eq!(p.declared("main.npk", at), is, "{at}");
+    }
+    // Each keeps to its own, and may be called like the other.
+    for (at, new, now) in [
+        ("{ int32:|area", "size", "drop s.size; drop s.area();"),
+        ("func:|area", "size", "drop s.area; drop s.size();"),
+        ("func:|side", "edge", "drop s.side; drop s.edge();"),
+        ("func:|wide", "n", "drop s.n(1i32); drop s.n;"),
+        ("int32:|n;", "wide", "drop s.wide(1i32); drop s.wide;"),
+    ] {
+        let files = p.renamed("main.npk", at, new).must("a rename");
+        assert!(files[0].contains(now), "{at}: {}", files[0]);
+    }
+    // But no call may reach another function than before.
+    for (at, new, line) in [
+        ("func:|side", "area", 4),
+        ("func:|side", "grow", 8),
+        ("never fails:|grow;", "wide", 5),
+        ("func:|area", "wide", 5),
+    ] {
+        assert_eq!(
+            answer(&p, "main.npk", at, new),
+            format!("`{new}` is already declared at main.npk:{line}"),
+            "{at}"
+        );
+    }
+}
+
+/// The rule in `limit<…>` is looked up like any other name, so a parameter
+/// hides it, and one that is not a `Rules` block is refused: D-220 of the
+/// language's decisions, and `tests/modules/rejection/limit_names.npk` beside
+/// the compiler.
+#[test]
+fn a_rule_keeps_its_name_beside_a_parameter() {
+    let p = program(&[(
+        "main.npk",
+        "mod:main;\nRules<int32>:positive = { $ > 0i32; };\n\
+         func:f = int32(int32:n) never fails { limit<positive> int32:x = n; pass x; };\n",
+    )]);
+    assert_eq!(
+        p.declared("main.npk", "limit<|positive>"),
+        "main.npk:2 positive"
+    );
+    assert_eq!(
+        answer(&p, "main.npk", "Rules<int32>:|positive", "n"),
+        "`n` is already declared at main.npk:3"
+    );
+    assert_eq!(
+        answer(&p, "main.npk", "int32:|n)", "positive"),
+        "`positive` already means something else at main.npk:3"
+    );
+    assert_eq!(answer(&p, "main.npk", "int32:|n)", "count"), "renamed");
+}
+
+/// What a program never brings together does not clash.
+#[test]
+fn a_name_may_be_taken_elsewhere() {
+    let p = program(&[
+        ("kinds.npk", "mod:kinds;\npub struct:File = { int32:fd; };\n"),
+        ("one.npk", "mod:one;\nuse \"./kinds.npk\".*;\nimpl:File = { pub func:open_it = int32(File->:self) { pass 1i32; }; };\n"),
+        ("two.npk", "mod:two;\nuse \"./kinds.npk\".*;\nimpl:File = { pub func:open = int32(File->:self) { pass 2i32; }; };\n"),
+        ("main.npk", "mod:main;\nuse \"./one.npk\".*;\nfunc:mian = int32(cstring[]:_~argv) {\n    bool:on = true;\n    one: while (on) unbounded { on = false; break one; }\n    exit 0i32;\n};\nfunc:f = NIL(bool:on) {\n    two: while (on) unbounded { break two; }\n    pass NIL;\n};\n"),
+    ]);
+    // The same method for two systems, of which a program has one.
+    assert_eq!(answer(&p, "one.npk", "func:|open_it", "open"), "renamed");
+    // Each function has labels of its own.
+    assert_eq!(answer(&p, "main.npk", "|two: while", "one"), "renamed");
+    // A program's first file may get its `main` by a rename; no other can.
+    assert_eq!(answer(&p, "main.npk", "func:|mian", "main"), "renamed");
+    assert_eq!(
+        answer(&p, "one.npk", "func:|open_it", "main"),
+        MAIN_IS_AN_ENTRY
+    );
+    let q = program(&[
+        ("main.npk", "mod:main;\nuse \"./lib.npk\".*;\n"),
+        (
+            "lib.npk",
+            "mod:lib;\npub func:start = int32() { pass 1i32; };\n",
+        ),
+    ]);
+    assert_eq!(
+        answer(&q, "lib.npk", "func:|start", "main"),
+        MAIN_IS_AN_ENTRY
+    );
+
+    // Both in one program: the type would have two methods of one name.
+    let both = program(&[
+        ("kinds.npk", "mod:kinds;\npub struct:File = { int32:fd; };\n"),
+        ("one.npk", "mod:one;\nuse \"./kinds.npk\".*;\nimpl:File = { pub func:open_it = int32(File->:self) { pass 1i32; }; };\n"),
+        ("two.npk", "mod:two;\nuse \"./kinds.npk\".*;\nimpl:File = { pub func:open = int32(File->:self) { pass 2i32; }; };\n"),
+        ("main.npk", "mod:main;\nuse \"./one.npk\".*;\nuse \"./two.npk\".*;\n"),
+    ]);
+    assert_eq!(
+        answer(&both, "one.npk", "func:|open_it", "open"),
+        "`open` is already declared at two.npk:3"
+    );
+}
+
+/// Where a file is only half typed, a use can be out of sight.
+#[test]
+fn a_file_that_cannot_be_read_is_not_renamed_past() {
+    let util = "mod:util;\npub func:helper = int32() never fails { pass 1i32; };\npub func:other = int32() never fails { pass helper(); };\n";
+    let with = |main: &str| program(&[("main.npk", main), ("util.npk", util)]);
+    let head = "mod:main;\nuse \"./util.npk\".*;\nfunc:f = int32() never fails {\n";
+    for (body, expected) in [
+        ("    int32:a = helper();\n    pass a;\n};\n", "renamed"),
+        // A comment or a string that ends is no use, whatever it says.
+        (
+            "    // helper {\n    /* helper { */ string:s = \"helper {\";\n    pass helper();\n};\n",
+            "renamed",
+        ),
+        (
+            "    /* later\n    pass helper();\n};\n",
+            "`helper` may be used in main.npk, where the comment at line 4 is not closed",
+        ),
+        (
+            "    string:s = `later\n    pass helper();\n};\n",
+            "`helper` may be used in main.npk, where the text at line 4 is not closed",
+        ),
+        (
+            "    string:s = \"\"\"later\n    pass helper();\n};\n",
+            "`helper` may be used in main.npk, where the text at line 4 is not closed",
+        ),
+        (
+            "    string:s = \"later; discard(helper());\n    pass 1i32;\n};\n",
+            "`helper` may be used in main.npk, where the text at line 4 is not closed",
+        ),
+        (
+            "    if (true) \n    pass helper(); }\n    pass 2i32;\n};\n",
+            "`helper` may be used in main.npk, where the `}` at line 7 closes nothing",
+        ),
+        (
+            "    if (true) {\n    pass helper();\n    pass 2i32;\n};\n",
+            "`helper` may be used in main.npk, where the `{` at line 3 is not closed",
+        ),
+        (
+            "    pass (helper();\n};\n",
+            "`helper` may be used in main.npk, where the `(` at line 4 is not closed",
+        ),
+    ] {
+        let p = with(&format!("{head}{body}"));
+        assert_eq!(answer(&p, "util.npk", "func:|helper", "aid"), expected, "{body}");
+    }
+    // A file that does not name it may look as it likes.
+    let p = with(&format!("{head}    if (true) {{\n"));
+    assert_eq!(answer(&p, "util.npk", "func:|helper", "aid"), "renamed");
+    // So may one that has a `helper` of its own.
+    let p = with("mod:main;\nfunc:helper = int32() { pass (1i32; };\n");
+    assert_eq!(answer(&p, "util.npk", "func:|helper", "aid"), "renamed");
+
+    // An import that leads nowhere can be the one that brings the name in.
+    let lost =
+        "mod:main;\nuse \"./utl.npk\".*;\nfunc:f = int32() never fails { pass helper(); };\n";
+    assert_eq!(
+        answer(&with(lost), "util.npk", "func:|helper", "aid"),
+        "cannot tell whether `helper` at main.npk:3 is the same: `./utl.npk` is not found"
+    );
+
+    // A brace is missing behind the `if`, so its `}` ends the function.
+    let local = "mod:main;\nfunc:f = int32(int32:n) never fails {\n    if (n > 1i32)\n        discard(n);\n    }\n    int32:a = n;\n    pass a + n;\n};\nfunc:g = int32(int32:m) never fails { pass m; };\n";
+    let p = program(&[("main.npk", local)]);
+    assert_eq!(
+        answer(&p, "main.npk", "int32:|n)", "count"),
+        "`n` may be used in main.npk, where the `}` at line 8 closes nothing"
+    );
+    // A local of another file is nobody else's.
+    let p = with(&format!("{head}    /* n */ if (true) {{\n"));
+    assert_eq!(answer(&p, "util.npk", "func:|other", "n"), "renamed");
 }
 
 #[test]

@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use nitpick_hir::is_filled_by_tools;
+use nitpick_syntax::string_value;
+
 use crate::editor::Kind;
 use crate::file::{DeclKind, FileNames, Span};
-use crate::project::Files;
+use crate::project::{normalise, Files};
 
 /// The text and the names of files on disk, kept from one question to the
 /// next. A file is read again when its time or its length has changed.
@@ -18,6 +21,8 @@ pub struct Store {
     disk: Mutex<Disk>,
     /// What each file declares, which is little and is kept for all of them.
     symbols: Mutex<HashMap<PathBuf, (Stamp, Symbols)>>,
+    /// Where the imports of each file may lead, kept for the same reason.
+    imports: Mutex<HashMap<PathBuf, (Stamp, Imports)>>,
     listed: Mutex<Option<Listed>>,
 }
 
@@ -27,6 +32,7 @@ impl Default for Store {
             max_files: 20_000,
             disk: Mutex::default(),
             symbols: Mutex::default(),
+            imports: Mutex::default(),
             listed: Mutex::default(),
         }
     }
@@ -36,6 +42,8 @@ impl Default for Store {
 type Stamp = (SystemTime, u64);
 
 type Symbols = Arc<Vec<Symbol>>;
+
+type Imports = Arc<[PathBuf]>;
 
 /// A declaration that is not local to a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +160,7 @@ impl Store {
             disk.weight = disk.weight.saturating_sub(held.body.weight());
         }
         locked(&self.symbols).remove(path);
+        locked(&self.imports).remove(path);
     }
 
     /// The Nitpick files below `folders`. What was found is good for a second:
@@ -199,7 +208,12 @@ impl Store {
                 return Some((stamp, held.body.clone()));
             }
         }
-        let text = std::fs::read_to_string(path).ok()?;
+        // The compiler does not mind bytes in a comment that are no UTF-8.
+        // Each of them takes one column, as it does in an editor.
+        let text = match String::from_utf8(std::fs::read(path).ok()?) {
+            Ok(text) => text,
+            Err(other) => String::from_utf8_lossy(other.as_bytes()).into_owned(),
+        };
         let body = Body::Text(text.into());
         self.hold(path, stamp, body.clone());
         Some((stamp, body))
@@ -234,6 +248,19 @@ impl Store {
     fn mentions(&self, path: &Path, word: &str) -> bool {
         self.body(path)
             .is_some_and(|(_, b)| b.text().contains(word))
+    }
+
+    /// The files that a file on disk may import.
+    fn imports(&self, path: &Path) -> Option<Imports> {
+        let stamp = self.stamp(path)?;
+        if let Some((read, imports)) = locked(&self.imports).get(path) {
+            if *read == stamp {
+                return Some(Arc::clone(imports));
+            }
+        }
+        let imports: Imports = may_import(path, self.body(path)?.1.text()).into();
+        locked(&self.imports).insert(path.to_path_buf(), (stamp, Arc::clone(&imports)));
+        Some(imports)
     }
 
     fn symbols(&self, path: &Path) -> Option<Symbols> {
@@ -322,14 +349,11 @@ fn source_files(folders: &[PathBuf], max_files: usize) -> Listing {
             let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
                 continue;
             };
-            let name = name.to_string_lossy();
             if kind.is_dir() {
-                let source = !name.starts_with('.')
-                    && !matches!(name.as_ref(), "target" | "build" | "dist" | "node_modules");
-                if source {
+                if passed_over(&folder, &name.to_string_lossy()).is_none() {
                     below.push(entry.path());
                 }
-            } else if kind.is_file() && name.ends_with(".npk") {
+            } else if kind.is_file() && name.to_string_lossy().ends_with(".npk") {
                 found.files.push(entry.path());
             }
         }
@@ -342,6 +366,57 @@ fn source_files(folders: &[PathBuf], max_files: usize) -> Listing {
     found.files.sort_unstable();
     // One folder can be open together with one above it.
     found.files.dedup();
+    found
+}
+
+/// Why the folder `name` in `parent` is not looked through for source.
+pub(crate) fn passed_over(parent: &Path, name: &str) -> Option<String> {
+    if name.starts_with('.') {
+        return Some(format!("lies in the hidden folder `{name}`"));
+    }
+    is_filled_by_tools(name, |top| parent.join(top).exists())
+        .then(|| format!("lies in `{name}`, which other programs fill"))
+}
+
+/// The files that a text may import, found without reading its names. An import
+/// in a comment counts too: this only says where to look.
+fn may_import(path: &Path, text: &str) -> Vec<PathBuf> {
+    let Some(folder) = path.parent() else {
+        return Vec::new();
+    };
+    let of_word = |c: char| c.is_alphanumeric() || c == '_';
+    let words = |word: &'static str| {
+        let starts = text.match_indices(word).map(|(at, _)| at);
+        starts
+            .filter(move |&at| !text[..at].ends_with(of_word))
+            .map(move |at| text[at + word.len()..].trim_start())
+    };
+    let mut found = Vec::new();
+    // `use "./shapes.npk"…`
+    for behind in words("use") {
+        let quoted = behind
+            .strip_prefix('"')
+            .and_then(|rest| rest.find(['"', '\n']));
+        let written = quoted.and_then(|end| string_value(behind.get(..end + 2)?));
+        let Some(written) = written else { continue };
+        if ["./", "../", "/"].iter().any(|s| written.starts_with(s)) {
+            found.push(normalise(&folder.join(written)));
+        }
+    }
+    // `mod:shapes;` loads `shapes.npk` or `shapes/mod.npk`.
+    for behind in words("mod") {
+        let Some(named) = behind.strip_prefix(':').map(str::trim_start) else {
+            continue;
+        };
+        let end = named.find(|c| !of_word(c)).unwrap_or(named.len());
+        let (name, rest) = named.split_at(end);
+        if !name.is_empty() && rest.trim_start().starts_with(';') {
+            found.push(folder.join(format!("{name}.npk")));
+            found.push(folder.join(name).join("mod.npk"));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
     found
 }
 
@@ -419,6 +494,19 @@ impl View<'_> {
             Some(text) => Some(read(text)),
             None => self.store.body(path).map(|(_, body)| read(body.text())),
         }
+    }
+
+    /// The files that a file may import, found by a glance at its text.
+    pub(crate) fn imports(&self, path: &Path) -> Option<Imports> {
+        match self.open.text(path) {
+            Some(text) => Some(may_import(path, text).into()),
+            None => self.store.imports(path),
+        }
+    }
+
+    /// Whether there is a file at `path`, open or on disk.
+    pub(crate) fn exists(&self, path: &Path) -> bool {
+        self.open.text(path).is_some() || self.store.stamp(path).is_some()
     }
 
     /// What a file declares outside its functions.
@@ -544,12 +632,19 @@ mod tests {
         let root = tmp.path();
         for name in [
             "main.npk",
+            "nitpick.toml",
             "src/deep/er/a.npk",
             "src/b.npk",
             "target/c.npk",
             ".cache/d.npk",
             "node_modules/x/e.npk",
             "notes.md",
+            // Only where a project begins are these filled by its build.
+            "src/target/f.npk",
+            "tools/dist/g.npk",
+            "tools/dist/deep/build/h.npk",
+            "tools/web/package.json",
+            "tools/web/dist/i.npk",
         ] {
             let path = root.join(name);
             fs::create_dir_all(path.parent().unwrap_or(root))?;
@@ -570,14 +665,72 @@ mod tests {
             };
             found.files.iter().map(short).collect::<Vec<_>>()
         };
-        let all = ["main.npk", "src/b.npk", "src/deep/er/a.npk"];
+        let all = [
+            "main.npk",
+            "src/b.npk",
+            "src/deep/er/a.npk",
+            "src/target/f.npk",
+            "tools/dist/deep/build/h.npk",
+            "tools/dist/g.npk",
+        ];
         assert_eq!(list(&[root.to_path_buf()]), all);
         // A folder inside another one adds nothing.
         assert_eq!(list(&[root.to_path_buf(), root.join("src")]), all);
         // A new file is found at once when the client tells of it.
         fs::write(root.join("new.npk"), "")?;
         store.forget(&root.join("new.npk"));
-        assert_eq!(list(&[root.to_path_buf(), root.join("src")]).len(), 4);
+        assert_eq!(
+            list(&[root.to_path_buf(), root.join("src")]).len(),
+            all.len() + 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn imports_are_found_at_a_glance() {
+        let text = "mod:main;\nuse \"./a.npk\".*; use\n  \"../lib/b.npk\" as b;\n\
+                    pub use \"/abs/c.npk\".{x};\nmod:shapes ;\nmod : apart;\n\
+                    mod:inline = { use \"./\\x64.npk\".*; };\n\
+                    reuse \"./no.npk\"; use core.math.*; use \"bare.npk\".*;\n\
+                    use \"./cut.npk;\nuse";
+        let found = may_import(Path::new("/p/src/main.npk"), text);
+        let found: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(
+            found,
+            [
+                "/abs/c.npk",
+                "/p/lib/b.npk",
+                "/p/src/a.npk",
+                "/p/src/apart/mod.npk",
+                "/p/src/apart.npk",
+                "/p/src/d.npk",
+                "/p/src/main/mod.npk",
+                "/p/src/main.npk",
+                "/p/src/shapes/mod.npk",
+                "/p/src/shapes.npk",
+            ]
+        );
+    }
+
+    /// The compiler takes a comment in Latin-1. Every byte that is no UTF-8 is
+    /// one column in an editor, and so it is here.
+    #[test]
+    fn a_file_that_is_not_utf8_is_read_all_the_same() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("a.npk");
+        fs::write(&path, b"mod:a;\n/* caf\xe9 \xe0 \xe9\xe8 */ error:One;\n")?;
+        let store = Store::default();
+        let open = OpenFiles::default();
+        let view = View {
+            store: &store,
+            open: &open,
+        };
+        assert!(declares(view, &path, "One"));
+        let column = view.with_text(&path, |text| {
+            let at = text.find("One").unwrap_or(0);
+            nitpick_syntax::LineIndex::new(text).position_utf16(at)
+        });
+        assert_eq!(column, Some((1, "/* cafe a ee */ error:".len() as u32)));
         Ok(())
     }
 

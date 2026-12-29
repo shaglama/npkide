@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nitpick-hir = { path = "../nitpick-hir" }
 nitpick-proto = { workspace = true }
 nitpick-syntax = { path = "../nitpick-syntax" }
 serde = { workspace = true }

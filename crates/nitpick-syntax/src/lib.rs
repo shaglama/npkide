@@ -19,8 +19,8 @@ pub use crate::functions::{functions, Function};
 pub use crate::highlight::{highlights, Highlight};
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
 pub use crate::lexer::{
-    in_prose, int_literal, lex, string_value, token_under_pointer, tokens_with_code, IntLiteral,
-    LexToken, NumBase, TokenAt,
+    in_prose, int_literal, lex, string_value, token_under_pointer, tokens_with_code, unfinished,
+    Half, IntLiteral, LexToken, NumBase, TokenAt, Unfinished,
 };
 pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;

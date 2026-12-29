@@ -346,6 +346,11 @@ impl SharedWorkspace {
         self.lock().bundles.get(uri).cloned()
     }
 
+    /// The version of an open document's text; null for any other file.
+    pub fn version_of(&self, uri: &str) -> Value {
+        self.lock().versions.get(uri).cloned().unwrap_or_default()
+    }
+
     /// Records a document's new text (or its closing) and publishes its diagnostics.
     pub fn document_changed(
         &self,

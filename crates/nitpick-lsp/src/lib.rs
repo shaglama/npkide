@@ -66,6 +66,8 @@ pub struct LspState {
 struct ClientFeatures {
     /// A parameter of a signature may be given as a stretch of its label.
     label_offsets: bool,
+    /// An edit may say which version of a document it is for.
+    versioned_edits: bool,
 }
 
 /// The path a document goes by here.
@@ -103,6 +105,21 @@ impl LspState {
         self.open.close(&path);
         // It may have been saved a moment ago.
         self.store.forget(&path);
+    }
+
+    /// Edits of several files, each with its URI, as the client takes them. One
+    /// that compares versions does not make them in a text that was typed in
+    /// since it asked.
+    fn workspace_edit(&self, changes: impl IntoIterator<Item = (String, Value)>) -> Value {
+        if !self.client.versioned_edits {
+            return json!({ "changes": serde_json::Map::from_iter(changes) });
+        }
+        let of_a_file = |(uri, edits): (String, Value)| {
+            let version = self.workspace.version_of(&uri);
+            json!({ "textDocument": { "uri": uri, "version": version }, "edits": edits })
+        };
+        let files: Vec<Value> = changes.into_iter().map(of_a_file).collect();
+        json!({ "documentChanges": files })
     }
 
     /// The text of an open document, or nothing for any other.
@@ -497,6 +514,10 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 .params
                 .get("range")
                 .and_then(|v| serde_json::from_value::<Range>(v.clone()).ok());
+            let edit_of = |edits: Vec<TextEdit>| {
+                let edit = state.workspace_edit([(uri.to_owned(), json!(edits))]);
+                serde_json::from_value(edit).ok()
+            };
             let mut actions: Vec<CodeActionOrCommand> = fixes
                 .into_iter()
                 .filter_map(|f| {
@@ -511,7 +532,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                     Some(CodeActionOrCommand::CodeAction(CodeAction {
                         title: f.title,
                         kind: Some(CodeActionKind::QUICKFIX),
-                        edit: Some(serde_json::from_value(json!({"changes":{(uri): edits}})).ok()?),
+                        edit: Some(edit_of(edits)?),
                         ..CodeAction::default()
                     }))
                 })
@@ -524,9 +545,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                             let edits: Vec<TextEdit> =
                                 hunks.into_iter().map(to_lsp_text_edit).collect();
                             if !edits.is_empty() {
-                                if let Ok(edit) =
-                                    serde_json::from_value(json!({"changes":{(uri): edits}}))
-                                {
+                                if let Some(edit) = edit_of(edits) {
                                     actions.push(CodeActionOrCommand::CodeAction(CodeAction {
                                         title: format!(
                                             "Add {} missing failsafe arm(s)",
@@ -756,12 +775,14 @@ fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), Stri
         .map_err(|e| e.to_string())?;
     let sender = connection.sender.clone();
     let client = ClientSink::new(move |message| sender.send(message).map_err(|e| e.to_string()));
+    let can = |what: &str| {
+        let said = init_params.pointer(what).and_then(Value::as_bool);
+        said.unwrap_or(false)
+    };
     let mut state = LspState {
         client: ClientFeatures {
-            label_offsets: init_params
-                .pointer(LABEL_OFFSETS)
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            label_offsets: can(LABEL_OFFSETS),
+            versioned_edits: can(VERSIONED_EDITS),
         },
         workspace,
         ..LspState::default()
@@ -925,6 +946,9 @@ const FOLDERS_CHANGED: &str = "workspace/didChangeWorkspaceFolders";
 /// Where a client says that it takes [`ClientFeatures::label_offsets`].
 const LABEL_OFFSETS: &str = "/capabilities/textDocument/signatureHelp/signatureInformation/\
                              parameterInformation/labelOffsetSupport";
+
+/// Where a client says that it takes [`ClientFeatures::versioned_edits`].
+const VERSIONED_EDITS: &str = "/capabilities/workspace/workspaceEdit/documentChanges";
 
 /// The folders of a list of `{ "uri": … }`.
 fn folder_list(folders: &Value) -> Vec<PathBuf> {
@@ -1422,6 +1446,52 @@ mod tests {
             Some(3)
         );
 
+        // A client that compares versions is told which texts these are for, so
+        // that it does not make them in one that was typed in since.
+        let sink = ClientSink::new(|_| Ok(()));
+        for (uri, version) in [(&main, 7), (&lib, 2)] {
+            let text = Some(state.text(uri).to_owned());
+            state
+                .workspace
+                .document_changed(&sink, uri, text.as_deref(), Some(json!(version)))
+                .map_err(std::io::Error::other)?;
+        }
+        state.client.versioned_edits = true;
+        let edit = ask(
+            &state,
+            "textDocument/rename",
+            &main,
+            "raw t|wice(a)",
+            json!({"newName": "double"}),
+        )
+        .result
+        .unwrap_or_default();
+        assert!(edit.get("changes").is_none(), "{edit}");
+        let mut told: Vec<_> = edit["documentChanges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| {
+                assert_eq!(
+                    file["edits"],
+                    changes["changes"][file["textDocument"]["uri"].as_str().unwrap_or("")]
+                );
+                (
+                    file["textDocument"]["uri"].clone(),
+                    file["textDocument"]["version"].clone(),
+                )
+            })
+            .collect();
+        told.sort_by_key(|(uri, _)| uri.to_string());
+        let mut open = vec![
+            (json!(main), json!(7)),
+            (json!(lib), json!(2)),
+            // Nobody has it open.
+            (json!(closed), Value::Null),
+        ];
+        open.sort_by_key(|(uri, _)| uri.to_string());
+        assert_eq!(told, open);
+
         // The name as it stands, for the client to offer.
         assert_eq!(
             answer(&state, "textDocument/prepareRename", &main, "pass |b;"),
@@ -1430,6 +1500,15 @@ mod tests {
             }})
         );
         let refused = |response: Response| response.error.map(|e| (e.code, e.message));
+        let rename = |around: &str, new: &str| {
+            ask(
+                &state,
+                "textDocument/rename",
+                &main,
+                around,
+                json!({"newName": new}),
+            )
+        };
         assert_eq!(
             refused(rename("raw t|wice(a)", "f")),
             Some((-32803, "`f` is already declared at main.npk:3".to_owned()))

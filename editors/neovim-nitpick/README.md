@@ -49,4 +49,4 @@ A Nitpick buffer is indented by four spaces, as `npkfmt` does it by default. Put
 
 Standard Neovim LSP actions are provided by `nitpickd --lsp`: `vim.lsp.buf.definition`, `references`, `document_highlight`, `rename`, `hover`, `signature_help`, `code_action`, `document_symbol` and `workspace_symbol`, completion, semantic tokens, and folding.
 
-Names are followed through imports, scopes and types. A rename covers every file of the project, and is refused with the reason when it would change what a name means somewhere. Completion of a name from another file adds the `use` line it needs.
+Names are followed through imports, scopes and types. A rename covers every file of the project. It is tried out first, and refused with the reason when a name would then mean something else somewhere. Completion of a name from another file adds the `use` line it needs.

@@ -111,17 +111,17 @@ impl Meaning {
 
 /// A module: a whole file (scope 0) or an inline module in one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ModuleAt {
-    path: PathBuf,
-    scope: usize,
+pub(crate) struct ModuleAt {
+    pub path: PathBuf,
+    pub scope: usize,
 }
 
 /// What type parameters stand for.
-type Bound = Rc<Vec<(String, Typed)>>;
+pub(crate) type Bound = Rc<Vec<(String, Typed)>>;
 
 /// A type with the place it is written at, which decides what its names mean.
 #[derive(Debug, Clone)]
-struct Typed {
+pub(crate) struct Typed {
     path: PathBuf,
     scope: usize,
     ty: Type,
@@ -158,7 +158,7 @@ pub struct Call {
 
 /// What a type is, once pointers and optionals are taken off.
 #[derive(Debug, Clone)]
-enum Head {
+pub(crate) enum Head {
     Declared(Target, Bound),
     /// A type of the language itself, by its keyword; `[]` for an array.
     BuiltIn(String, Vec<Typed>),
@@ -224,13 +224,21 @@ const MAX_WORK: usize = 20_000;
 /// The files of a project and what their names mean. Made for one question:
 /// it keeps what it has worked out, and does not notice a file that changes.
 pub struct Project<'f> {
-    files: &'f dyn Files,
+    pub(crate) files: &'f dyn Files,
     read: RefCell<HashMap<PathBuf, Option<Arc<FileNames>>>>,
-    programs: RefCell<BTreeMap<PathBuf, Rc<Vec<PathBuf>>>>,
+    programs: RefCell<BTreeMap<PathBuf, Program>>,
     impls: RefCell<BTreeMap<PathBuf, Rc<Impls>>>,
     /// How deep the present question has led, and how many steps it has taken.
     steps: Cell<usize>,
     work: Cell<usize>,
+}
+
+/// What a file is compiled with.
+#[derive(Debug, Clone, Default)]
+struct Program {
+    files: Rc<Vec<PathBuf>>,
+    /// An import that leads to no file, as it is written.
+    lost: Option<Rc<str>>,
 }
 
 impl std::fmt::Debug for Project<'_> {
@@ -300,7 +308,7 @@ impl<'f> Project<'f> {
         Some(look(&file, decl))
     }
 
-    fn kind(&self, target: &Target) -> Option<DeclKind> {
+    pub(crate) fn kind(&self, target: &Target) -> Option<DeclKind> {
         self.with_decl(target, |_, d| d.kind)
     }
 
@@ -322,21 +330,40 @@ impl<'f> Project<'f> {
     /// The files `from` is compiled with: itself, everything it imports,
     /// directly or not, and the prelude.
     pub fn program(&self, from: &Path) -> Rc<Vec<PathBuf>> {
+        self.whole_program(from).files
+    }
+
+    /// An import among the files `from` is compiled with that leads nowhere,
+    /// as it is written. What it was meant to bring in is not known.
+    pub(crate) fn lost_import(&self, from: &Path) -> Option<Rc<str>> {
+        self.whole_program(from).lost
+    }
+
+    fn whole_program(&self, from: &Path) -> Program {
         if let Some(known) = self.programs.borrow().get(from) {
-            return Rc::clone(known);
+            return known.clone();
         }
         let mut found = Vec::new();
+        let mut lost = None;
         let mut seen = BTreeSet::from([from.to_path_buf()]);
-        let mut queue = VecDeque::from([from.to_path_buf()]);
-        while let Some(path) = queue.pop_front() {
+        let mut queue = VecDeque::from([(from.to_path_buf(), None)]);
+        while let Some((path, written)) = queue.pop_front() {
             let Some(file) = self.file(&path) else {
+                lost = lost.or(written);
                 continue;
             };
             for import in &file.imports {
-                if let Some(next) = self.imported_file(&path, import) {
-                    if seen.insert(next.clone()) {
-                        queue.push_back(next);
+                let written: Rc<str> = match &import.source {
+                    Source::File(written) => written.as_str().into(),
+                    Source::Sibling(name) => format!("{name}.npk").into(),
+                    Source::Module(_) => continue,
+                };
+                match self.imported_file(&path, import) {
+                    Some(next) if seen.insert(next.clone()) => {
+                        queue.push_back((next, Some(written)));
                     }
+                    Some(_) => {}
+                    None => lost = lost.or(Some(written)),
                 }
             }
             found.push(path);
@@ -344,11 +371,14 @@ impl<'f> Project<'f> {
         if from != Path::new(PRELUDE) {
             found.push(PathBuf::from(PRELUDE));
         }
-        let found = Rc::new(found);
+        let program = Program {
+            files: Rc::new(found),
+            lost,
+        };
         self.programs
             .borrow_mut()
-            .insert(from.to_path_buf(), Rc::clone(&found));
-        found
+            .insert(from.to_path_buf(), program.clone());
+        program
     }
 
     /// The file an import loads, when it names one.
@@ -397,7 +427,12 @@ impl<'f> Project<'f> {
         })
     }
 
-    fn imported_module(&self, path: &Path, file: &FileNames, import: &Import) -> Option<ModuleAt> {
+    pub(crate) fn imported_module(
+        &self,
+        path: &Path,
+        file: &FileNames,
+        import: &Import,
+    ) -> Option<ModuleAt> {
         let Source::Module(words) = &import.source else {
             return Some(ModuleAt {
                 path: self.imported_file(path, import)?,
@@ -681,28 +716,20 @@ impl<'f> Project<'f> {
                 (Meaning::one(self.in_module(&module, name, false)), none())
             }
             Some(Place::Type(of)) => (
-                Meaning::of(self.named_members(path, &Head::Declared(of, none()), name)),
+                Meaning::of(self.named_members(path, &Head::Declared(of, none()), name, |_| true)),
                 none(),
             ),
             Some(Place::Value(value)) => match self.head(&value) {
                 Some(head) => {
-                    let mut found = self.named_members(path, &head, name);
-                    if found.is_empty() {
-                        found.extend(self.free_function(path, file, scope, token, &head));
-                    }
-                    match head {
-                        Head::Declared(_, with) => (Meaning::of(found), with),
-                        Head::BuiltIn(word, args) => {
-                            // What a built-in type holds has no name of its own.
-                            let with = args.into_iter().map(|a| (String::new(), a)).collect();
-                            let own = built_in_members(&word).iter().any(|(n, _)| *n == name);
-                            let meaning = match found.is_empty() && own {
-                                true => Meaning::BuiltIn,
-                                false => Meaning::of(found),
-                            };
-                            (meaning, Rc::new(with))
+                    let meaning = self.member_of_value(path, file, scope, token, &head);
+                    let with = match head {
+                        Head::Declared(_, with) => with,
+                        // What a built-in type holds has no name of its own.
+                        Head::BuiltIn(_, args) => {
+                            Rc::new(args.into_iter().map(|a| (String::new(), a)).collect())
                         }
-                    }
+                    };
+                    (meaning, with)
                 }
                 None => (Meaning::Unknown, none()),
             },
@@ -724,6 +751,62 @@ impl<'f> Project<'f> {
         }
     }
 
+    /// Which of all that the name at `token` can be behind a value it is.
+    ///
+    /// The compiler's order, `type_method_call` in its `type_members.npk`: a
+    /// call is one of what the type itself does, then a method, then a field
+    /// that holds a function, then a function of the module. Without a call it
+    /// is a field.
+    fn member_of_value(
+        &self,
+        path: &Path,
+        file: &FileNames,
+        scope: usize,
+        token: usize,
+        of: &Head,
+    ) -> Meaning {
+        let Some((_, name)) = file.token(token) else {
+            return Meaning::Unknown;
+        };
+        let called = matches!(file.token(token + 1), Some((SyntaxKind::LParen, _)));
+        if let Head::BuiltIn(word, _) = of {
+            let is_it = |&(n, code): &(&str, &str)| n == name && code.ends_with(')') == called;
+            if built_in_members(word).iter().any(is_it) {
+                return Meaning::BuiltIn;
+            }
+            if called && has_no_other_calls(word) {
+                return Meaning::Unknown;
+            }
+        }
+        let is_method = |m: &Target| self.kind(m) == Some(DeclKind::Function);
+        let methods = || self.named_members(path, of, name, is_method);
+        let fields = || self.named_members(path, of, name, |m| !is_method(m));
+        // The last of each is for text that is still being written.
+        Meaning::of(if called {
+            let mut found = methods();
+            if found.is_empty() {
+                let fields = fields();
+                let holds_a_function = |m: &Target| {
+                    self.with_decl(m, |_, d| matches!(d.ty, Some(Type::Function(_)))) == Some(true)
+                };
+                found.extend(match fields.iter().any(holds_a_function) {
+                    true => fields,
+                    false => match self.free_function(path, file, scope, token, of) {
+                        Some(function) => vec![function],
+                        None => fields,
+                    },
+                });
+            }
+            found
+        } else {
+            let mut found = fields();
+            if found.is_empty() {
+                found = methods();
+            }
+            found
+        })
+    }
+
     /// `p.doubled()` is `doubled(p)` when no member of `p` has the name.
     fn free_function(
         &self,
@@ -734,9 +817,6 @@ impl<'f> Project<'f> {
         receiver: &Head,
     ) -> Option<Target> {
         let (_, name) = file.token(token)?;
-        if file.token(token + 1)?.0 != SyntaxKind::LParen {
-            return None;
-        }
         let at = file.token_start(token);
         let found = self.lookup(path, file, scope, at, name, As::Value)?;
         let of = self.file(&found.path)?;
@@ -760,12 +840,19 @@ impl<'f> Project<'f> {
         same.then_some(found)
     }
 
-    /// The members of one name that a value of a type has.
-    fn named_members(&self, from: &Path, of: &Head, name: &str) -> Vec<Target> {
+    /// The members of one name that a value of a type has, of those that are
+    /// asked for.
+    fn named_members(
+        &self,
+        from: &Path,
+        of: &Head,
+        name: &str,
+        wanted: impl Fn(&Target) -> bool,
+    ) -> Vec<Target> {
         let mut found: Vec<Target> = Vec::new();
         for holder in self.holders(from, of) {
             if let Some(member) = self.own_member(&holder, name) {
-                if !found.contains(&member) {
+                if wanted(&member) && !found.contains(&member) {
                     found.push(member);
                 }
             }
@@ -1651,6 +1738,9 @@ impl<'f> Project<'f> {
         };
         family.extend(self.own_member(&of, &name));
         for path in files {
+            if !self.mentions(path, &name) {
+                continue;
+            }
             let Some(file) = self.file(path) else {
                 continue;
             };
@@ -1674,17 +1764,31 @@ impl<'f> Project<'f> {
         })?
     }
 
-    /// The other member of `of`'s type or trait with this name.
-    pub(crate) fn member_named(&self, from: &Path, of: &Target, name: &str) -> Option<Target> {
-        let parent = self.with_decl(of, |_, d| d.parent)??;
-        let holder = Target::new(&of.path, parent);
-        let head = match self.kind(&holder)? {
+    /// The type or the trait that a member belongs to.
+    pub(crate) fn holder(&self, member: &Target) -> Option<Head> {
+        let parent = self.with_decl(member, |_, d| d.parent)??;
+        let holder = Target::new(&member.path, parent);
+        match self.kind(&holder)? {
             DeclKind::Impl => self.with_decl(&holder, |file, decl| {
                 self.head(&typed_in(&holder, file, decl.ty.as_ref()?))
-            })??,
-            _ => Head::Declared(holder, Rc::default()),
-        };
-        self.named_members(from, &head, name).into_iter().next()
+            })?,
+            _ => Some(Head::Declared(holder, Rc::default())),
+        }
+    }
+
+    /// Every member of this name that a type has in the program of `from`,
+    /// also those that another one hides.
+    pub(crate) fn members_named(&self, from: &Path, of: &Head, name: &str) -> Vec<Target> {
+        let mut found = Vec::new();
+        for holder in self.holders(from, of) {
+            let Some(file) = self.file(&holder.path) else {
+                continue;
+            };
+            let named = file.named(name).iter();
+            let named = named.filter(|&&i| file.decls[i].parent == Some(holder.decl));
+            found.extend(named.map(|&i| Target::new(&holder.path, i)));
+        }
+        found
     }
 }
 
@@ -1800,9 +1904,27 @@ pub(crate) fn built_in_members(of: &str) -> &'static [(&'static str, &'static st
         word if word.starts_with("frac") => {
             &[("whole", "whole"), ("num", "num"), ("denom", "denom")]
         }
-        word if word.starts_with("tfp") => &[("floor", "floor()"), ("trunc", "trunc()")],
+        word if word.starts_with("tfp") || word == "dim256" => {
+            &[("floor", "floor()"), ("trunc", "trunc()")]
+        }
         _ => &[],
     }
+}
+
+/// Whether a type of the language does nothing but what it does by itself: no
+/// method and no function of a module is looked for behind such a value.
+fn has_no_other_calls(of: &str) -> bool {
+    matches!(
+        of,
+        "arena"
+            | "shared_arena"
+            | "atomic"
+            | "Channel"
+            | "Mutex"
+            | "RwLock"
+            | "CondVar"
+            | "Barrier"
+    )
 }
 
 /// The parameters of a function, in order.

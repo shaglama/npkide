@@ -2,7 +2,7 @@
 //! alike.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use crate::file::{Decl, DeclKind, FileNames, Role, Source, Span, Taken};
 use crate::project::{normalise, Files, Meaning, Project, Target};
-use crate::rename::Place;
-use crate::store::{OpenFiles, Store, Symbol, View};
+use crate::rename::{Place, Reach};
+use crate::store::{passed_over, OpenFiles, Store, Symbol, View};
 
 /// Answers questions about the files under some folders and what is open.
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +258,23 @@ const MAX_TO_IMPORT: usize = 50;
 /// by how it is written, not by looking up its type.
 const MAX_LOOKED_UP: usize = 20_000;
 
+/// Why an editor could spoil a file that it has yet to open by changing it.
+/// `before` is the text up to the last change.
+fn hard_to_edit(path: &Path, before: &str) -> Option<&'static str> {
+    // Such a file is read with stand-ins for the bytes that are no text, and
+    // writing it back would keep the stand-ins.
+    if std::fs::read(path).is_ok_and(|bytes| String::from_utf8(bytes).is_err()) {
+        return Some(", which is not UTF-8 text");
+    }
+    let (bytes, mut returns) = (before.as_bytes(), before.match_indices('\r'));
+    returns
+        .any(|(at, _)| bytes.get(at + 1) != Some(&b'\n'))
+        .then_some(
+            " behind a carriage return that ends no line, and not every editor counts the \
+             lines after it alike; take it out first",
+        )
+}
+
 impl<'a> Editor<'a> {
     pub fn new(store: &'a Store, open: &'a OpenFiles, folders: &'a [PathBuf]) -> Self {
         Self {
@@ -270,17 +287,87 @@ impl<'a> Editor<'a> {
         &self.view
     }
 
-    /// The files whose names can be asked for or changed, and whether some
-    /// were left out: those below the open folders, what `path` is compiled
-    /// with that is also there, and `path`.
-    fn files(&self, project: &Project<'_>, path: &Path) -> (Vec<PathBuf>, bool) {
+    /// The files whose names can be asked for, and whether some were left out:
+    /// those below the open folders, those open in the editor, and everything
+    /// that one of these imports. Not all of them may be changed.
+    fn reach(&self, path: &Path) -> (Reach, bool) {
         let listing = self.view.store.list(self.folders);
-        let program = project.program(path);
-        let mut files: BTreeSet<PathBuf> = listing.files.iter().cloned().collect();
-        let more = program.iter().chain(self.view.open.paths());
-        files.extend(more.filter(|p| self.is_ours(p)).cloned());
-        files.insert(path.to_path_buf());
-        (files.into_iter().collect(), listing.incomplete)
+        let mut reach: Reach = listing.files.iter().collect();
+        let mut more: Vec<PathBuf> = vec![path.to_path_buf()];
+        more.extend(self.view.open.paths().cloned());
+        let mut seen: HashSet<PathBuf> = listing.files.iter().chain(&more).cloned().collect();
+        let mut next: Vec<PathBuf> = seen.iter().cloned().collect();
+        while let Some(at) = next.pop() {
+            for import in self.view.imports(&at).iter().flat_map(|i| i.iter()) {
+                if !seen.contains(import) && self.view.exists(import) {
+                    seen.insert(import.clone());
+                    next.push(import.clone());
+                    more.push(import.clone());
+                }
+            }
+        }
+        let mut linked: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        for file in more {
+            if reach.own.contains(&file) {
+                continue;
+            }
+            match self.kept_apart(&file, &mut linked) {
+                Some(why) => reach.fixed.insert(file, why),
+                None => {
+                    reach.own.insert(file);
+                    continue;
+                }
+            };
+        }
+        // What is written to a file is there by each of its paths, but only
+        // one of them is a name's own.
+        for (real, link) in linked {
+            if reach.own.remove(&real) {
+                let why = format!("is also read as `{}`, through a link", self.short(&link));
+                reach.fixed.insert(real, why);
+            }
+        }
+        (reach, listing.incomplete)
+    }
+
+    /// Why a file that is not among those below the open folders must not be
+    /// changed. A link is noted with the file it leads to.
+    fn kept_apart(&self, file: &Path, linked: &mut BTreeMap<PathBuf, PathBuf>) -> Option<String> {
+        let outside = || Some("lies outside the open folders".to_owned());
+        let Some(folder) = self.folders.iter().find(|f| file.starts_with(f)) else {
+            return outside();
+        };
+        let below = file.strip_prefix(folder).unwrap_or(file);
+        let mut at = folder.clone();
+        for part in below.parent().into_iter().flat_map(Path::components) {
+            if let Some(why) = passed_over(&at, &part.as_os_str().to_string_lossy()) {
+                return Some(why);
+            }
+            at.push(part);
+        }
+        // What is typed and was never saved has no other path.
+        let real = std::fs::canonicalize(file).ok()?;
+        for folder in self.folders {
+            let Ok(top) = std::fs::canonicalize(folder) else {
+                continue;
+            };
+            if let Ok(below) = real.strip_prefix(&top) {
+                let target = folder.join(below);
+                if target == file {
+                    return None;
+                }
+                let why = format!("is a link to `{}`", self.short(&target));
+                linked.insert(target, file.to_path_buf());
+                return Some(why);
+            }
+        }
+        outside()
+    }
+
+    /// A path from the open folder on, as it is shown.
+    fn short(&self, path: &Path) -> String {
+        let below = self.folders.iter().find_map(|f| path.strip_prefix(f).ok());
+        below.unwrap_or(path).display().to_string()
     }
 
     fn is_ours(&self, path: &Path) -> bool {
@@ -392,8 +479,8 @@ impl<'a> Editor<'a> {
     pub fn references(&self, path: &Path, offset: usize, declarations: bool) -> Vec<Place> {
         let project = Project::new(&self.view);
         let targets = project.meaning_at(path, offset).targets();
-        let (files, _) = self.files(&project, path);
-        project.references(&files, &targets, declarations)
+        let (reach, _) = self.reach(path);
+        project.references(&reach.all(), &targets, declarations)
     }
 
     /// The places of a file that name what is named at `offset`, and whether
@@ -419,8 +506,8 @@ impl<'a> Editor<'a> {
     /// The name a rename at `offset` would change, or why there can be none.
     pub fn rename_span(&self, path: &Path, offset: usize) -> Result<Span, String> {
         let project = Project::new(&self.view);
-        let (files, _) = self.files(&project, path);
-        project.renamable(&files, path, offset)?;
+        let (reach, _) = self.reach(path);
+        project.renamable(&reach, path, offset)?;
         project
             .file(path)
             .and_then(|f| f.name_at(offset))
@@ -431,9 +518,9 @@ impl<'a> Editor<'a> {
     /// or why it cannot be.
     pub fn rename(&self, path: &Path, offset: usize, new: &str) -> Result<Vec<Place>, String> {
         let project = Project::new(&self.view);
-        let (files, incomplete) = self.files(&project, path);
+        let (reach, incomplete) = self.reach(path);
         if incomplete {
-            let (targets, old) = project.renamable(&files, path, offset)?;
+            let (targets, old) = project.renamable(&reach, path, offset)?;
             let local = targets.iter().all(|t| {
                 let file = project.file(&t.path);
                 file.is_some_and(|f| f.decls[t.decl].kind.is_local())
@@ -445,7 +532,23 @@ impl<'a> Editor<'a> {
                 ));
             }
         }
-        project.rename(&files, path, offset, new)
+        let places = project.rename(&reach, path, offset, new)?;
+        for in_file in places.chunk_by(|a, b| a.path == b.path) {
+            let (Place { path, span }, last) = (&in_file[0], &in_file[in_file.len() - 1].span);
+            let why = match self.view.open.text(path) {
+                Some(_) => None,
+                None => self.with_text(path, |text| hard_to_edit(path, &text[..last.start])),
+            };
+            if let Some(why) = why.flatten() {
+                let old = self.with_text(path, |text| text.get(span.clone()).map(str::to_owned));
+                return Err(format!(
+                    "`{}` is used in {}{why}",
+                    old.flatten().unwrap_or_default(),
+                    self.short(path)
+                ));
+            }
+        }
+        Ok(places)
     }
 
     /// The declarations of a file, each with what is written inside it.
@@ -637,17 +740,19 @@ impl<'a> Editor<'a> {
                 let written = written?;
                 let known = candidate(project, &Target::new(&other, symbol.decl), 6)?;
                 let mut insert = None;
-                let import = match import_of(project, path, file, &other) {
+                let there = match import_of(project, path, file, &other) {
                     Some((_, Taken::Whole(alias))) => {
                         insert = Some(format!("{}.{}", file.decls[*alias].name, symbol.name));
                         None
                     }
-                    Some((span, Taken::Names(_))) if file.text(span).contains('}') => {
-                        let close = span.start + file.text(span).rfind('}').unwrap_or(0);
-                        Some((close, format!(", {}", symbol.name)))
-                    }
-                    _ => Some(new_import(file, &written, &symbol.name)),
+                    Some((span, Taken::Names(_))) => file.one_more_in(span, &symbol.name),
+                    _ => None,
                 };
+                let import = there.or_else(|| {
+                    insert
+                        .is_none()
+                        .then(|| new_import(file, &written, &symbol.name))
+                });
                 Some(Candidate {
                     detail: format!("{}  ({written})", known.detail),
                     insert,

@@ -1,18 +1,51 @@
 //! Every place that names a declaration, and whether it can have another name.
+//!
+//! A new name is tried out before it is given: the changed files are read as
+//! they would be, and every use of either name must mean there what it means
+//! now. What cannot be told is a reason to refuse, never one to guess.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use nitpick_syntax::SyntaxKind;
+use nitpick_syntax::{unfinished, Half, SyntaxKind, Unfinished};
 
-use crate::file::{Decl, DeclKind, FileNames, Role, Source, Span, Taken};
-use crate::project::{in_prelude, is_extern, As, Meaning, Project, Target, COMPILER_NAMES};
+use crate::file::{is_method, Decl, DeclKind, FileNames, Role, Source, Span, Taken, Use};
+use crate::project::{in_prelude, is_extern, Files, Meaning, Project, Target, COMPILER_NAMES};
 
 /// A stretch of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub path: PathBuf,
     pub span: Span,
+}
+
+/// The files that are looked through for a name.
+#[derive(Debug, Clone, Default)]
+pub struct Reach {
+    /// The files that may change.
+    pub own: BTreeSet<PathBuf>,
+    /// Files that are read as well and stay as they are, each with the reason:
+    /// "lies outside the open folders".
+    pub fixed: BTreeMap<PathBuf, String>,
+}
+
+impl Reach {
+    pub fn all(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = self.own.iter().chain(self.fixed.keys()).cloned().collect();
+        all.sort_unstable();
+        all
+    }
+}
+
+impl<P: Into<PathBuf>> FromIterator<P> for Reach {
+    /// These files, all of which may change.
+    fn from_iter<I: IntoIterator<Item = P>>(files: I) -> Self {
+        Self {
+            own: files.into_iter().map(Into::into).collect(),
+            fixed: BTreeMap::new(),
+        }
+    }
 }
 
 /// Places in the order of their files and offsets.
@@ -27,6 +60,40 @@ struct Found {
     bound: Vec<Target>,
 }
 
+/// The files as they are once the new name is written.
+struct Tried<'a> {
+    files: &'a dyn Files,
+    changed: BTreeMap<PathBuf, Arc<FileNames>>,
+}
+
+impl Files for Tried<'_> {
+    fn file(&self, path: &Path) -> Option<Arc<FileNames>> {
+        match self.changed.get(path) {
+            Some(file) => Some(Arc::clone(file)),
+            None => self.files.file(path),
+        }
+    }
+
+    fn mentions(&self, path: &Path, word: &str) -> bool {
+        match self.changed.get(path) {
+            Some(file) => file.source.contains(word),
+            None => self.files.mentions(path, word),
+        }
+    }
+}
+
+/// One rename while it is checked.
+struct Change<'a> {
+    old: &'a str,
+    new: &'a str,
+    /// Everything that gets the new name.
+    targets: BTreeSet<Target>,
+    /// Where the old name is written for one of them.
+    places: Places,
+    /// They all live in one function, so in one file.
+    local: bool,
+}
+
 impl Project<'_> {
     /// Every place among `files` that names one of `targets`, by file and
     /// offset, with the declarations themselves when asked for.
@@ -39,11 +106,7 @@ impl Project<'_> {
         let family = self.families(files, targets);
         let mut found = self.occurrences(files, &family).places;
         for target in &family {
-            let declared = self.file(&target.path).and_then(|file| {
-                let span = &file.decls.get(target.decl)?.name_span;
-                Some((target.path.clone(), span.start, span.end))
-            });
-            let Some(declared) = declared.filter(|_| !target.is_prelude()) else {
+            let Some(declared) = self.declared_at(target) else {
                 continue;
             };
             if with_declarations {
@@ -55,8 +118,19 @@ impl Project<'_> {
         listed(found)
     }
 
+    /// Where a target's name is declared, unless the language does it.
+    fn declared_at(&self, target: &Target) -> Option<(PathBuf, usize, usize)> {
+        let file = self.file(&target.path).filter(|_| !target.is_prelude())?;
+        let span = &file.decls.get(target.decl)?.name_span;
+        Some((target.path.clone(), span.start, span.end))
+    }
+
     fn families(&self, files: &[PathBuf], targets: &[Target]) -> BTreeSet<Target> {
         targets.iter().flat_map(|t| self.family(files, t)).collect()
+    }
+
+    fn is_local(&self, target: &Target) -> bool {
+        self.kind(target).is_some_and(DeclKind::is_local)
     }
 
     fn occurrences(&self, files: &[PathBuf], family: &BTreeSet<Target>) -> Found {
@@ -101,7 +175,7 @@ impl Project<'_> {
             // Whether a name nothing explains can be the one looked for.
             let sees = || match local {
                 true => emitted,
-                false => own.contains(path) || self.program(path).iter().any(|p| own.contains(p)),
+                false => self.may_see(path, &own),
             };
             for (i, used) in file.uses.iter().enumerate() {
                 if file.text(&used.span) != name {
@@ -134,11 +208,20 @@ impl Project<'_> {
         found
     }
 
+    /// Whether what `own` declares can be used in the file at `path`: it is one
+    /// of them, imports one, or has an import that leads nowhere and may have
+    /// been meant to.
+    fn may_see(&self, path: &PathBuf, own: &BTreeSet<&PathBuf>) -> bool {
+        own.contains(path)
+            || self.program(path).iter().any(|p| own.contains(p))
+            || self.lost_import(path).is_some()
+    }
+
     /// What a rename at `offset` would change and the name it has now, or why
-    /// nothing can be renamed there. `files` are the files that may change.
+    /// nothing can be renamed there.
     pub fn renamable(
         &self,
-        files: &[PathBuf],
+        reach: &Reach,
         path: &Path,
         offset: usize,
     ) -> Result<(Vec<Target>, String), String> {
@@ -160,7 +243,7 @@ impl Project<'_> {
                 })
             }
         };
-        let family: Vec<Target> = self.families(files, &targets).into_iter().collect();
+        let family: Vec<Target> = self.families(&reach.all(), &targets).into_iter().collect();
         let mut name = String::new();
         for target in &family {
             let Some(file) = self.file(&target.path) else {
@@ -168,13 +251,17 @@ impl Project<'_> {
             };
             let decl = &file.decls[target.decl];
             name.clone_from(&decl.name);
+            // A local is the business of the file that is being edited.
+            let here = decl.kind.is_local() && target.path == path;
             let refusal = if target.is_prelude() {
-                "belongs to the language"
-            } else if !files.contains(&target.path) {
-                "is declared outside the open folders"
+                "belongs to the language".to_owned()
+            } else if let Some(why) = reach.fixed.get(&target.path).filter(|_| !here) {
+                format!("is declared in {}, which {why}", file_name(&target.path))
+            } else if !here && !reach.own.contains(&target.path) {
+                "is declared outside the open folders".to_owned()
             } else {
                 match fixed_name(&file, target.decl, decl) {
-                    Some(why) => why,
+                    Some(why) => why.to_owned(),
                     None => continue,
                 }
             };
@@ -184,208 +271,361 @@ impl Project<'_> {
     }
 
     /// The places that change when what stands at `offset` is called `new`,
-    /// or why it cannot be. `files` are the files that may change.
+    /// or why it cannot be.
     pub fn rename(
         &self,
-        files: &[PathBuf],
+        reach: &Reach,
         path: &Path,
         offset: usize,
         new: &str,
     ) -> Result<Vec<Place>, String> {
-        let (targets, old) = self.renamable(files, path, offset)?;
+        let (targets, old) = self.renamable(reach, path, offset)?;
         if new == old {
             return Ok(Vec::new());
         }
         if !is_identifier(new) {
             return Err(format!("`{new}` cannot be a name in Nitpick"));
         }
-        let family: BTreeSet<Target> = targets.into_iter().collect();
-        let mut places = Places::new();
-        let mut open = vec![family];
+        let files = reach.all();
+        let mut change = Change {
+            old: &old,
+            new,
+            local: targets.iter().all(|t| self.is_local(t)),
+            targets: BTreeSet::new(),
+            places: Places::new(),
+        };
+        self.check_whole(&files, &targets, &change)?;
+        let mut open = vec![targets.into_iter().collect::<BTreeSet<Target>>()];
         while let Some(family) = open.pop() {
-            let found = self.occurrences(files, &family);
+            let found = self.occurrences(&files, &family);
             if let Some(first) = found.unclear.first() {
-                let more = match found.unclear.len() {
-                    1 => String::new(),
-                    n => format!(", nor {} more", n - 1),
-                };
-                return Err(format!(
-                    "cannot tell whether `{old}` at {} is the same{more}",
-                    self.shown(first)
-                ));
+                return Err(self.unclear(&old, first, found.unclear.len()));
             }
             for target in &family {
-                self.check_free(files, target, &found.places, new)?;
-                if let Some(file) = self.file(&target.path) {
-                    let span = &file.decls[target.decl].name_span;
-                    places.insert((target.path.clone(), span.start, span.end));
-                }
+                self.check_language(&files, target, new)?;
             }
-            places.extend(found.places);
+            change.places.extend(found.places);
+            change
+                .places
+                .extend(family.iter().filter_map(|t| self.declared_at(t)));
+            change.targets.extend(family);
             // `x` in `(Point { x, y })` is also a local of the same name.
             open.extend(found.bound.into_iter().map(|t| BTreeSet::from([t])));
         }
-        Ok(listed(places))
+        let kept = |at: &&(PathBuf, usize, usize)| !change.local && reach.fixed.contains_key(&at.0);
+        if let Some(at) = change.places.iter().find(kept) {
+            let why = &reach.fixed[&at.0];
+            return Err(format!(
+                "`{old}` is used at {}, which {why}",
+                self.shown(at)
+            ));
+        }
+        self.try_out(&files, &change)?;
+        Ok(listed(change.places))
     }
 
-    /// Refuses `new` for `target` when another declaration of that name would
-    /// be meant at one of its `places`, or `target` where another is meant now.
-    fn check_free(
+    fn unclear(&self, name: &str, first: &(PathBuf, usize, usize), count: usize) -> String {
+        let more = match count {
+            1 => String::new(),
+            n => format!(", nor {} more", n - 1),
+        };
+        let lost = self
+            .lost_import(&first.0)
+            .map_or(String::new(), |lost| format!(": `{lost}` is not found"));
+        let at = self.shown(first);
+        format!("cannot tell whether `{name}` at {at} is the same{more}{lost}")
+    }
+
+    /// Refuses when a file may use one of the names where it cannot be seen:
+    /// behind a bracket too many, or in a comment that was never closed.
+    fn check_whole(
         &self,
         files: &[PathBuf],
-        target: &Target,
-        places: &Places,
-        new: &str,
+        targets: &[Target],
+        change: &Change<'_>,
     ) -> Result<(), String> {
-        let Some(file) = self.file(&target.path) else {
-            return Ok(());
+        let own: BTreeSet<&PathBuf> = targets.iter().map(|t| &t.path).collect();
+        let files: Vec<&PathBuf> = match change.local {
+            true => own.iter().copied().collect(),
+            false => files.iter().collect(),
         };
-        let decl = &file.decls[target.decl];
-        let taken = |other: &Target| {
-            Err(match self.file(&other.path) {
-                _ if other.is_prelude() => format!("`{new}` belongs to the language"),
-                Some(file) => {
-                    let span = &file.decls[other.decl].name_span;
-                    let at = (other.path.clone(), span.start, span.end);
-                    format!("`{new}` is already declared at {}", self.shown(&at))
-                }
-                None => format!("`{new}` is already declared"),
-            })
-        };
-        match decl.kind {
-            DeclKind::Field | DeclKind::Variant | DeclKind::AssocType => {
-                return self
-                    .member_named(&target.path, target, new)
-                    .map_or(Ok(()), |other| taken(&other));
-            }
-            DeclKind::Function if decl.parent.is_some() => {
-                return self
-                    .member_named(&target.path, target, new)
-                    .map_or(Ok(()), |other| taken(&other));
-            }
-            DeclKind::Label | DeclKind::Macro => {
-                let other = file
-                    .named(new)
-                    .iter()
-                    .find(|&&i| file.decls[i].kind == decl.kind);
-                return other.map_or(Ok(()), |&i| taken(&Target::new(&target.path, i)));
-            }
-            _ => {}
-        }
-        let inside = |file: &FileNames, scope: usize| {
-            let mut next = Some(scope);
-            while let Some(index) = next {
-                if index == decl.scope {
-                    return true;
-                }
-                next = file.scopes[index].parent;
-            }
-            false
-        };
-        let local = decl.kind.is_local();
-        if !local || decl.kind == DeclKind::TypeParameter {
-            // A program may not declare a name the language has.
-            if COMPILER_NAMES.contains(&new) {
-                return Err(format!("`{new}` belongs to the language"));
-            }
-            if let Some(other) = in_prelude(new) {
-                return taken(&other);
-            }
-        }
-        let clashes = |other: &Target| {
-            if other.is_prelude() {
-                return false;
-            }
-            !local || (other.path == target.path && inside(&file, file.decls[other.decl].scope))
-        };
-        // Where the name is declared.
-        let same_scope = file.named(new).iter().copied().find(|&i| {
-            let other = &file.decls[i];
-            other.scope == decl.scope && other.kind != DeclKind::Label
-        });
-        if let Some(other) = same_scope {
-            return taken(&Target::new(&target.path, other));
-        }
-        // Where it is used.
-        for (path, start, end) in places {
-            let Some(at) = self.file(path) else { continue };
-            let Some(used) = at.uses.iter().find(|u| u.span == (*start..*end)) else {
-                continue;
-            };
-            if !stands_alone(&used.role) {
-                continue;
-            }
-            let wanted = As::of(&used.role);
-            if let Some(other) = self.lookup(path, &at, used.scope, *start, new, wanted) {
-                if clashes(&other) {
-                    return taken(&other);
-                }
-            }
-        }
-        // Where the new name is used for something else now.
-        let own = [target.path.clone()];
-        for path in if local { &own[..] } else { files } {
-            if !self.mentions(path, new)
-                || !(local || path == &target.path || self.program(path).contains(&target.path))
-            {
-                continue;
-            }
-            let Some(at) = self.file(path) else { continue };
-            for (i, used) in at.uses.iter().enumerate() {
-                if at.text(&used.span) != new
-                    || !stands_alone(&used.role)
-                    || (local && (!inside(&at, used.scope) || used.span.start < decl.visible_from))
-                {
+        for path in files {
+            for name in [change.old, change.new] {
+                if !self.mentions(path, name) {
                     continue;
                 }
-                let nearer = self.meaning(path, &at, i).targets().iter().any(|t| {
-                    t.path == *path && {
-                        let other = &at.decls[t.decl];
-                        if local {
-                            inside(&at, other.scope)
-                        } else {
-                            other.kind.is_local()
-                        }
-                    }
+                let Some(file) = self.file(path) else {
+                    continue;
+                };
+                let half = unfinished(&file.source);
+                let swallowed = |u: &&Unfinished| {
+                    matches!(u.what, Half::Comment | Half::Text)
+                        && has_word(file.text(&u.span), name)
+                };
+                let bracket = |u: &&Unfinished| matches!(u.what, Half::Open | Half::Close);
+                let named = || {
+                    file.decls.iter().any(|d| d.name == name)
+                        || file.uses.iter().any(|u| file.text(&u.span) == name)
+                };
+                let found = half.iter().find(swallowed).or_else(|| {
+                    let unpaired = half.iter().find(bracket)?;
+                    // A comment that goes on to the end has taken the partner.
+                    let cause = half.first().unwrap_or(unpaired);
+                    (named() && (change.local || self.may_see(path, &own))).then_some(cause)
                 });
-                if !nearer {
-                    let place = (path.clone(), used.span.start, used.span.end);
-                    return Err(format!(
-                        "`{new}` already means something else at {}",
-                        self.shown(&place)
-                    ));
+                if let Some(found) = found {
+                    return Err(self.half_written(name, path, &file, found));
                 }
             }
         }
         Ok(())
     }
 
+    fn half_written(&self, name: &str, path: &Path, file: &FileNames, at: &Unfinished) -> String {
+        let bracket = file.text(&at.span);
+        let (what, how) = match at.what {
+            Half::Comment => ("comment".to_owned(), "is not closed"),
+            Half::Text => ("text".to_owned(), "is not closed"),
+            Half::Open => (format!("`{bracket}`"), "is not closed"),
+            Half::Close => (format!("`{bracket}`"), "closes nothing"),
+        };
+        let line = line_of(&file.source, at.span.start);
+        let file = file_name(path);
+        format!("`{name}` may be used in {file}, where the {what} at line {line} {how}")
+    }
+
+    /// Refuses the names that the language keeps for itself where `target` is
+    /// declared.
+    fn check_language(&self, files: &[PathBuf], target: &Target, new: &str) -> Result<(), String> {
+        let Some(file) = self.file(&target.path) else {
+            return Ok(());
+        };
+        let decl = &file.decls[target.decl];
+        let method = is_method(&file, decl);
+        let reserved = match decl.kind {
+            DeclKind::Field | DeclKind::Variant => false,
+            DeclKind::TypeParameter => true,
+            kind => !kind.is_local() && !method,
+        };
+        let module = decl.kind == DeclKind::Module;
+        if reserved && (COMPILER_NAMES.contains(&new) || in_prelude(new).is_some())
+            || module && new == "std"
+        {
+            return Err(format!("`{new}` belongs to the language"));
+        }
+        let entry = decl.kind == DeclKind::Function && matches!(new, "main" | "failsafe");
+        if entry && (decl.scope != 0 || self.importers(files, &target.path).len() > 1) {
+            let what = match new {
+                "main" => "starts with",
+                _ => "ends with after an error",
+            };
+            return Err(format!(
+                "`{new}` is the function a program {what}, at the top of its first file"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the files as they would be, and refuses the new name when another
+    /// declaration has it already or when a name would mean something else.
+    fn try_out(&self, files: &[PathBuf], change: &Change<'_>) -> Result<(), String> {
+        let mut changed = BTreeMap::new();
+        let mut edits: BTreeMap<&PathBuf, Vec<Span>> = BTreeMap::new();
+        for (path, start, end) in &change.places {
+            edits.entry(path).or_default().push(*start..*end);
+        }
+        for (path, spans) in edits {
+            let Some(file) = self.file(path) else {
+                continue;
+            };
+            let mut text = String::with_capacity(file.source.len());
+            let mut done = 0;
+            for span in spans {
+                text.push_str(&file.source[done..span.start]);
+                text.push_str(change.new);
+                done = span.end;
+            }
+            text.push_str(&file.source[done..]);
+            changed.insert(path.clone(), Arc::new(FileNames::read(text)));
+        }
+        let tried = Tried {
+            files: self.files,
+            changed,
+        };
+        let after = Project::new(&tried);
+        for target in &change.targets {
+            if let Some(other) = after.rival(files, target, &change.targets) {
+                return Err(self.not_free(change.new, &other));
+            }
+        }
+        for path in tried.changed.keys() {
+            self.check_lists(&after, path, change)?;
+        }
+        let own: BTreeSet<&PathBuf> = change.targets.iter().map(|t| &t.path).collect();
+        for path in files {
+            let concerns = match change.local {
+                true => own.contains(path),
+                false => self.mentions(path, change.old) || self.mentions(path, change.new),
+            };
+            if concerns {
+                self.check_meanings(&after, path, &own, change)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A parameter hides a type or a constant of its name in the whole list,
+    /// where only types and constants can be meant.
+    fn check_lists(
+        &self,
+        after: &Project<'_>,
+        path: &Path,
+        change: &Change<'_>,
+    ) -> Result<(), String> {
+        let Some((was, file)) = self.file(path).zip(after.file(path)) else {
+            return Ok(());
+        };
+        for &i in file.named(change.new) {
+            let decl = &file.decls[i];
+            let list = file.scopes[decl.scope]
+                .owner
+                .and_then(|f| file.decls[f].params.clone())
+                .filter(|list| {
+                    decl.kind == DeclKind::Parameter && list.contains(&decl.name_span.start)
+                });
+            let Some(list) = list else { continue };
+            let in_type = |u: &Use| {
+                u.role == Role::Type
+                    && list.contains(&u.span.start)
+                    && file.text(&u.span) == change.new
+            };
+            let Some(used) = file.uses.iter().position(in_type) else {
+                continue;
+            };
+            if change.targets.contains(&Target::new(path, i)) {
+                let span = &was.uses[used].span;
+                return Err(self.means_something(change.new, path, span));
+            }
+            if was.text(&was.uses[used].span) == change.old {
+                return Err(self.not_free(change.new, &Target::new(path, i)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every use of the old and of the new name in one file has to mean what it
+    /// meant, or to have been renamed with what it means.
+    fn check_meanings(
+        &self,
+        after: &Project<'_>,
+        path: &PathBuf,
+        own: &BTreeSet<&PathBuf>,
+        change: &Change<'_>,
+    ) -> Result<(), String> {
+        let (old, new) = (change.old, change.new);
+        let Some((was, now)) = self.file(path).zip(after.file(path)) else {
+            return Ok(());
+        };
+        if was.uses.len() != now.uses.len() || was.decls.len() != now.decls.len() {
+            let file = file_name(path);
+            return Err(format!(
+                "{file} would be read differently with `{new}` in it"
+            ));
+        }
+        // What is reached through a value whose type is not known.
+        let by_dot = change.targets.iter().any(|t| {
+            matches!(
+                self.kind(t),
+                Some(
+                    DeclKind::Function | DeclKind::Field | DeclKind::Variant | DeclKind::AssocType
+                )
+            )
+        });
+        for (i, used) in was.uses.iter().enumerate() {
+            let name = was.text(&used.span);
+            if name != old && name != new {
+                continue;
+            }
+            let (meant, means) = (self.meaning(path, &was, i), after.meaning(path, &now, i));
+            if meant == means {
+                let hidden = match used.role {
+                    Role::Member | Role::FieldOf(_) => by_dot,
+                    Role::Unclear | Role::Pattern(_) => true,
+                    _ => false,
+                };
+                if name == new
+                    && meant == Meaning::Unknown
+                    && hidden
+                    && (change.local || self.may_see(path, own))
+                {
+                    let at = (path.clone(), used.span.start, used.span.end);
+                    return Err(format!(
+                        "cannot tell what `{new}` at {} is",
+                        self.shown(&at)
+                    ));
+                }
+                continue;
+            }
+            let renamed = change
+                .places
+                .contains(&(path.clone(), used.span.start, used.span.end));
+            let meant = meant.targets();
+            let other = means
+                .clone()
+                .targets()
+                .into_iter()
+                .find(|t| !meant.contains(t));
+            return Err(match other.filter(|_| renamed) {
+                Some(other) => self.not_free(new, &other),
+                None if renamed && means == Meaning::BuiltIn => {
+                    format!("`{new}` belongs to the language")
+                }
+                None => self.means_something(name, path, &used.span),
+            });
+        }
+        Ok(())
+    }
+
+    fn means_something(&self, name: &str, path: &Path, span: &Span) -> String {
+        let at = self.shown(&(path.to_path_buf(), span.start, span.end));
+        format!("`{name}` already means something else at {at}")
+    }
+
+    /// Why a name is not free. The declaration that has it keeps its line when
+    /// other names of its file change, so it is looked up in the present file.
+    fn not_free(&self, name: &str, other: &Target) -> String {
+        match self.declared_at(other) {
+            _ if other.is_prelude() => format!("`{name}` belongs to the language"),
+            Some(at) => format!("`{name}` is already declared at {}", self.shown(&at)),
+            None => format!("`{name}` is already declared"),
+        }
+    }
+
     /// `parser.npk:12`
     fn shown(&self, (path, start, _): &(PathBuf, usize, usize)) -> String {
-        let line = self.file(path).map_or(1, |file| {
-            1 + file.source[..*start]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-        });
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        format!("{name}:{line}")
+        let line = self
+            .file(path)
+            .map_or(1, |file| line_of(&file.source, *start));
+        format!("{}:{line}", file_name(path))
     }
 }
 
-/// Whether a name is looked up in the scopes around it.
-fn stands_alone(role: &Role) -> bool {
-    matches!(
-        role,
-        Role::Plain | Role::Type | Role::Pattern(_) | Role::Imported(_)
-    )
+fn line_of(source: &str, offset: usize) -> usize {
+    let before = source.as_bytes().iter().take(offset);
+    1 + before.filter(|b| **b == b'\n').count()
 }
 
-fn is_method(file: &FileNames, decl: &Decl) -> bool {
-    decl.kind == DeclKind::Function
-        && decl
-            .parent
-            .is_some_and(|p| matches!(file.decls[p].kind, DeclKind::Trait | DeclKind::Impl))
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// Whether `name` stands in a text as a word of its own.
+fn has_word(text: &str, name: &str) -> bool {
+    let of_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].ends_with(of_word) && !text[at + name.len()..].starts_with(of_word)
+    })
 }
 
 fn listed(places: Places) -> Vec<Place> {

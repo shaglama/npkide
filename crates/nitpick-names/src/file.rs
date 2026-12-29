@@ -387,6 +387,36 @@ impl FileNames {
         found
     }
 
+    /// Where one more name goes into the braces of the import at `span`, and
+    /// how it is written there: behind the last name, in the way of the list.
+    pub(crate) fn one_more_in(&self, span: &Span, name: &str) -> Option<(usize, String)> {
+        let inside = self.tokens_before(span.start)..self.tokens_before(span.end);
+        let close = inside.rev().find(|&i| self.is(i, SyntaxKind::RBrace))?;
+        let last = close.checked_sub(1)?;
+        let end = self.token_end(last);
+        if self.is(last, SyntaxKind::LBrace) {
+            return Some((end, name.to_owned()));
+        }
+        let comma = self.is(last, SyntaxKind::Comma);
+        let start = self.token_start(last - usize::from(comma));
+        let line = self.source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let before = &self.source[line..start];
+        let space = match before.trim().is_empty() && line > span.start {
+            true if self.source[..line].ends_with("\r\n") => format!("\r\n{before}"),
+            true => format!("\n{before}"),
+            false => " ".to_owned(),
+        };
+        let text = match comma {
+            true => format!("{space}{name},"),
+            false => format!(",{space}{name}"),
+        };
+        Some((end, text))
+    }
+
+    fn is(&self, i: usize, kind: SyntaxKind) -> bool {
+        self.token(i).is_some_and(|(k, _)| k == kind)
+    }
+
     /// The name used at `offset`, which may also be right behind it.
     pub fn use_at(&self, offset: usize) -> Option<usize> {
         let i = self.uses.partition_point(|u| u.span.end < offset);
@@ -615,10 +645,16 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Records the names in a type.
+    /// Records the names in a type. The rule in a `limit<…>` in front of one is
+    /// looked up like a value.
     fn types(&mut self, range: Range<usize>) {
-        for i in range {
-            self.name_as(i, Role::Type);
+        let mut rule = range.start;
+        for i in range.clone() {
+            if self.word(i) == "limit" && self.is(i + 1, SyntaxKind::LAngle) {
+                rule = matching_angle(self.tokens, i + 1, range.end).unwrap_or(i);
+            }
+            let role = if i < rule { Role::Plain } else { Role::Type };
+            self.name_as(i, role);
         }
     }
 
@@ -1599,4 +1635,12 @@ impl<'a> Reader<'a> {
 
 fn is_word(kind: SyntaxKind) -> bool {
     matches!(kind, SyntaxKind::Ident | SyntaxKind::Keyword)
+}
+
+/// Whether a function belongs to a type, not to a module.
+pub(crate) fn is_method(file: &FileNames, decl: &Decl) -> bool {
+    decl.kind == DeclKind::Function
+        && decl
+            .parent
+            .is_some_and(|p| matches!(file.decls[p].kind, DeclKind::Trait | DeclKind::Impl))
 }

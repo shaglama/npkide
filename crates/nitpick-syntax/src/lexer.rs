@@ -1127,6 +1127,97 @@ fn push_template_code<'a>(
     }
 }
 
+/// Something in a text that is only half written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub what: Half,
+    /// Everything the comment or the text has swallowed, or the bracket.
+    pub span: std::ops::Range<usize>,
+}
+
+/// What [`Unfinished`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Half {
+    /// A comment without its `*/`.
+    Comment,
+    /// A string, a template literal or a character without its quote.
+    Text,
+    /// A bracket that nothing closes.
+    Open,
+    /// A bracket that closes nothing.
+    Close,
+}
+
+/// What is only half written in `source`: every comment and text without an
+/// end, and then the first bracket without a partner. What such a comment or
+/// text has swallowed was meant as code, and behind such a bracket the blocks
+/// are not what they look like.
+pub fn unfinished(source: &str) -> Vec<Unfinished> {
+    let (tokens, scanner) = scan_all(source);
+    let whole = |at: usize| {
+        let i = tokens.partition_point(|t| t.end as usize <= at);
+        tokens
+            .get(i)
+            .map_or(at..source.len(), |t| t.start as usize..t.end as usize)
+    };
+    let mut found: Vec<Unfinished> = Vec::new();
+    for diag in &scanner.diags {
+        let what = match diag.code {
+            "NITPICK-LEX-002" => Half::Comment,
+            "NITPICK-LEX-005" | "NITPICK-LEX-006" => Half::Text,
+            "NITPICK-LEX-008" if diag.message.starts_with("unterminated") => Half::Text,
+            _ => continue,
+        };
+        // Inside a template literal the whole literal is one token, so only
+        // the part from the comment or the text on is meant.
+        let span = diag.start..whole(diag.start).end.max(diag.end);
+        found.push(Unfinished { what, span });
+    }
+    // The compiler's lexer has nothing to say about an `&{` without its `}`.
+    let open = scanner
+        .template_code
+        .iter()
+        .filter(|c| c.end == source.len());
+    if let (true, Some(code)) = (found.is_empty(), open.min_by_key(|c| c.start)) {
+        let span = whole(code.start.saturating_sub(1));
+        found.push(Unfinished {
+            what: Half::Text,
+            span,
+        });
+    }
+    found.extend(unpaired(&tokens_with_code(source)));
+    found
+}
+
+/// The first bracket without a partner.
+fn unpaired(tokens: &[TokenAt<'_>]) -> Option<Unfinished> {
+    let half = |what: Half, t: &TokenAt<'_>| {
+        Some(Unfinished {
+            what,
+            span: t.start..t.end,
+        })
+    };
+    let mut open: Vec<&TokenAt<'_>> = Vec::new();
+    for t in tokens {
+        let partner = match t.kind {
+            SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace => {
+                open.push(t);
+                continue;
+            }
+            SyntaxKind::RParen => SyntaxKind::LParen,
+            SyntaxKind::RBracket => SyntaxKind::LBracket,
+            SyntaxKind::RBrace => SyntaxKind::LBrace,
+            _ => continue,
+        };
+        match open.pop() {
+            Some(last) if last.kind == partner => {}
+            Some(last) => return half(Half::Open, last),
+            None => return half(Half::Close, t),
+        }
+    }
+    open.first().and_then(|first| half(Half::Open, first))
+}
+
 /// Whether what is typed at `offset` goes into a comment, a string or a
 /// character. The code inside a template literal's `&{ ... }` is code.
 pub fn in_prose(source: &str, offset: usize) -> bool {
@@ -1914,6 +2005,52 @@ mod tests {
         // Not on the edge of a character, or behind the end.
         assert!(!in_prose("\"é\"", 2));
         assert!(!in_prose("\"", 9));
+    }
+
+    #[test]
+    fn half_written_text_is_told_from_what_ends() {
+        let seen = |source: &str| -> Vec<(Half, String)> {
+            let found = unfinished(source).into_iter();
+            found.map(|u| (u.what, source[u.span].to_owned())).collect()
+        };
+        for whole in [
+            "",
+            "func:f = int32() { pass `a &{g(\"}\")} b`; };",
+            "/* { */ // {\n\"{\" '{' r\"{\" \"\"\"\n{\"\"\" `{`",
+            // A wrong escape is an error, and the string still ends.
+            "\"\\q\"",
+            // More than one character, but both quotes are there.
+            "'ab'",
+        ] {
+            assert_eq!(seen(whole), [], "{whole}");
+        }
+        for (source, what, text) in [
+            ("a /* b\nc", Half::Comment, "/* b\nc"),
+            ("a `b\nc", Half::Text, "`b\nc"),
+            ("a `b &{c d", Half::Text, "`b &{c d"),
+            ("a `b &{\"c} d`; e", Half::Text, "\"c} d`; e"),
+            ("a \"\"\"b\nc", Half::Text, "\"\"\"b\nc"),
+            ("a r\"b\nc", Half::Text, "r\"b\nc"),
+            // A plain string stops at the end of its line.
+            ("a \"b c;\nd", Half::Text, "\"b c;"),
+            ("a 'b\nc", Half::Text, "'b"),
+            ("{ ( [ ] )", Half::Open, "{"),
+            ("{ ( ; }", Half::Open, "("),
+            ("{ } }", Half::Close, "}"),
+            ("`&{ f(x }`", Half::Open, "("),
+        ] {
+            assert_eq!(seen(source), [(what, text.to_owned())], "{source}");
+        }
+        // Every text without an end, and the bracket it leaves open.
+        assert_eq!(
+            seen("{ \"a;\n \"b;\n /* }"),
+            [
+                (Half::Text, "\"a;".to_owned()),
+                (Half::Text, "\"b;".to_owned()),
+                (Half::Comment, "/* }".to_owned()),
+                (Half::Open, "{".to_owned()),
+            ]
+        );
     }
 
     #[test]

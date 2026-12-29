@@ -239,6 +239,13 @@ const symbols: monaco.languages.DocumentSymbolProvider = {
 
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
+/** A file whose text is another one than the question was asked with. */
+function overtaken(before: Texts, now: Texts): string | undefined {
+  if (before.relPath !== now.relPath || before.content !== now.content) return now.relPath;
+  const drafts = Object.keys({ ...before.moduleDrafts, ...now.moduleDrafts });
+  return drafts.find((path) => before.moduleDrafts[path] !== now.moduleDrafts[path]);
+}
+
 /** Renames everywhere, or changes nothing and says why. The changed files are
  *  unsaved then, so that the person can look at them and undo each. */
 async function renameTo(
@@ -263,11 +270,14 @@ async function renameTo(
       edits: file.edits.map(textEdit),
     });
   }
-  // A text can have changed since the daemon read it.
-  const stale = changes.find(({ doc, edits }) =>
-    edits.some(({ range }) => doc.model.getValueInRange(range) !== here.name),
-  );
-  if (stale) return `${stale.doc.path} changed meanwhile. Nothing was renamed; try again.`;
+  // A text can have changed since the daemon read it: someone typed, and the
+  // new text may use the name as well, or another program wrote the file.
+  const stale =
+    overtaken(at.texts, at.bench.texts(at.doc)) ??
+    changes.find(({ doc, edits }) =>
+      edits.some(({ range }) => doc.model.getValueInRange(range) !== here.name),
+    )?.doc.path;
+  if (stale) return `${stale} changed meanwhile. Nothing was renamed; try again.`;
   let places = 0;
   for (const { doc, edits } of changes) {
     doc.model.pushStackElement();

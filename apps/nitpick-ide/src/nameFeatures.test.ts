@@ -62,7 +62,11 @@ beforeEach(() => {
   });
   connect({
     documentOf: (model) => documents.of(model.uri),
-    texts: (doc) => ({ relPath: doc.path, content: doc.model.getValue(), moduleDrafts: {} }),
+    texts: (doc) => ({
+      relPath: doc.path,
+      content: doc.model.getValue(),
+      moduleDrafts: documents.moduleDrafts(doc),
+    }),
     load: async (path) => {
       const text = disk[path];
       return documents.get(path) ?? (text === undefined ? null : documents.add(path, text, "1"));
@@ -127,6 +131,32 @@ describe("a rename", () => {
     await rename("double");
     expect(text("a.npk")).toBe("raw twice(1);\ntwice");
     expect(said).toEqual(["b.npk changed meanwhile. Nothing was renamed; try again."]);
+  });
+
+  it("changes nothing when something was typed while it was worked out", async () => {
+    disk = { "b.npk": "func:twice = 1;" };
+    const type = (path: string, line: string) => {
+      const model = documents.get(path)!.model;
+      const end = monaco.Range.fromPositions(model.getFullModelRange().getEndPosition());
+      model.pushEditOperations([], [{ range: end, text: line }], () => null);
+    };
+    // The edits still fit, but would leave out what was typed.
+    let renamed = rename("double");
+    type("a.npk", "\ntwice");
+    await renamed;
+    expect(text("a.npk")).toBe("raw twice(1);\ntwice\ntwice");
+    expect(said).toEqual(["a.npk changed meanwhile. Nothing was renamed; try again."]);
+    // In a file that nothing would have been renamed in as well.
+    documents.add("c.npk", "mod:c;", "1");
+    renamed = rename("double");
+    type("c.npk", "\ntwice");
+    await renamed;
+    expect(text("a.npk")).toBe("raw twice(1);\ntwice\ntwice");
+    expect(said[1]).toBe("c.npk changed meanwhile. Nothing was renamed; try again.");
+    // The next try has it all.
+    await rename("double");
+    expect(said[2]).toMatch(/^Renamed twice to double/);
+    expect(asked.at(-1)).toMatchObject({ moduleDrafts: { "c.npk": "mod:c;\ntwice" } });
   });
 
   it("says why it is refused", async () => {

@@ -54,6 +54,28 @@ pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     }
 }
 
+/// What stands in the folder where a project begins.
+const PROJECT_TOP: &[&str] = &[
+    ".git",
+    "nitpick.toml",
+    "Cargo.toml",
+    "package.json",
+    "CMakeLists.txt",
+    "Makefile",
+];
+
+/// Whether a folder of this name holds what tools have put there and no source
+/// of the project. `beside` says whether something of a name stands next to
+/// it: a project's own `target`, `build` and `dist` are filled by its build,
+/// and further down, as in `src/target`, these are names like any other.
+pub fn is_filled_by_tools(name: &str, beside: impl Fn(&str) -> bool) -> bool {
+    match name {
+        "node_modules" => true,
+        "target" | "build" | "dist" => PROJECT_TOP.iter().any(|top| beside(top)),
+        _ => false,
+    }
+}
+
 /// The formatter widths the settings accept. A width given with one format
 /// request is held to the same range.
 pub const FORMATTER_MAX_WIDTH: std::ops::RangeInclusive<u32> = 60..=200;
@@ -616,6 +638,21 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project's build fills `target` next to what makes the folder a
+    /// project. The same name further down is the project's own.
+    #[test]
+    fn tools_fill_the_folders_where_a_project_begins() {
+        let begins = |name: &str| name == "nitpick.toml";
+        let does_not = |_: &str| false;
+        for name in ["target", "build", "dist"] {
+            assert!(is_filled_by_tools(name, begins), "{name}");
+            assert!(!is_filled_by_tools(name, does_not), "{name}");
+        }
+        assert!(is_filled_by_tools("node_modules", does_not));
+        assert!(!is_filled_by_tools("src", begins));
+        assert!(!is_filled_by_tools("builds", begins));
+    }
 
     /// The user's file is the one place trusted to name programs to run, so
     /// it must never be found relative to the current folder, which may be a

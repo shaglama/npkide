@@ -138,7 +138,7 @@ pub(crate) fn rename(state: &LspState, params: &Value) -> Result<Value, (i32, St
             edits.push(json!({"range": range, "newText": new}));
         }
     }
-    Ok(json!({ "changes": changes }))
+    Ok(state.workspace_edit(changes))
 }
 
 pub(crate) fn workspace_symbols(state: &LspState, query: &str) -> Vec<Value> {

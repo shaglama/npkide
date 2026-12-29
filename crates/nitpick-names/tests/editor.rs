@@ -225,6 +225,177 @@ fn references_and_renames_cover_the_project_and_unsaved_text() {
     assert_eq!(marks("break ou|ter"), (2, 1));
 }
 
+/// A rename that leaves out a file breaks the program without a word, so every
+/// file that uses the name is changed, or the rename is refused.
+#[test]
+fn a_rename_leaves_no_file_out() {
+    let util = "mod:util;\npub func:helper = int32() never fails { pass 1i32; };\n";
+    let uses = |import: &str| {
+        format!(
+            "mod:uses;\nuse \"{import}\".*;\nfunc:f = int32() never fails {{ pass helper(); }};\n"
+        )
+    };
+    let mut work = Work::new();
+    work.write("nitpick.toml", "");
+    work.write("src/util.npk", util);
+    // An ordinary folder, whatever it is called.
+    work.write("src/target/uses.npk", &uses("../util.npk"));
+    let path = work.path("src/util.npk");
+    let renamed = |work: &Work, path: &Path| {
+        let text = fs::read_to_string(path).must("the file");
+        let places = work.editor().rename(path, at(&text, "func:|helper"), "aid");
+        places.map(|places| work.shown(&places))
+    };
+    let own = ["src/target/uses.npk:3 helper", "src/util.npk:2 helper"];
+    assert_eq!(renamed(&work, &path), Ok(own.map(str::to_owned).to_vec()));
+    let found = |work: &Work, path: &Path| {
+        let text = fs::read_to_string(path).must("the file");
+        let places = work
+            .editor()
+            .references(path, at(&text, "func:|helper"), true);
+        work.shown(&places)
+    };
+    assert_eq!(found(&work, &path), own);
+
+    // Output of a build that nothing imports is nobody's source.
+    work.write("target/copy/uses.npk", &uses("../../src/util.npk"));
+    work.store.forget(&path);
+    assert_eq!(found(&work, &path), own);
+
+    // A package of the project's is read, and changed where it comes from.
+    work.write(".nitpick/lib/pack/pack.npk", util);
+    work.write(".nitpick/lib/more/more.npk", &uses("../pack/pack.npk"));
+    work.write(
+        "src/program.npk",
+        "mod:program;\nuse \"../.nitpick/lib/more/more.npk\".*;\n",
+    );
+    work.store.forget(&path);
+    let pack = work.path(".nitpick/lib/pack/pack.npk");
+    assert_eq!(
+        found(&work, &pack),
+        [
+            ".nitpick/lib/more/more.npk:3 helper",
+            ".nitpick/lib/pack/pack.npk:2 helper",
+        ]
+    );
+    assert_eq!(
+        renamed(&work, &pack),
+        Err(
+            "`helper` is declared in pack.npk, which lies in the hidden folder `.nitpick`"
+                .to_owned()
+        )
+    );
+    // What is local to one of its functions concerns nobody else.
+    work.write(
+        ".nitpick/lib/pack/pack.npk",
+        "mod:pack;\nfunc:g = int32(int32:n) { pass n; };\n",
+    );
+    work.store.forget(&pack);
+    let local = work
+        .editor()
+        .rename(&pack, "mod:pack;\nfunc:g = int32(int32:".len(), "m");
+    assert_eq!(local.map(|places| places.len()), Ok(2));
+
+    // A file open in the editor that lies elsewhere.
+    let elsewhere = tempfile::tempdir().must("a folder");
+    let other = elsewhere.path().join("other.npk");
+    let import = path.display().to_string();
+    fs::write(&other, uses(&import)).must("a file");
+    work.open.set(other.clone(), uses(&import));
+    assert_eq!(
+        renamed(&work, &path),
+        Err("`helper` is used at other.npk:3, which lies outside the open folders".to_owned())
+    );
+    work.open.close(&other);
+
+    // A comment in Latin-1 would be written back as something else.
+    let latin = work.path("src/latin.npk");
+    let mut bytes = b"// caf\xe9\n".to_vec();
+    bytes.extend(uses("./util.npk").replace("uses;", "latin;").bytes());
+    fs::write(&latin, &bytes).must("a file");
+    work.store.forget(&latin);
+    assert_eq!(
+        renamed(&work, &path),
+        Err("`helper` is used in src/latin.npk, which is not UTF-8 text".to_owned())
+    );
+    assert_eq!(
+        work.editor()
+            .references(&path, at(util, "func:|helper"), true)
+            .len(),
+        3
+    );
+    // One that does not use it is in nobody's way.
+    fs::write(&latin, b"// helper caf\xe9\nmod:latin;\n").must("a file");
+    work.store.forget(&latin);
+    assert_eq!(renamed(&work, &path), Ok(own.map(str::to_owned).to_vec()));
+}
+
+/// The compiler takes a file and a link to it for two modules. What one path
+/// says of a name, the other says of another.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_also_read_through_a_link_is_not_renamed_in() {
+    let work = Work::new();
+    let util = "mod:util;\npub func:helper = int32(int32:n) never fails { pass n; };\n";
+    work.write("src/util.npk", util);
+    work.write(
+        "tests/uses.npk",
+        "mod:uses;\nuse \"./util.npk\".*;\nfunc:f = int32() never fails { pass helper(1i32); };\n",
+    );
+    let (real, link) = (work.path("src/util.npk"), work.path("tests/util.npk"));
+    std::os::unix::fs::symlink("../src/util.npk", &link).must("a link");
+    let rename = |path: &Path, around: &str| {
+        let places = work.editor().rename(path, at(util, around), "aid");
+        places.map(|places| places.len())
+    };
+    assert_eq!(
+        rename(&real, "func:|helper"),
+        Err("`helper` is declared in util.npk, which is also read as `tests/util.npk`, through a link".to_owned())
+    );
+    assert_eq!(
+        rename(&link, "func:|helper"),
+        Err("`helper` is declared in util.npk, which is a link to `src/util.npk`".to_owned())
+    );
+    assert_eq!(rename(&real, "int32:|n)"), Ok(2));
+
+    // Through a link, a project can hold a file that is not its own.
+    let elsewhere = tempfile::tempdir().must("a folder");
+    fs::write(elsewhere.path().join("util.npk"), util).must("a file");
+    fs::remove_file(&link).must("the link");
+    std::os::unix::fs::symlink(elsewhere.path().join("util.npk"), &link).must("a link");
+    work.store.forget(&link);
+    assert_eq!(
+        rename(&link, "func:|helper"),
+        Err("`helper` is declared in util.npk, which lies outside the open folders".to_owned())
+    );
+    assert_eq!(rename(&real, "func:|helper"), Ok(1));
+}
+
+/// Some editors end a line at a carriage return that stands alone and some do
+/// not, so a place behind one means another line to each of them.
+#[test]
+fn a_file_with_stray_carriage_returns_is_not_renamed_in() {
+    let mut work = Work::new();
+    let rename = |work: &Work, shapes: &str| {
+        work.write("lib/shapes.npk", shapes);
+        work.store.forget(&work.path("lib/shapes.npk"));
+        let main = work.path("main.npk");
+        let places = work.editor().rename(&main, at(MAIN, "raw |origin"), "zero");
+        places.map(|places| places.len())
+    };
+    assert_eq!(rename(&work, SHAPES), Ok(3));
+    assert_eq!(rename(&work, &SHAPES.replace('\n', "\r\n")), Ok(3));
+    assert_eq!(rename(&work, &format!("{SHAPES}// one\rtwo\n")), Ok(3));
+
+    let stray = format!("// one\rtwo\n{SHAPES}");
+    let refused = "`origin` is used in lib/shapes.npk behind a carriage return that ends no line, \
+                   and not every editor counts the lines after it alike; take it out first";
+    assert_eq!(rename(&work, &stray), Err(refused.to_owned()));
+    // An editor counts the lines of its own text as it sent them.
+    work.open.set(work.path("lib/shapes.npk"), stray.clone());
+    assert_eq!(rename(&work, &stray), Ok(3));
+}
+
 #[test]
 fn completion_offers_what_fits_the_place() {
     let mut work = Work::new();
@@ -349,6 +520,36 @@ fn completion_adds_the_import() {
     let (text, insert) = applied(&mut work, "main.npk", "exit q.x;", " EDG|", "EDGE");
     assert!(text.contains("use \"./lib/shapes.npk\".{Point, origin, EDGE};"));
     assert_eq!(insert, None);
+    // However the list is written.
+    for (list, longer) in [
+        ("{ Point, origin }", "{ Point, origin, EDGE }"),
+        ("{Point, origin,}", "{Point, origin, EDGE,}"),
+        ("{}", "{EDGE}"),
+        (
+            "{\n    Point,\n    origin\n}",
+            "{\n    Point,\n    origin,\n    EDGE\n}",
+        ),
+        (
+            "{\n    Point,\n    origin,\n}",
+            "{\n    Point,\n    origin,\n    EDGE,\n}",
+        ),
+        ("{\r\n\tPoint,\r\n}", "{\r\n\tPoint,\r\n\tEDGE,\r\n}"),
+        (
+            "{\n    Point, origin, // both\n}",
+            "{\n    Point, origin, EDGE, // both\n}",
+        ),
+        (
+            "{ Point // {the} point\n}",
+            "{ Point, EDGE // {the} point\n}",
+        ),
+    ] {
+        let source = |list: &str| {
+            format!("mod:list;\nuse \"./lib/shapes.npk\".{list};\nfunc:f = int32() {{ }};\n")
+        };
+        work.write("list.npk", &source(list));
+        let (text, _) = applied(&mut work, "list.npk", "int32() {", " EDG|", "EDGE");
+        assert_eq!(text, source(longer));
+    }
     // On a line of its own, behind the others or the header.
     let (text, _) = applied(&mut work, "main.npk", "exit q.x;", " edg|", "edges");
     assert!(text.contains("origin};\nuse \"./tests/deep.npk\".{edges};\nmacro"));

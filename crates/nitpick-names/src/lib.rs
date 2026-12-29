@@ -11,6 +11,7 @@ mod editor;
 mod file;
 mod project;
 mod rename;
+mod rival;
 mod store;
 mod types;
 mod unused;
@@ -22,6 +23,6 @@ pub use crate::file::{
     Binding, Decl, DeclKind, FileNames, Import, Role, Scope, ScopeKind, Source, Span, Taken, Use,
 };
 pub use crate::project::{normalise, prelude, Call, Files, Meaning, Members, Project, Target};
-pub use crate::rename::Place;
+pub use crate::rename::{Place, Reach};
 pub use crate::store::{Listing, OpenFiles, Store, Symbol, View};
 pub use crate::types::Type;
