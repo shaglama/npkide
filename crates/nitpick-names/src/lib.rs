@@ -9,6 +9,7 @@
 
 mod editor;
 mod file;
+mod move_file;
 mod project;
 mod rename;
 mod rival;
@@ -22,6 +23,7 @@ pub use crate::editor::{
 pub use crate::file::{
     Binding, Decl, DeclKind, FileNames, Import, Role, Scope, ScopeKind, Source, Span, Taken, Use,
 };
+pub use crate::move_file::{apply_edits, plan_file_moves, FileEdit};
 pub use crate::project::{normalise, prelude, Call, Files, Meaning, Members, Project, Target};
 pub use crate::rename::{Place, Reach};
 pub use crate::store::{Listing, OpenFiles, Store, Symbol, View};
