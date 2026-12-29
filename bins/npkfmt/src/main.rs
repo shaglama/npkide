@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use nitpick_fmt::NitpickFormatter;
-use nitpick_hir::WorkspaceManifestService;
+use nitpick_hir::{is_filled_by_tools, WorkspaceManifestService};
 use nitpick_proto::domain::FormatConfig;
 use similar::TextDiff;
 
@@ -24,8 +24,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "\
 USAGE: npkfmt [--check] [--diff] [--max-width N] <file or folder>...
        npkfmt --stdin [--check] [--diff] [--max-width N]
-  A folder stands for every .npk file under it, but for links, hidden folders
-  and folders called target, build, dist or node_modules.
+  A folder stands for every .npk file under it, but for links, hidden folders,
+  node_modules, and target, build and dist at the top of a project.
   --check          writes nothing; lists the files that need formatting
   --diff           writes nothing; shows what formatting would change
   --stdin          formats standard input to standard output
@@ -177,8 +177,9 @@ fn files_under(folder: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Strin
         }
     };
     entries.sort_by_key(fs::DirEntry::file_name);
+    let beside = |other: &str| entries.iter().any(|e| e.file_name() == other);
     let mut below = Vec::new();
-    for entry in entries {
+    for entry in &entries {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Ok(kind) = entry.file_type() else {
@@ -186,10 +187,7 @@ fn files_under(folder: &Path, files: &mut Vec<PathBuf>, problems: &mut Vec<Strin
         };
         if kind.is_file() && name.ends_with(".npk") {
             files.push(entry.path());
-        } else if kind.is_dir()
-            && !name.starts_with('.')
-            && !matches!(name.as_ref(), "target" | "build" | "dist" | "node_modules")
-        {
+        } else if kind.is_dir() && !name.starts_with('.') && !is_filled_by_tools(&name, beside) {
             below.push(entry.path());
         }
     }

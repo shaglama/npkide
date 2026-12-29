@@ -21,6 +21,7 @@ Who did the work:
 - **Completion** offers what fits the place: members after a dot, the remaining fields of a struct literal, the variants or errors of a `pick`, labels, import paths, and otherwise the names in reach. A name of another file brings its `use` line with it.
 - **The signature of the function being called** is shown between its parentheses, with the current parameter marked. A hover says where a name is declared and shows the comment above it.
 - **All open folders are served**, also ones added while the language server runs. Only the first one counted before. The outline has fields, variants and methods below their type.
+- **`target`, `build` and `dist` are passed over only at the top of a project**, beside `nitpick.toml`, `.git` and the like. A source folder of such a name further down, `src/build` for one, was missing everywhere: from the file list, from the search and from go to definition.
 
 ## Workbench
 

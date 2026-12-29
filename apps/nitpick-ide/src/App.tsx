@@ -63,6 +63,7 @@ import { rewrite } from "./documents.js";
 import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
 import { connectWorkbench, onMac, textEdit } from "./nameFeatures.js";
 import { findNames, type Place } from "./names.js";
+import { whyNotNamed } from "./newFile.js";
 import { monaco, publishQuickfixes } from "./nitpickMonaco.js";
 import { Trail, type Spot } from "./trail.js";
 import { changed, useWorkspace, type Document } from "./workspace.js";
@@ -930,17 +931,9 @@ export function App() {
 
   function chooseName(input: HTMLInputElement) {
     const name = input.value.trim();
-    const blocked = ["", ".", "..", ".git", ".nitpick", "target", "node_modules", "dist", "build"];
-    const validExt = /\.(npk|md|toml)$/.test(name);
-    const validNpkStem = !name.endsWith(".npk") || /(^|\/)[a-zA-Z_]\w*\.npk$/.test(name);
-    if (
-      !name ||
-      files.includes(name) ||
-      name.split("/").some((p) => blocked.includes(p)) ||
-      !validExt ||
-      !validNpkStem
-    ) {
-      input.setCustomValidity("Enter an unused workspace path (.npk, .toml, or .md), e.g. src/main.npk");
+    const wrong = whyNotNamed(name, files);
+    if (wrong) {
+      input.setCustomValidity(wrong);
       input.reportValidity();
       return;
     }

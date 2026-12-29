@@ -23,7 +23,7 @@ The extension starts `nitpickd --lsp` over stdio. If startup fails, the message 
 - **Nitpick: Format with npkfmt** (and selection range formatting) uses the project's formatter settings.
 - Semantic tokens colour each name by what it is, and mark `wildMemory`, `fixedBinding`, `limitGuarded`, `neverFails` and `trappingSite` as modifiers that a theme can style.
 
-Names are followed through imports, scopes and types, as the compiler does. All open folders are searched together, and a file outside them with the project it is in: the nearest folder with a `nitpick.toml`, or its own. Symbolic links, hidden folders and the folders `target`, `build`, `dist` and `node_modules` are skipped, and at most 20,000 source files are read. The file system root and the home folder are never searched; the server says so when one is opened.
+Names are followed through imports, scopes and types, as the compiler does. All open folders are searched together, and a file outside them with the project it is in: the nearest folder with a `nitpick.toml`, or its own. Symbolic links, hidden folders, `node_modules`, and the folders `target`, `build` and `dist` at the top of a project are skipped, and at most 20,000 source files are read. The file system root and the home folder are never searched; the server says so when one is opened.
 
 ## Compiler diagnostics and inspection commands
 

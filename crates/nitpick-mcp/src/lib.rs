@@ -812,6 +812,42 @@ mod tests {
         Ok(())
     }
 
+    /// What builds and package managers write is left out, and a folder of the
+    /// project that is only called `build` is not.
+    #[tokio::test]
+    async fn the_file_list_leaves_out_what_tools_write() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        for rel in [
+            "nitpick.toml",
+            "src/main.npk",
+            "src/build/steps.npk",
+            "pkg/nitpick.toml",
+            "pkg/lib.npk",
+            "build/out.npk",
+            "target/out.npk",
+            "pkg/dist/out.npk",
+            "src/node_modules/x/x.npk",
+            ".nitpick/x.npk",
+            ".git/x.md",
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap_or(dir.path()))?;
+            std::fs::write(path, "")?;
+        }
+        let (_, list) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(
+            list["files"],
+            json!([
+                "nitpick.toml",
+                "pkg/lib.npk",
+                "pkg/nitpick.toml",
+                "src/build/steps.npk",
+                "src/main.npk"
+            ])
+        );
+        Ok(())
+    }
+
     /// The workbench learns that another program wrote, or deleted, a file it
     /// shows, and a refused save says what is there now.
     #[tokio::test]

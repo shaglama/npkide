@@ -531,15 +531,21 @@ fn list_ws_files(root: &Path) -> (Vec<String>, bool) {
         // One folder can hold more entries than are read in all.
         let mut entries: Vec<_> = entries.flatten().take(MAX_VISITED + 1).collect();
         entries.sort_by_key(fs::DirEntry::file_name);
-        for entry in entries {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if matches!(
-                name.as_ref(),
-                ".git" | "target" | "node_modules" | "dist" | "build" | ".nitpick"
-            ) {
+        let tools_own: Vec<bool> = entries
+            .iter()
+            .map(|entry| {
+                let name = entry.file_name();
+                let beside = |other: &str| entries.iter().any(|e| e.file_name() == other);
+                matches!(name.to_str(), Some(".git" | ".nitpick"))
+                    || nitpick_hir::is_filled_by_tools(&name.to_string_lossy(), beside)
+            })
+            .collect();
+        for (entry, tools_own) in entries.into_iter().zip(tools_own) {
+            if tools_own {
                 continue;
             }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             if visited >= MAX_VISITED {
                 truncated = true;
                 break 'folders;

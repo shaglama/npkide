@@ -129,13 +129,15 @@ fn a_folder_is_formatted_with_all_that_is_in_it() -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
         std::fs::write(path, text)
     };
-    let own = ["a.npk", "src/b.npk", "src/deep/c.npk"];
+    // `build` is the build's folder at the top of a project, and one of the
+    // project's own further down.
+    let own = ["a.npk", "src/b.npk", "src/build/h.npk", "src/deep/c.npk"];
     let others = [
+        "nitpick.toml",
         "notes.txt",
         ".hidden/d.npk",
         "target/e.npk",
         "node_modules/f/g.npk",
-        "src/build/h.npk",
         "dist/i.npk",
     ];
     for name in own.iter().chain(&others) {
@@ -146,7 +148,7 @@ fn a_folder_is_formatted_with_all_that_is_in_it() -> std::io::Result<()> {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "project/a.npk\nproject/src/b.npk\nproject/src/deep/c.npk\n"
+        "project/a.npk\nproject/src/b.npk\nproject/src/build/h.npk\nproject/src/deep/c.npk\n"
     );
     let out = npkfmt(&["project"], scratch.path(), &user)?;
     assert!(out.status.success(), "{out:?}");
