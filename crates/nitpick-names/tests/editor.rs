@@ -472,6 +472,34 @@ fn names_are_described() {
     );
 }
 
+/// The reference has something to say about the functions that the language
+/// itself calls, and nothing about other things with their names.
+#[test]
+fn the_entry_functions_are_told_from_their_namesakes() {
+    let work = Work::new();
+    let text = "mod:c;\n// Begins here.\nfunc:main = int32(cstring[]:_~argv) { int32:failsafe = 1i32; exit failsafe; };\nmod:sub = { func:main = NIL() never fails { pass NIL; }; };\nfunc:failsafe = int32(Error:e) { exit 1i32; };\nfunc:other = NIL() never fails { sub.main(); pass NIL; };\n";
+    work.write("c.npk", text);
+    let c = work.path("c.npk");
+    let editor = work.editor();
+    let told = |around: &str| editor.describe(&c, at(text, around)).must(around);
+    for (around, entry) in [
+        ("func:|main = int32", true),
+        ("func:|failsafe", true),
+        ("int32:|failsafe", false),
+        ("exit |failsafe", false),
+        ("{ func:|main", false),
+        ("sub.|main()", false),
+        ("func:|other", false),
+    ] {
+        assert_eq!(told(around).entry, entry, "{around}");
+    }
+    let shown = told("func:|main = int32").markdown(Some("**`main`** starts it."));
+    assert_eq!(
+        shown,
+        "```nitpick\nfunc:main = int32(cstring[]:_~argv)\n```\n\nBegins here.\n\n---\n\n**`main`** starts it."
+    );
+}
+
 #[test]
 fn an_outline_nests_what_is_written_inside() {
     let work = Work::new();

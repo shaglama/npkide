@@ -43,7 +43,7 @@ A Nitpick buffer is indented by four spaces, as `npkfmt` does it by default. Put
 | `:NitpickSyncFailsafe` | Insert missing `func:failsafe` arms (with distinct exit codes) into the current buffer. |
 | `:NitpickBorrows` | Show the borrows and how long they last, moves, and `wild`/`wildx` findings of the function at the cursor. |
 | `:NitpickLimits` | Show each `Rules<T>` with its interval, whether it allows zero as a struct field needs, and limit diagnostics for the current buffer. |
-| `:NitpickDocs` | Show the bundled offline documentation card for the token under the cursor. |
+| `:NitpickDocs` | Show the section of the bundled reference about the keyword, operator or word under the cursor. |
 | `:NitpickFormat` | Format the current buffer asynchronously using `npkfmt`. |
 | `:NitpickRestart` | Stop and re-attach `nitpickd` on open Nitpick buffers. |
 

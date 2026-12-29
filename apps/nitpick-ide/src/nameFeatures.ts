@@ -34,6 +34,8 @@ export interface Workbench {
   back(): void;
   forward(): void;
   showReferences(name: string, places: readonly Place[]): void;
+  /** Shows a section of the reference. */
+  readOn(sectionId: number): void;
   /** Tells the person something. */
   say(message: string): void;
 }
@@ -47,6 +49,9 @@ export function connectWorkbench(to: Workbench | null): void {
 
 /** Tells the person something, in the status line. */
 export const tell = (message: string): void => workbench?.say(message);
+
+/** Shows a section of the reference. */
+export const readOn = (sectionId: number): void => workbench?.readOn(sectionId);
 
 /** The workbench and what to ask the daemon with, for a file it shows. */
 function asked(model: monaco.editor.ITextModel) {

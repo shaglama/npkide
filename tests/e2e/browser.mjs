@@ -120,7 +120,7 @@ try {
   await waitForText("retained");
   await page.getByText("Offline Docs & Specs (SQLite FTS5)").waitFor();
   await page.getByLabel("Theme", { exact: true }).selectOption("anvil-high-contrast");
-  await page.getByPlaceholder("Search NITPICK-", { exact: false }).fill("D-179");
+  await page.getByLabel("Search offline documentation").fill("D-179");
   await button("Search").click();
   await page.getByText("D-179", { exact: true }).first().waitFor();
   await button("Read whole section").first().click();

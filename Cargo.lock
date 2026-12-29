@@ -603,6 +603,7 @@ dependencies = [
  "async-trait",
  "nitpick-proto",
  "nitpick-syntax",
+ "nitpick-testkit",
  "rusqlite",
  "serde",
  "serde_json",

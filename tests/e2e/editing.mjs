@@ -118,6 +118,17 @@ try {
   await page.locator(".monaco-hover").getByText("Twice a number.").waitFor();
   await keys.press("Escape");
 
+  // A keyword says what it does, and links to the section about it.
+  await page.locator(".view-line span").getByText("raw", { exact: true }).last().hover();
+  const card = page.locator(".monaco-hover:visible");
+  await card.getByText("Take the value from a call to a never fails function").waitFor();
+  await card.getByText("Read on in the Docs pane").click();
+  const section = page.locator(".npk-pane:visible", { hasText: "Offline Docs" });
+  await section.locator("strong", { hasText: "Functions and Result" }).waitFor();
+  await section.getByText("01_QUICK_START.md").waitFor();
+  await card.waitFor({ state: "hidden" });
+  await page.locator(".monaco-editor .view-lines").first().click();
+
   // At the bottom of the editor they reach over the pane below it.
   await openFile("long.npk");
   await waitForText("mod:long");

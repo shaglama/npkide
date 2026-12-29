@@ -24,7 +24,7 @@ OUT_FILE = REPO_ROOT / "assets" / "docs-bundle" / "docs_bundle.json"
 PRELUDE_NAME = "prelude.npk"
 
 DECISION_RE = re.compile(r"\bD-\d{1,4}\b")
-ERROR_CODE_RE = re.compile(r"\bNITPICK-(?:[A-Z]+-)*\d{3}\b")
+ERROR_CODE_RE = re.compile(r"\bNITPICK-([A-Z]+)-\d{3}\b")
 HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -36,8 +36,17 @@ def section(title: str, level: int, body: str) -> dict[str, object]:
         "level": level,
         "markdown": body,
         "decisions": sorted(set(DECISION_RE.findall(body))),
-        "error_codes": sorted(set(ERROR_CODE_RE.findall(body))),
+        "error_codes": sorted({code.group() for code in ERROR_CODE_RE.finditer(body)}),
     }
+
+
+def add_short_codes(entries: list[dict[str, object]]) -> None:
+    """Lists `NITPICK-REACH-004` for a section that writes it as REACH-004."""
+    texts = [str(entry["markdown"]) for entry in entries]
+    families = sorted({code.group(1) for text in texts for code in ERROR_CODE_RE.finditer(text)})
+    short = re.compile(rf"(?<![\w-])(?:{'|'.join(families)})-\d{{3}}\b")
+    for entry, text in zip(entries, texts):
+        entry["error_codes"] = sorted({*entry["error_codes"], *(f"NITPICK-{c}" for c in short.findall(text))})
 
 
 def split_sections(markdown: str, default_title: str) -> list[dict[str, object]]:
@@ -220,6 +229,8 @@ def main() -> None:
                     "error_codes": sec["error_codes"],
                 }
             )
+
+    add_short_codes(entries)
 
     examples: list[dict[str, str]] = []
     example_sources = [

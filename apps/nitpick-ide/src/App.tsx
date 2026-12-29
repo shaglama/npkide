@@ -422,8 +422,8 @@ export function App() {
   // A place an agent pointed to while the person was working in the editor.
   const [pointer, setPointer] = useState<RevealRequest | null>(null);
   const lastInput = useRef(Number.NEGATIVE_INFINITY);
-  const latest = useRef({ path, drafts, goTo, settleJump, step, showReferences, openFind });
-  latest.current = { path, drafts, goTo, settleJump, step, showReferences, openFind };
+  const latest = useRef({ path, drafts, goTo, settleJump, step, showReferences, openFind, show });
+  latest.current = { path, drafts, goTo, settleJump, step, showReferences, openFind, show };
   const syncContext = useCallback(async () => {
     const now = latest.current;
     const position = editor.current?.getPosition();
@@ -515,10 +515,14 @@ export function App() {
       back: () => latest.current.step("back"),
       forward: () => latest.current.step("forward"),
       showReferences: (name, places) => latest.current.showReferences(name, places),
+      readOn: (sectionId) => {
+        latest.current.show("docs");
+        void openSection(sectionId);
+      },
       say: setStatus,
     });
     return () => connectWorkbench(null);
-  }, [documentOf, here, load, texts, trail]);
+  }, [documentOf, here, load, openSection, texts, trail]);
 
   // Keep Monaco markers synced for whichever file is currently active (including cross-file jumps).
   useEffect(() => {

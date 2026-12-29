@@ -36,7 +36,9 @@ use nitpick_proto::ports::{
     BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, PackageResolverPort,
     SyntaxEnginePort, WorkspaceManifestPort,
 };
-use nitpick_syntax::{lex, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind};
+use nitpick_syntax::{
+    lex, parse_syntax_tree, token_under_pointer, LineIndex, SyntaxEngine, SyntaxKind,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -297,18 +299,22 @@ fn word_at<'a>(text: &'a str, params: &Value) -> &'a str {
     &text[start..end]
 }
 
-/// The reference card for the word at a position, by full-text search: the
-/// answer to an explicit request for documentation, where the best match is
-/// wanted even when no section is about the word alone.
+/// The section of the reference for the operator or the word at a position,
+/// by full-text search: the answer to an explicit request for documentation,
+/// where the best match is wanted even when no section is about it alone.
 fn doc_at(state: &LspState, params: &Value) -> Option<nitpick_proto::domain::DocCard> {
-    let query = word_at(state.text(uri_of(params)), params);
-    if query.is_empty() {
-        return None;
-    }
+    let text = state.text(uri_of(params));
     let index = state
         .docs
         .get_or_init(|| OfflineDocsIndex::from_bundled().ok())
         .as_ref()?;
+    let query = token_under_pointer(text, offset_in(text, params)?)
+        .map(|token| token.text)
+        .filter(|token| index.operator_card(token).is_some())
+        .unwrap_or_else(|| word_at(text, params));
+    if query.is_empty() {
+        return None;
+    }
     index.lookup(query).ok().flatten()
 }
 
@@ -375,8 +381,7 @@ fn to_lsp_text_edit(edit: nitpick_proto::domain::TextEditHunk) -> TextEdit {
 /// - An operator shows its row of the Operator Reference, and an integer
 ///   literal its value in every base.
 /// - A name shows its declaration, where that is, and the comment above it.
-/// - A keyword, or a word the reference has a section about, shows the start
-///   of that section.
+/// - A keyword shows what it does, and the section to read on in.
 /// - A comment, a string and a name nobody declared show nothing.
 fn hover(state: &LspState, params: &Value) -> Value {
     let text = state.text(uri_of(params));
@@ -400,27 +405,32 @@ fn hover(state: &LspState, params: &Value) -> Value {
             markdown,
             start,
             end,
-        } => {
-            let lines = LineIndex::new(text);
-            json!({
-                "contents": {"kind": "markdown", "value": markdown},
-                "range": Range::new(position_in(&lines, start), position_in(&lines, end)),
-            })
-        }
-        TokenCard::Word { .. } => {
-            if let Some(name) = names::hover(state, params) {
-                return name;
+            ..
+        } => shown(text, &markdown, start, end),
+        TokenCard::Word { start, end } => {
+            let card = text
+                .get(start..end)
+                .and_then(|word| docs?.keyword_card(word))
+                .map(|card| card.markdown.as_str());
+            match (names::describe(state, params), card) {
+                (Some(name), _) => {
+                    let markdown = name.markdown(card.filter(|_| name.entry));
+                    shown(text, &markdown, name.span.start, name.span.end)
+                }
+                (None, Some(card)) => shown(text, card, start, end),
+                (None, None) => Value::Null,
             }
-            let word = word_at(text, params);
-            docs.and_then(|index| index.word_card(word).ok().flatten())
-                .map_or(Value::Null, |card| {
-                    json!({"contents": {
-                        "kind": "markdown",
-                        "value": nitpick_docs_index::closed_fences(&card.markdown_excerpt),
-                    }})
-                })
         }
     }
+}
+
+/// A hover over the bytes from `start` to `end`.
+fn shown(text: &str, markdown: &str, start: usize, end: usize) -> Value {
+    let lines = LineIndex::new(text);
+    json!({
+        "contents": {"kind": "markdown", "value": markdown},
+        "range": Range::new(position_in(&lines, start), position_in(&lines, end)),
+    })
 }
 
 pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
@@ -1054,9 +1064,17 @@ mod tests {
         let number = shown(5, "1T01t");
         assert!(number.contains("| decimal | `19` |"), "{number}");
         assert!(number.contains("| balanced nonary | `21n` |"), "{number}");
-        // A declared name still shows its declaration, a keyword its section.
+        // A declared name still shows its declaration, a keyword what it does.
         assert!(shown(4, "twice").contains("func:twice = int32(int32:n)"));
-        assert!(!shown(6, "pass").is_empty());
+        let pass = ask("textDocument/hover", 6, "pass");
+        assert!(
+            shown(6, "pass").starts_with("**`pass`**\n\n**`pass expr;`** — returns"),
+            "{pass}"
+        );
+        assert_eq!(
+            pass["range"],
+            json!({"start": {"line": 6, "character": 4}, "end": {"line": 6, "character": 8}})
+        );
         // The same words in a comment or a string are prose: no hover, and
         // no jump to a definition either.
         for (line, needle) in [
@@ -1084,6 +1102,67 @@ mod tests {
         // A name nobody declared and the reference has no section about
         // shows nothing, instead of whichever section mentions the word.
         assert_eq!(ask("textDocument/hover", 6, "unknown_name"), Value::Null);
+    }
+
+    #[test]
+    fn hover_tells_what_the_language_does_with_main_and_failsafe() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/main.npk";
+        let text = "mod:main;\nfunc:main = int32(cstring[]:_~argv) { exit 0i32; };\nfunc:failsafe = int32(Error:e) { exit 1i32; };\n";
+        state.open_document(uri, text);
+        let shown = |line: u32, character: u32| {
+            let params = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+            let answer =
+                handle_request_sync(&state, &make_test_request(1, "textDocument/hover", params));
+            let hover = answer.result.unwrap_or_default();
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let failsafe = shown(2, 6);
+        assert!(
+            failsafe.starts_with("```nitpick\nfunc:failsafe = int32(Error:e)\n```\n\n---\n\n"),
+            "{failsafe}"
+        );
+        assert!(
+            failsafe.contains("Every program has exactly one `failsafe` function"),
+            "{failsafe}"
+        );
+        assert!(shown(1, 6).contains("`main` takes the command line"));
+        // The module only shares the function's name.
+        let module = shown(0, 5);
+        assert!(!module.is_empty() && !module.contains("---"), "{module}");
+    }
+
+    #[test]
+    fn documentation_is_looked_up_for_words_and_operators() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        let text = "// defer it\nfunc:f = int32(int32:n) { pass g()?!E9 +% $$i n; };\n";
+        state.open_document(uri, text);
+        let titles = |line: u32, needle: &str, into: usize| {
+            let row = text.lines().nth(line as usize).unwrap_or_default();
+            let character = row.find(needle).unwrap_or_default() + into;
+            let params = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+            let found = handle_request_sync(&state, &make_test_request(1, LSP_DOC_AT_NODE, params));
+            let card = found.result.unwrap_or_default();
+            card["title"].as_str().unwrap_or_default().to_owned()
+        };
+        // An operator, from either side of it and against a name.
+        for (needle, into) in [("?!", 0), ("?!", 1), ("?!E9", 0)] {
+            assert_eq!(
+                titles(1, needle, into),
+                "5. Result & Safety (Error Handling)"
+            );
+        }
+        assert_eq!(titles(1, "$$i", 0), "6. Pointers & Memory");
+        assert_eq!(titles(1, "$$i", 2), "6. Pointers & Memory");
+        // A keyword, in the code and in a comment that speaks of it.
+        assert_eq!(titles(1, "pass", 1), "4.3 Returns");
+        assert_eq!(titles(0, "defer", 0), "`defer`, and what a trap skips");
+        // Nothing is under the cursor.
+        assert_eq!(titles(1, "{ pass", 1), "");
     }
 
     #[test]

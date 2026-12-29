@@ -748,8 +748,9 @@ struct HoverReq {
 
 /// What the editor shows when the pointer rests on a token: an operator's
 /// row of the Operator Reference, an integer literal's value in every base,
-/// how a name is declared, or the reference section about a keyword. `null`
-/// in a comment, in a string, and on anything nothing is known about.
+/// how a name is declared, or what a keyword does. `sectionId` is the section
+/// of the reference to read on in, where there is one. `null` in a comment,
+/// in a string, and on anything nothing is known about.
 async fn api_hover(State(state): State<AppState>, Json(req): Json<HoverReq>) -> Json<Value> {
     let known = tokio::task::spawn_blocking(move || known_at(&state, req)).await;
     Json(known.unwrap_or_default())
@@ -763,27 +764,31 @@ fn known_at(state: &AppState, req: HoverReq) -> Value {
     match state.docs.token_card(&text, offset) {
         TokenCard::Card {
             markdown,
+            section_id,
             start,
             end,
-        } => json!({"markdown": markdown, "range": range(&lines, &(start..end))}),
+        } => json!({
+            "markdown": markdown,
+            "sectionId": section_id,
+            "range": range(&lines, &(start..end)),
+        }),
         TokenCard::Word { start, end } => {
             let name = Asked::new(state, req.window).and_then(|asked| asked.describe(offset));
-            if let Some((markdown, span)) = name {
-                return json!({"markdown": markdown, "range": range(&lines, &span)});
-            }
-            text.get(start..end)
-                .and_then(|word| state.docs.word_card(word).ok().flatten())
-                .map_or(Value::Null, |card| {
-                    json!({
-                        "markdown": format!(
-                            "**{}**\n\n{}",
-                            card.title.trim(),
-                            nitpick_docs_index::closed_fences(&card.markdown_excerpt)
-                        ),
-                        "sectionId": card.section_id,
-                        "range": range(&lines, &(start..end)),
-                    })
-                })
+            let card = text
+                .get(start..end)
+                .and_then(|word| state.docs.keyword_card(word))
+                .filter(|_| name.as_ref().is_none_or(|name| name.entry));
+            let reference = card.map(|card| card.markdown.as_str());
+            let (markdown, span) = match (&name, reference) {
+                (Some(name), _) => (name.markdown(reference), name.span.clone()),
+                (None, Some(reference)) => (reference.to_owned(), start..end),
+                (None, None) => return Value::Null,
+            };
+            json!({
+                "markdown": markdown,
+                "sectionId": card.map(|card| card.section_id),
+                "range": range(&lines, &span),
+            })
         }
         TokenCard::Quiet | TokenCard::Nothing => Value::Null,
     }

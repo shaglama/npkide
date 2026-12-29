@@ -72,6 +72,7 @@ beforeEach(() => {
     back() {},
     forward() {},
     showReferences: (name: string, places: readonly Place[]) => void shown.push([name, places]),
+    readOn() {},
     say: (message) => void said.push(message),
   });
 });

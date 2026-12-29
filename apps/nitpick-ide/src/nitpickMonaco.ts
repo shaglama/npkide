@@ -31,7 +31,7 @@ import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoSymbol
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
 import type { TextEditHunk } from "@nitpick/protocol";
 import { fetchHover, formatCode, formatLines, type AnalyzePayload } from "./apiClient.js";
-import { rangeOf, registerNameFeatures, tell, textEdit, textsOf } from "./nameFeatures.js";
+import { rangeOf, readOn, registerNameFeatures, tell, textEdit, textsOf } from "./nameFeatures.js";
 import type { NameKind } from "./names.js";
 import { NITPICK_MONARCH } from "./nitpickMonarch.js";
 
@@ -74,6 +74,9 @@ function nameRules(colour: {
   ];
 }
 
+/** The command behind a hover's link to a section of the reference. */
+const READ_ON = "nitpick.readOn";
+
 let registered = false;
 
 export function ensureNitpickMonacoRegistered(): void {
@@ -111,15 +114,27 @@ export function ensureNitpickMonacoRegistered(): void {
 
   // Resting the pointer on an operator shows its row of the Operator
   // Reference, on an integer literal its value in every base, on a name how
-  // it is declared, and on a keyword the start of its reference section. The
-  // daemon decides from the token, so a `?!` inside a comment or a string
-  // shows nothing.
+  // it is declared, and on a keyword what it does. The daemon decides from
+  // the token, so a `?!` inside a comment or a string shows nothing.
+  monaco.editor.registerCommand(READ_ON, (_accessor, sectionId: number) => {
+    // The hover would stay open over the text while the section is read.
+    for (const editor of monaco.editor.getEditors())
+      editor.trigger(READ_ON, "editor.action.hideHover", null);
+    readOn(sectionId);
+  });
   monaco.languages.registerHoverProvider("nitpick", {
     async provideHover(model, position) {
       const texts = textsOf(model);
       const card = texts && (await fetchHover(texts, position.lineNumber, position.column));
       if (!card) return null;
-      return { range: rangeOf(card.range), contents: [{ value: card.markdown }] };
+      const contents: monaco.IMarkdownString[] = [{ value: card.markdown }];
+      if (typeof card.sectionId === "number")
+        contents.push({
+          value: `[Read on in the Docs pane](command:${READ_ON}?${card.sectionId})`,
+          // Only this link can run something: a card can quote a comment.
+          isTrusted: { enabledCommands: [READ_ON] },
+        });
+      return { range: rangeOf(card.range), contents };
     },
   });
 

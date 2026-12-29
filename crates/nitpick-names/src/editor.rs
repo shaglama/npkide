@@ -170,17 +170,24 @@ pub struct Description {
     pub note: Option<String>,
     pub comment: Option<String>,
     pub span: Span,
+    /// Whether this is the `main` or the `failsafe` of a program, which the
+    /// language itself calls. The reference then has something to say too.
+    pub entry: bool,
 }
 
 impl Description {
-    /// The text an editor shows beside the pointer.
-    pub fn markdown(&self) -> String {
+    /// The text an editor shows beside the pointer, with what the reference
+    /// says about the name below it.
+    pub fn markdown(&self, reference: Option<&str>) -> String {
         let code = format!("```nitpick\n{}\n```", self.code);
         let prose = [&self.note, &self.comment].into_iter().flatten();
-        let parts: Vec<String> = [code]
+        let mut parts: Vec<String> = [code]
             .into_iter()
             .chain(prose.map(|t| as_prose(t)))
             .collect();
+        if let Some(reference) = reference {
+            parts.extend(["---".to_owned(), reference.to_owned()]);
+        }
         parts.join("\n\n")
     }
 }
@@ -768,6 +775,9 @@ impl<'a> Editor<'a> {
                 note: (!notes.is_empty()).then(|| notes.join(". ") + "."),
                 comment: comment(&of, target.decl),
                 span: span.clone(),
+                entry: decl.kind == DeclKind::Function
+                    && decl.parent.is_none()
+                    && matches!(decl.name.as_str(), "main" | "failsafe"),
             })
         };
         let of_language = |code: &str, comment: Option<&str>| Description {
@@ -775,6 +785,7 @@ impl<'a> Editor<'a> {
             note: Some("Part of the language.".to_owned()),
             comment: comment.map(str::to_owned),
             span: span.clone(),
+            entry: false,
         };
         match meant(&project, path, offset) {
             Meaning::Known(targets) => described(targets.first()?),
@@ -783,6 +794,7 @@ impl<'a> Editor<'a> {
                 note: Some(format!("The file `{}`.", self.shown(&at))),
                 comment: None,
                 span: span.clone(),
+                entry: false,
             }),
             Meaning::BuiltIn => {
                 let name = file.text(&span);

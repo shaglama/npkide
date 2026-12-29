@@ -9,7 +9,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use nitpick_names::{normalise, Candidate, Editor, Entry, OpenFiles, Place, Span, Store};
+use nitpick_names::{
+    normalise, Candidate, Description, Editor, Entry, OpenFiles, Place, Span, Store,
+};
 use nitpick_proto::domain::CodeFix;
 use nitpick_syntax::LineIndex;
 use serde::Deserialize;
@@ -311,10 +313,9 @@ impl Asked {
         }
     }
 
-    /// What is known about the name at a place, as Markdown.
-    pub(crate) fn describe(&self, offset: usize) -> Option<(String, Span)> {
-        let found = self.editor().describe(&self.path, offset)?;
-        Some((found.markdown(), found.span))
+    /// What is known about the name at a place.
+    pub(crate) fn describe(&self, offset: usize) -> Option<Description> {
+        self.editor().describe(&self.path, offset)
     }
 
     /// The fixes for calls whose result is left over.

@@ -688,6 +688,18 @@ mod tests {
             shown["range"],
             json!({"startLine": 4, "startCol": 22, "endLine": 4, "endCol": 27})
         );
+        assert_eq!(shown["sectionId"], Value::Null);
+        // Below the functions the language itself calls, what the reference
+        // says about them, with the section to read on in.
+        let failsafe = json!({"content": "func:failsafe = int32(Error:e) { exit 1i32; };", "line": 1, "col": 8});
+        let (_, shown) =
+            post_json(&app, &token, "/api/workbench/hover", failsafe.to_string()).await?;
+        let text = shown["markdown"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("Every program has exactly one `failsafe` function"),
+            "{shown}"
+        );
+        assert!(shown["sectionId"].is_u64(), "{shown}");
 
         // Only files of the workspace can be asked about.
         for rel in ["../out.npk", "/etc/passwd", "notes.md"] {

@@ -302,8 +302,8 @@ export function formatLines(
 }
 
 /** What the daemon has to say about the token at a place: an operator's
- *  reference row, a number in every base, how a name is declared, or a
- *  keyword's section. */
+ *  reference row, a number in every base, how a name is declared, or what a
+ *  keyword does. */
 export interface HoverCard {
   readonly markdown: string;
   readonly range: {
@@ -312,6 +312,7 @@ export interface HoverCard {
     readonly endLine: number;
     readonly endCol: number;
   };
+  /** The section of the reference to read on in. */
   readonly sectionId?: number | null;
 }
 

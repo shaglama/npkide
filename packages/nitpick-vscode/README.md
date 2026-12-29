@@ -13,7 +13,7 @@ The extension starts `nitpickd --lsp` over stdio. If startup fails, the message 
 
 ## Find and edit code
 
-- Press **F12** to go to a declaration, or **Shift+F12** to list every use of a name in the project. Placing the cursor on a name marks its uses in the file. Hover a name to see its declaration, where that is and the comment above it, a keyword to see its reference section, an operator such as `?!` or `+%` to see its row of the Operator Reference and its precedence, or an integer literal to see its value in every base (balanced ternary and nonary included).
+- Press **F12** to go to a declaration, or **Shift+F12** to list every use of a name in the project. Placing the cursor on a name marks its uses in the file. Hover a name to see its declaration, where that is and the comment above it, a keyword to see what it does and which section tells more, an operator such as `?!` or `+%` to see its row of the Operator Reference and its precedence, or an integer literal to see its value in every base (balanced ternary and nonary included).
 - Press **F2** to rename. The change covers every file of the open folders. It is refused, with the reason, when the new name already means something else in one of the places, or when it cannot be told whether a use belongs to the name.
 - Press **Ctrl+T** (**Cmd+T** on macOS) to search for workspace symbols by part of a name or by the letters its words begin with (`twr` finds `TextWriter`). These include functions, methods, modules, types, variants, errors, constants and rule sets, including unsaved changes in open files. Narrow a broad query to see beyond the first 250 results.
 - Use **Ctrl+Shift+O** (**Cmd+Shift+O** on macOS) for the current file's outline, with fields, variants and methods below their type, and code folding on braced blocks and block comments.
@@ -38,7 +38,7 @@ Available commands (when editing a `.npk` file). The reports open in the Nitpick
 - **Nitpick: Sync Missing Failsafe Arms** (`nitpick.syncFailsafe`) — inserts missing `pick (e)` arms with distinct unused exit codes (or scaffolds `func:failsafe` if absent).
 - **Nitpick: Inspect Borrows at Cursor** (`nitpick.showBorrows`) — shows the borrows and how long they last, moves, and `wild`/`wildx` findings of the enclosing function.
 - **Nitpick: Inspect Limit Rules** (`nitpick.showLimits`) — shows each `Rules<T>` with its interval, whether it allows zero as a struct field needs, and limit diagnostics.
-- **Nitpick: Lookup Bundled Docs at Cursor** (`nitpick.lookupDocs`) — shows the offline reference card for the token under the cursor.
+- **Nitpick: Lookup Bundled Docs at Cursor** (`nitpick.lookupDocs`) — shows the section of the bundled reference about the keyword, operator or word under the cursor.
 - **Nitpick: Restart Language Server** (`nitpick.restartServer`)
 
 For Z3 verification and build comparison, open the project in [Anvil](https://github.com/shaglama/npkide#quick-start-on-linux).

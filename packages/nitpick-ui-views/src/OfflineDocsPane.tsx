@@ -133,7 +133,7 @@ export function OfflineDocsPane({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           aria-label="Search offline documentation"
-          placeholder="Search NITPICK-REACH-002, D-179, wildx, borrows..."
+          placeholder="Search while, ?!, borrow a string, REACH-002, D-179..."
         />
         <button type="submit" className="npk-btn npk-btn-primary">
           Search

@@ -5,7 +5,7 @@ use std::ops::Range as Bytes;
 use std::path::{Path, PathBuf};
 
 use lsp_types::{CompletionItemKind, Range, SymbolKind};
-use nitpick_names::{Candidate, Coloured, Editor, Entry, Kind, Place};
+use nitpick_names::{Candidate, Coloured, Description, Editor, Entry, Kind, Place};
 use nitpick_syntax::{highlights, LineIndex};
 use serde_json::{json, Value};
 
@@ -251,13 +251,9 @@ pub(crate) fn signature_help(state: &LspState, params: &Value) -> Value {
 }
 
 /// What is known about the name at a place, for a hover.
-pub(crate) fn hover(state: &LspState, params: &Value) -> Option<Value> {
+pub(crate) fn describe(state: &LspState, params: &Value) -> Option<Description> {
     let at = state.asked(params)?;
-    let found = state.editor(&at.folders).describe(&at.path, at.offset)?;
-    Some(json!({
-        "contents": {"kind": "markdown", "value": found.markdown()},
-        "range": range_in(&LineIndex::new(at.text), &found.span),
-    }))
+    state.editor(&at.folders).describe(&at.path, at.offset)
 }
 
 pub(crate) const TOKEN_TYPES: &[&str] = &[
