@@ -14,6 +14,7 @@
 - [ ] `python3 tests/e2e/run_e2e.py` and `python3 tests/e2e/stdio.py`
 - [ ] `python3 -B -m unittest discover -s tests/packaging`
 - [ ] Lexer parity (`scripts/check_lexer_parity.py --formatter`), if the change touches the lexer, formatter, highlighting, or analyzers
+- [ ] `scripts/check_tree_sitter.py`, if the change touches the Tree-sitter grammar
 
 List anything on the list that could not run, and why. A skipped e2e
 leg (missing compiler, Z3, lldb, or Chrome) is not a pass — say which

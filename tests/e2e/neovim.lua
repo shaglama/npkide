@@ -242,10 +242,17 @@ for _, c in ipairs(vim.lsp.get_clients()) do
   c:stop()
 end
 vim.fn.delete(folder, "rf")
+--- Says what a machine without some tool leaves unchecked. With
+--- NITPICK_REQUIRE_TOOLS=1 that is a failure.
+local function skipped(what)
+  local required = not vim.list_contains({ "", "0" }, vim.env.NITPICK_REQUIRE_TOOLS or "")
+  assert(not required, "NITPICK_REQUIRE_TOOLS is set, but not checked: " .. what)
+  print("skipped: " .. what)
+end
 if not have_npkc then
-  print("skipped: compiler diagnostics and the failsafe report (no npkc)")
+  skipped("compiler diagnostics and the failsafe report (no npkc)")
 end
 if not have_cc then
-  print("skipped: colours from the Tree-sitter grammar (no cc)")
+  skipped("colours from the Tree-sitter grammar (no cc)")
 end
 print("Neovim checks passed")

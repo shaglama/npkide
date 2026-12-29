@@ -66,7 +66,8 @@ def run() -> None:
         # Run VS Code's extension test host directly against the VSIX-installed folder.
         subprocess.run([
             code_bin, "--wait", "--new-window", "--disable-extensions",
-            "--disable-workspace-trust", "--disable-gpu", "--skip-welcome", "--skip-release-notes",
+            "--disable-workspace-trust", "--disable-gpu", "--no-sandbox",
+            "--skip-welcome", "--skip-release-notes",
             "--user-data-dir", profile, "--extensions-dir", ext_dir,
             f"--extensionDevelopmentPath={installed_ext}",
             f"--extensionTestsPath={ROOT / 'tests/e2e/vscode.cjs'}",
@@ -76,6 +77,8 @@ def run() -> None:
         assert not failed.exists(), failed.read_text()
         assert (root / "passed").is_file(), "VS Code exited before running the extension tests"
         if npkc is None:
+            required = os.environ.get("NITPICK_REQUIRE_TOOLS", "") not in ("", "0")
+            assert not required, "NITPICK_REQUIRE_TOOLS is set, but there is no npkc"
             print("skipped: compiler diagnostics and the failsafe report (no npkc)")
         print("VS Code checks passed")
 

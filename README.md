@@ -202,7 +202,7 @@ npm run test:browser
 python3 -B -m unittest discover -s tests/packaging
 ```
 
-A Rust test that needs a tool this host lacks prints a line starting with `SKIPPED` and passes. Set `NITPICK_REQUIRE_TOOLS=1` to make it fail instead, which is how to know that nothing was skipped.
+A Rust test that needs a tool this host lacks prints a line starting with `SKIPPED` and passes; the end-to-end suites print `skipped:` and what they left out. Set `NITPICK_REQUIRE_TOOLS=1` to make all of them fail instead, which is how to know that nothing was skipped. CI runs the list both ways: on a machine without the compiler, and with the compiler commit named in `.github/actions/nitpick/action.yml`.
 
 To hold the editor's lexer and the formatter to the compiler's own lexer, place a checkout of `nitpick` alongside this repository (or pass `--nitpick`) and run the following. It needs `npkc`, `npkrt.o` and LLVM 20's `llc` and `ld.lld`, and writes nothing into the checkout.
 
@@ -220,7 +220,7 @@ After a change to `grammars/tree-sitter-nitpick/grammar.js`, write its parser an
 python3 scripts/check_tree_sitter.py --write
 ```
 
-The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. `npm test` also runs Monaco's Nitpick tokenizer. Run `nitpickd --doctor` to check available tools. The API suite reports skipped compiler, solver and native checks. Browser verification needs `npkc` and Z3 and skips the trace when its optional tools are missing.
+The contract check compares protocol declarations across Rust, TypeScript and JSON Schema. `npm test` also runs Monaco's Nitpick tokenizer. Run `nitpickd --doctor` to check available tools. Browser verification needs `npkc` and Z3.
 
 To exercise installed editors and the optional desktop shell, run the following on Linux. The last two commands use a virtual display. Set `CODE_BIN` or `ELECTRON_BIN` if those programs are outside `PATH`.
 

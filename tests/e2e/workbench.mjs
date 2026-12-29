@@ -66,6 +66,14 @@ export async function serve({ root, state }, port = 0) {
   };
 }
 
+/** Says what a machine without some tool leaves unchecked. With
+ *  NITPICK_REQUIRE_TOOLS=1 that is a failure. */
+export function skipped(what) {
+  const required = !["", "0"].includes(process.env.NITPICK_REQUIRE_TOOLS ?? "");
+  if (required) throw new Error(`NITPICK_REQUIRE_TOOLS is set, but not checked: ${what}`);
+  console.log(`skipped: ${what}`);
+}
+
 /** Calls tools as a connected MCP client. The bearer stays in this process,
  *  out of the page. */
 export async function agent({ root }, { url }) {

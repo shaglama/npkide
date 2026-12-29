@@ -36,7 +36,8 @@ npm run build
 ## Verify your change
 
 Build first, then run the checks before opening a pull request. CI
-runs the same list, without the compiler.
+runs the same list without the compiler, and once more with it, the
+browser suites and both editors.
 
 ```sh
 cargo fmt --all -- --check
@@ -54,9 +55,9 @@ python3 -B -m unittest discover -s tests/packaging
 Z3 or lldb) is not installed. Leave it out if you do not have them all,
 and the test prints a `SKIPPED` line and passes instead.
 
-The e2e and browser suites skip the legs whose tools (the compiler,
-Z3, lldb, Chrome) are not installed, and say so in their output; a
-skip is not a pass. `nitpickd --doctor` reports what it can find.
+The e2e and editor suites skip the legs whose tools are not installed,
+and say so in their output, unless the same variable is set; a skip is
+not a pass. `nitpickd --doctor` reports what it can find.
 
 If your change touches the lexer, the formatter, highlighting, or
 anything else that stands on `crates/nitpick-syntax`, also run the
@@ -68,6 +69,11 @@ alongside this one (or passed with `--nitpick`), with `npkc` built:
 cargo build --locked -p nitpick-syntax --example lexdump
 python3 scripts/check_lexer_parity.py --formatter
 ```
+
+If it touches the Tree-sitter grammar, run
+`python3 scripts/check_tree_sitter.py --write` and commit the parser it
+writes. It needs the `tree-sitter` command in the version the script
+names.
 
 ## House rules
 

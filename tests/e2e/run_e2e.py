@@ -3,6 +3,7 @@
 
 Checks that need the compiler, Z3 or LLVM 20 run when the daemon's doctor finds
 them and are listed as skipped otherwise, so a green run says what it covered.
+With NITPICK_REQUIRE_TOOLS=1 a check that cannot run is a failure instead.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 NITPICKD = Path(os.environ.get("NITPICK_BIN_DIR", REPO_ROOT / "target" / "debug")) / "nitpickd"
 UI_DIST = Path(os.environ.get("ANVIL_DIST", REPO_ROOT / "apps" / "nitpick-ide" / "dist"))
 HELLO_SRC = REPO_ROOT / "fixtures" / "npk" / "01_hello.npk"
+TOOLS_REQUIRED = os.environ.get("NITPICK_REQUIRE_TOOLS", "") not in ("", "0")
 
 
 UI_TOKEN = ""
@@ -243,12 +245,17 @@ def main() -> None:
                 doctor[tool]["ok"] is True for tool in ("npkrt.o", "llc", "opt", "ld_lld")
             )
             skipped: list[str] = []
+
+            def skip(what: str) -> None:
+                assert not TOOLS_REQUIRED, f"NITPICK_REQUIRE_TOOLS is set, but not checked: {what}"
+                skipped.append(what)
+
             if not have_npkc:
-                skipped.append("compiler analysis, diagnostics and gated checks (no npkc)")
+                skip("compiler analysis, diagnostics and gated checks (no npkc)")
             if not have_z3:
-                skipped.append("Z3 obligations (no npkc or z3)")
+                skip("Z3 obligations (no npkc or z3)")
             if not have_llvm:
-                skipped.append("-O0/-O2 comparison (no npkc, npkrt.o or LLVM 20 tools)")
+                skip("-O0/-O2 comparison (no npkc, npkrt.o or LLVM 20 tools)")
 
             st, files_txt = http_req(f"{base_url}/api/workbench/files")
             assert st == 200 and "hello.npk" in json.loads(files_txt)["files"]
@@ -555,7 +562,7 @@ def main() -> None:
                 assert st == 200 and not clean_rep["trapped"] and clean_rep["exitStatus"] == 101, clean_rep
                 check_abandoned_runs(base_url, ws)
             else:
-                skipped.append("trap backtrace (no compiler, runtime, LLVM or LLDB)")
+                skip("trap backtrace (no compiler, runtime, LLVM or LLDB)")
 
             if have_llvm:
                 # 5. Real -O0 vs -O2 dual-opt runner. A program that fails into its

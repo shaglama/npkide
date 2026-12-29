@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { agent, openBrowser, parts, project, serve } from "./workbench.mjs";
+import { agent, openBrowser, parts, project, serve, skipped } from "./workbench.mjs";
 
 const work = await project();
 const { root } = work;
@@ -86,7 +86,7 @@ try {
     await button("trapdemo.third:3").waitFor({ timeout: 30000 });
     await button("trapdemo.second:7").click();
     await page.getByText("Ln 7, Col 1", { exact: true }).waitFor();
-  } else console.log("SKIP: trace requires LLDB, LLVM and npkrt.o");
+  } else skipped("the trace of a trap (no LLDB, LLVM or npkrt.o)");
   await file.selectOption("hello.npk");
   await waitForText("mod:hello");
   assert.equal(await page.getByText("Discharged: 19").count(), 0);

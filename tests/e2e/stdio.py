@@ -238,7 +238,9 @@ def lsp_workspace(root: Path) -> None:
             save(4, page)
             compiler_says(4, None)
         else:
-            print("SKIP: npkc not found — compiler diagnostics on open/save were NOT exercised")
+            required = os.environ.get("NITPICK_REQUIRE_TOOLS", "") not in ("", "0")
+            assert not required, "NITPICK_REQUIRE_TOOLS is set, but there is no npkc"
+            print("skipped: compiler diagnostics on open and save (no npkc)")
         send("shutdown", {}, 9)
         reply(9)
         send("exit", {})
