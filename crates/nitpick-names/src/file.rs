@@ -345,6 +345,13 @@ impl FileNames {
         self.module_of(self.scope_at(offset))
     }
 
+    /// Whether this is the type that a trait gives when an `impl` does not.
+    pub(crate) fn is_default(&self, decl: usize) -> bool {
+        let of = |i: usize| self.decls.get(i).map(|d| (d.kind, d.parent));
+        matches!(of(decl), Some((DeclKind::AssocType, Some(parent)))
+            if of(parent).is_some_and(|(kind, _)| kind == DeclKind::Trait))
+    }
+
     /// The scope of the module that `scope` is in.
     pub(crate) fn module_of(&self, mut scope: usize) -> usize {
         while let Some(at) = self.scopes.get(scope) {
@@ -658,6 +665,15 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Records the names in a type that is read where the declaration around it
+    /// stands: the declaration's own type parameters are not known there.
+    fn types_outside(&mut self, range: Range<usize>) {
+        let inside = self.scope;
+        self.scope = self.out.module_of(inside);
+        self.types(range);
+        self.scope = inside;
+    }
+
     fn name(&mut self, i: usize) {
         self.name_as(i, Role::Plain);
     }
@@ -787,8 +803,14 @@ impl<'a> Reader<'a> {
         let decl = self.declare(name, kind, from, is_pub);
         self.at = name + 1;
         if kind == DeclKind::AssocType && self.is(self.at, SyntaxKind::Eq) {
-            self.out.decls[decl].ty =
-                type_at(self.tokens, self.at + 1, self.tokens.len()).map(|(ty, _)| ty);
+            if let Some((ty, after)) = type_at(self.tokens, self.at + 1, self.tokens.len()) {
+                self.out.decls[decl].ty = Some(ty);
+                // What a trait gives when an `impl` does not.
+                if self.out.is_default(decl) {
+                    self.types_outside(self.at + 1..after);
+                    self.at = after;
+                }
+            }
         }
         self.expression();
         self.skip(SyntaxKind::Semi);
@@ -891,7 +913,7 @@ impl<'a> Reader<'a> {
                         None => break,
                     }
                 }
-                self.types(from + 1..end);
+                self.types_outside(from + 1..end);
                 self.out.decls[decl].header.end = self.end(end);
             } else if let Some((ty, after)) = type_at(self.tokens, from, end) {
                 self.types(from..after);
@@ -919,7 +941,7 @@ impl<'a> Reader<'a> {
                 .then(|| type_at(self.tokens, self.at, self.tokens.len()))
                 .flatten()
             {
-                self.types(self.at..after);
+                self.types_outside(self.at..after);
                 self.out.decls[decl].traits.push(base);
                 self.at = after;
                 if !self.skip(SyntaxKind::Amp) {

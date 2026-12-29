@@ -420,6 +420,33 @@ fn type_parameters_stand_for_what_they_are_given() {
     }
 }
 
+/// What bounds a type parameter, what a trait builds on and what it gives when
+/// an `impl` does not are read where the declaration stands: a name there is
+/// the module's, never one of the declaration's own type parameters. The
+/// compiler refuses a program that has only the parameter.
+#[test]
+fn bounds_bases_and_defaults_name_what_the_module_has() {
+    let source = "mod:main;\nstruct:Wrap<Z> = { Z:z; };\nstruct:U = { int64:f; };\n\
+                  trait:Has<Q> = { func:tag = int32(Self:self) never fails; };\n\
+                  trait:Seq<U> = Has<U> & {\n    assoc:Item = Wrap<U>;\n    \
+                  func:twice = U(Self:self) never fails;\n};\nstruct:Cw = { int32:n; };\n\
+                  impl:Cw:Has<U> = { func:tag = int32(Cw:self) never fails { pass self.n; }; };\n\
+                  func:ask<U, T: Has<U>> = int32(T:it, U:_~u) never fails { pass raw it.tag(); };\n\
+                  impl:<U, T: Has<U>>:Wrap<T>:Has<U> = { func:tag = int32(Wrap<T>:self) never fails { pass 1i32; }; };\n\
+                  func:get<T: Seq<int32>> = int64(T.Item:i) never fails { pass i.z.f; };\n";
+    let p = program(&[("main.npk", source)]);
+    for (cursor, uses) in [
+        ("struct:|U", vec![3, 5, 6, 10, 11, 12]),
+        ("trait:Seq<|U", vec![5, 7]),
+        ("func:ask<|U", vec![11, 11]),
+        ("impl:<|U", vec![12, 12]),
+    ] {
+        let expected: Vec<String> = uses.iter().map(|l| format!("main.npk:{l}")).collect();
+        assert_eq!(p.references("main.npk", cursor), expected, "{cursor}");
+    }
+    assert_eq!(p.declared("main.npk", "pass i.z.|f"), "main.npk:3 f");
+}
+
 #[test]
 fn a_method_is_one_with_its_trait_and_every_impl_of_it() {
     let p = program(&[(

@@ -901,9 +901,15 @@ impl<'f> Project<'f> {
                 continue;
             }
             let traits = self.with_decl(&holder, |file, decl| {
+                // An `impl` names its trait in sight of its own type parameters.
+                // A bound, and what a trait builds on, are read outside of them.
+                let typed = match decl.kind {
+                    DeclKind::TypeParameter | DeclKind::Trait => typed_outside,
+                    _ => typed_in,
+                };
                 decl.traits
                     .iter()
-                    .filter_map(|ty| self.declared(&typed_in(&holder, file, ty)))
+                    .filter_map(|ty| self.declared(&typed(&holder, file, ty)))
                     .collect::<Vec<_>>()
             });
             open.splice(0..0, traits.into_iter().flatten());
@@ -1012,7 +1018,10 @@ impl<'f> Project<'f> {
                 .as_ref()
                 .filter(|_| decl.kind == DeclKind::AssocType)
             {
-                return self.head(&typed_in(&target, &of, ty));
+                return self.head(&match of.is_default(target.decl) {
+                    true => typed_outside(&target, &of, ty),
+                    false => typed_in(&target, &of, ty),
+                });
             }
             let with = type_parameters(&of, target.decl).zip(args).collect();
             Some(Head::Declared(target, Rc::new(with)))
@@ -1799,6 +1808,17 @@ fn typed_in(at: &Target, file: &FileNames, ty: &Type) -> Typed {
         scope: inner_scope(file, at.decl),
         ty: ty.clone(),
         with: Rc::default(),
+    }
+}
+
+/// A type of a declaration that is read where the declaration stands, so that
+/// its names are the module's: a bound, a base of a trait, or what a trait gives
+/// when an `impl` does not.
+fn typed_outside(at: &Target, file: &FileNames, ty: &Type) -> Typed {
+    let scope = file.decls.get(at.decl).map_or(0, |d| d.scope);
+    Typed {
+        scope: file.module_of(scope),
+        ..typed_in(at, file, ty)
     }
 }
 
