@@ -170,8 +170,15 @@ export function ensureNitpickMonacoRegistered(): void {
         tell(`Format refused · ${result.error}`);
         return [];
       }
-      tell(result.edits.length > 0 ? "Formatted the selection" : "Already formatted");
-      return result.edits.map(textEdit);
+      if (result.edits.length > 0) {
+        model.pushStackElement();
+        model.pushEditOperations([], result.edits.map(textEdit), () => null);
+        model.pushStackElement();
+        tell("Formatted the selection");
+      } else {
+        tell("Already formatted");
+      }
+      return [];
     },
   });
   // On Linux, Monaco has only the key that opens a browser's developer tools.
