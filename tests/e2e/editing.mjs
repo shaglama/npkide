@@ -334,6 +334,7 @@ try {
   await waitForText("typed");
   page.once("dialog", (d) => d.accept());
   await button("Reload").click();
+  await page.waitForFunction(() => !document.querySelector(".view-lines")?.textContent?.includes("typed"));
 
   // --- Format leaves the cursor with its text ---------------------------------
   await openFile("messy.npk");
