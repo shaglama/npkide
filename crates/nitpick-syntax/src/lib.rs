@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 pub use crate::functions::{functions, Function};
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
 pub use crate::lexer::{
-    int_literal, lex, token_holding, token_under_pointer, IntLiteral, LexToken, NumBase, TokenAt,
+    in_prose, int_literal, lex, token_holding, token_under_pointer, tokens_with_code, IntLiteral,
+    LexToken, NumBase, TokenAt,
 };
 pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;

@@ -1029,21 +1029,118 @@ fn neighbours(source: &str, offset: usize) -> Neighbours<'_> {
     let holds = |start: usize, end: usize| start <= offset && offset < end;
     let ends = |_start: usize, end: usize| end == offset;
     let holding = match innermost(&|code| code.start <= offset && offset < code.end) {
-        Some(code) => token_in(source, code, &holds),
+        Some(code) => token_in(source, code, &mut |t| holds(t.start, t.end)),
         None => top_level(&holds),
     };
     let ending = match innermost(&|code| code.start < offset && offset <= code.end) {
-        Some(code) => token_in(source, code, &ends),
+        Some(code) => token_in(source, code, &mut |t| ends(t.start, t.end)),
         None => top_level(&ends),
     };
     Neighbours { holding, ending }
+}
+
+/// The code of `source`, token by token: without white space and comments,
+/// and with the code inside a template literal's `&{ ... }` right after the
+/// literal it is written in, each piece ended by an empty white space token.
+/// That is where names are declared and used.
+pub fn tokens_with_code(source: &str) -> Vec<TokenAt<'_>> {
+    let (tokens, scanner) = scan_all(source);
+    let mut inner = scanner.template_code;
+    inner.sort_by_key(|code| code.start);
+    let mut found = Vec::new();
+    for t in tokens.iter().filter(|t| !t.kind.is_trivia()) {
+        let token = TokenAt {
+            kind: t.kind,
+            text: t.text,
+            start: t.start as usize,
+            end: t.end as usize,
+        };
+        found.push(token);
+        push_template_code(source, &token, 0, &inner, &mut found);
+    }
+    found
+}
+
+/// Adds the code written in a template literal of the given nesting depth.
+fn push_template_code<'a>(
+    source: &'a str,
+    template: &TokenAt<'a>,
+    depth: usize,
+    inner: &[TemplateCode],
+    found: &mut Vec<TokenAt<'a>>,
+) {
+    if template.kind != SyntaxKind::TemplateString {
+        return;
+    }
+    let from = inner.partition_point(|code| code.start < template.start);
+    for code in inner[from..]
+        .iter()
+        .take_while(|code| code.start < template.end)
+        .filter(|code| code.depth == depth)
+    {
+        let _ = token_in(source, *code, &mut |token| {
+            if !token.kind.is_trivia() {
+                found.push(token);
+                push_template_code(source, &token, depth + 1, inner, found);
+            }
+            false
+        });
+        found.push(TokenAt {
+            kind: SyntaxKind::Whitespace,
+            text: "",
+            start: code.end,
+            end: code.end,
+        });
+    }
+}
+
+/// Whether what is typed at `offset` goes into a comment, a string or a
+/// character. The code inside a template literal's `&{ ... }` is code.
+pub fn in_prose(source: &str, offset: usize) -> bool {
+    // What is open there is what the text before it leaves unfinished.
+    let Some(before) = source.get(..offset) else {
+        return false;
+    };
+    let (tokens, scanner) = scan_all(before);
+    let open = scanner
+        .template_code
+        .iter()
+        .filter(|code| code.end == before.len())
+        .max_by_key(|code| code.start);
+    let mut last = tokens.last().map(|t| (t.kind, t.text));
+    if let Some(code) = open {
+        last = None;
+        let _ = token_in(before, *code, &mut |t| {
+            last = Some((t.kind, t.text));
+            false
+        });
+    }
+    let Some((kind, text)) = last else {
+        return false;
+    };
+    let ended_by = |quote: char| text.len() > 1 && text.ends_with(quote);
+    match kind {
+        SyntaxKind::LineComment => true,
+        SyntaxKind::TemplateString => !ended_by('`'),
+        SyntaxKind::CharLit if !ended_by('\'') => true,
+        SyntaxKind::BlockComment
+        | SyntaxKind::CharLit
+        | SyntaxKind::StringLit
+        | SyntaxKind::RawStringLit
+        | SyntaxKind::BlockStringLit => {
+            let (_, alone) = scan_all(text);
+            let unfinished = |d: &RawDiag| d.message.starts_with("unterminated");
+            alone.diags.iter().any(unfinished)
+        }
+        _ => false,
+    }
 }
 
 /// The first token of one interpolation's code that `wanted` accepts.
 fn token_in<'a>(
     source: &'a str,
     code: TemplateCode,
-    wanted: &dyn Fn(usize, usize) -> bool,
+    wanted: &mut dyn FnMut(TokenAt<'a>) -> bool,
 ) -> Option<TokenAt<'a>> {
     let mut scanner = Scanner {
         source,
@@ -1064,13 +1161,14 @@ fn token_in<'a>(
         while !source.is_char_boundary(end) {
             end += 1;
         }
-        if wanted(i, end) {
-            return Some(TokenAt {
-                kind,
-                text: &source[i..end],
-                start: i,
-                end,
-            });
+        let token = TokenAt {
+            kind,
+            text: &source[i..end],
+            start: i,
+            end,
+        };
+        if wanted(token) {
+            return Some(token);
         }
         i = end;
     }
@@ -1739,6 +1837,81 @@ mod tests {
             found.map(|t| (t.start, t.end)),
             Some((count, count + "count".len()))
         );
+    }
+
+    #[test]
+    fn prose_is_told_from_code_by_what_is_open_at_the_place() {
+        // `|` marks the places in prose, `^` those in code.
+        for marked in [
+            "^x^ = ^1; // |a| \"b|\n^y /* |c * |/ \" |*/^ z^",
+            "^f(\"|a\\\"|b\"^, r\"|\\\"^, \"\"\"|a \"| \"\"|\"\"\"^)",
+            "^c = '|a|'^; '|\\'|'^; '|ab|'^",
+            "`|a &{^x^.^y^} b|`^ + ``^",
+            "`|&{^f(`|i &{^z^ \"|s\"^ /*|*/^}|`^)^}|`^;",
+            "\"|a|\n^b",
+            "`|a &{^b",
+            "`|a &{^b}|",
+        ] {
+            let mut source = String::new();
+            let mut places = Vec::new();
+            for c in marked.chars() {
+                match c {
+                    '|' | '^' => places.push((source.len(), c == '|')),
+                    _ => source.push(c),
+                }
+            }
+            for (at, prose) in places {
+                assert_eq!(in_prose(&source, at), prose, "at {at} of {source}");
+            }
+        }
+        // Not on the edge of a character, or behind the end.
+        assert!(!in_prose("\"é\"", 2));
+        assert!(!in_prose("\"", 9));
+    }
+
+    #[test]
+    fn code_tokens_follow_the_template_they_are_written_in() {
+        let source = "f(`a &{x.y /* no */} b &{ g(`&{z}`, \"&{no}\") }`, w); // no";
+        let texts: Vec<&str> = tokens_with_code(source)
+            .into_iter()
+            .map(|t| {
+                assert_eq!(&source[t.start..t.end], t.text);
+                if t.kind == SyntaxKind::TemplateString {
+                    "`"
+                } else {
+                    t.text
+                }
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "f",
+                "(",
+                "`",
+                "x",
+                ".",
+                "y",
+                "",
+                "g",
+                "(",
+                "`",
+                "z",
+                "",
+                ",",
+                "\"&{no}\"",
+                ")",
+                "",
+                ",",
+                "w",
+                ")",
+                ";"
+            ]
+        );
+        // Unfinished and very deep literals are read as far as they go.
+        assert_eq!(tokens_with_code("`&{a").len(), 3);
+        assert!(tokens_with_code(&"`&{".repeat(500)).len() <= 1500);
+        assert!(tokens_with_code("").is_empty());
     }
 
     #[test]

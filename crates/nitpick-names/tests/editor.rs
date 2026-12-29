@@ -1,0 +1,602 @@
+//! What an editor is told about a project on disk with unsaved changes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nitpick_names::{Candidate, Completion, Editor, Entry, Kind, OpenFiles, Place, Store};
+
+/// Takes out what a test cannot go on without.
+trait Must<T> {
+    fn must(self, what: &str) -> T;
+}
+
+impl<T> Must<T> for Option<T> {
+    fn must(self, what: &str) -> T {
+        self.unwrap_or_else(|| unreachable!("no {what}"))
+    }
+}
+
+impl<T, E: std::fmt::Display> Must<T> for Result<T, E> {
+    fn must(self, what: &str) -> T {
+        self.unwrap_or_else(|e| unreachable!("no {what}: {e}"))
+    }
+}
+
+/// A project folder, the files open in the editor and what is remembered of
+/// the disk.
+struct Work {
+    folder: tempfile::TempDir,
+    folders: Vec<PathBuf>,
+    store: Store,
+    open: OpenFiles,
+}
+
+const SHAPES: &str = "\
+mod:shapes;
+
+// A point on the grid.
+// Both sides count from 0.
+pub struct:Point = { int32:x; int32:y; };
+
+pub fixed int32:EDGE = 64i32;
+error:OffGrid;
+struct:Hidden = { int32:z; };
+
+impl:Point = {
+    // The point mirrored.
+    pub func:flip = Point(Point:self) never fails { pass Point{ x: self.y, y: self.x }; };
+    pub func:moved = Point(Point:self, int32:dx, int32:dy) never fails {
+        pass Point{ x: self.x + dx, y: self.y + dy };
+    };
+};
+
+// The point where both sides begin.
+pub func:origin = Point() never fails { pass Point{ x: 0i32, y: 0i32 }; };
+pub enum:Found = { Nothing; At(Point, int64); };
+";
+
+const MAIN: &str = "\
+mod:main;
+use \"./lib/shapes.npk\".{Point, origin};
+macro:twice = (E) { E + E; };
+func:main = int32(cstring[]:_~argv) {
+    Point:p = raw origin();
+    int32:sum = p.x + p.y;
+    sum = #twice(sum);
+    outer: while (sum > 0i32) decreases sum {
+        if (sum == 3i32) { break outer; }
+        sum = sum - 1i32;
+    }
+    Point:q = raw p.moved(sum, 2i32);
+    exit q.x;
+};
+";
+
+impl Work {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().must("a folder");
+        let work = Self {
+            folders: vec![folder.path().to_path_buf()],
+            folder,
+            store: Store::default(),
+            open: OpenFiles::default(),
+        };
+        work.write("lib/shapes.npk", SHAPES);
+        work.write("main.npk", MAIN);
+        work
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().must("a folder")).must("a folder");
+        fs::write(path, text).must("a file");
+    }
+
+    fn editor(&self) -> Editor<'_> {
+        Editor::new(&self.store, &self.open, &self.folders)
+    }
+
+    /// Opens a file with `around`, which holds the cursor as `|`, written
+    /// behind `after`, and returns where the cursor is.
+    fn type_in(&mut self, name: &str, after: &str, around: &str) -> usize {
+        let text = fs::read_to_string(self.path(name)).must("the file");
+        let at = text.find(after).must("the place to type") + after.len();
+        let (left, right) = around.split_once('|').must("a `|` for the cursor");
+        let typed = format!("{}{left}{right}{}", &text[..at], &text[at..]);
+        self.open.set(self.path(name), typed);
+        at + left.len()
+    }
+
+    fn complete(&mut self, after: &str, around: &str) -> Completion {
+        let at = self.type_in("main.npk", after, around);
+        self.editor().complete(&self.path("main.npk"), at)
+    }
+
+    /// `lib/shapes.npk:5 Point`; a place without a name is a whole file.
+    fn shown(&self, places: &[Place]) -> Vec<String> {
+        let show = |place: &Place| {
+            let text = fs::read_to_string(&place.path).must("the file");
+            let line = 1 + text[..place.span.start].matches('\n').count();
+            let name = place.path.strip_prefix(self.folder.path()).must("ours");
+            format!("{}:{line} {}", name.display(), &text[place.span.clone()])
+        };
+        places.iter().map(show).collect()
+    }
+}
+
+fn at(text: &str, around: &str) -> usize {
+    let (left, right) = around.split_once('|').must("a `|` for the cursor");
+    let whole = format!("{left}{right}");
+    assert_eq!(text.matches(&whole).count(), 1, "`{whole}`");
+    text.find(&whole).unwrap_or(0) + left.len()
+}
+
+fn labels(done: &Completion) -> Vec<&str> {
+    done.candidates.iter().map(|c| c.label.as_str()).collect()
+}
+
+fn one<'c>(done: &'c Completion, label: &str) -> &'c Candidate {
+    let found: Vec<_> = done
+        .candidates
+        .iter()
+        .filter(|c| c.label == label)
+        .collect();
+    assert_eq!(found.len(), 1, "`{label}` in {:?}", labels(done));
+    found[0]
+}
+
+#[test]
+fn goes_to_declarations_files_and_what_is_not_imported() {
+    let work = Work::new();
+    let main = work.path("main.npk");
+    let go = |around: &str| work.shown(&work.editor().definition(&main, at(MAIN, around)));
+    assert_eq!(go("|Point:p"), ["lib/shapes.npk:5 Point"]);
+    assert_eq!(go("raw p.mo|ved("), ["lib/shapes.npk:14 moved"]);
+    assert_eq!(go("exit |q.x"), ["main.npk:12 q"]);
+    // The string of a `use` is the file.
+    assert_eq!(go("\"./lib/|shapes.npk\""), ["lib/shapes.npk:1 "]);
+    // The language has no file to go to.
+    assert_eq!(go("cstr|ing[]"), [""; 0]);
+
+    work.write(
+        "other.npk",
+        "mod:other;\nuse \"./lib/shapes.npk\" as shapes;\nuse \"./lib/shapes.npk\".{Point};\nfunc:f = int32(shapes.Point:p) {\n    pick (p) { (Point { x, y }) { pass x + EDGE; } }\n    pass shapes.EDGE;\n};\n",
+    );
+    let other = work.path("other.npk");
+    let text = fs::read_to_string(&other).must("the file");
+    let go = |around: &str| work.shown(&work.editor().definition(&other, at(&text, around)));
+    assert_eq!(go("(|shapes.Point:p"), ["lib/shapes.npk:1 "]);
+    // In a pattern the field is meant.
+    assert_eq!(go("{ |x, y })"), ["lib/shapes.npk:5 x"]);
+    // Not imported here, so it is offered from where it is declared.
+    assert_eq!(go("x + ED|GE"), ["lib/shapes.npk:7 EDGE"]);
+}
+
+#[test]
+fn references_and_renames_cover_the_project_and_unsaved_text() {
+    let mut work = Work::new();
+    work.write(
+        "tests/deep.npk",
+        "mod:deep;\nuse \"../lib/shapes.npk\".*;\nfunc:f = Point(Point:p) { pass p.flip(); };\n",
+    );
+    // A program of its own with the same names.
+    work.write(
+        "apart.npk",
+        "mod:apart;\nstruct:Point = { int32:x; };\nfunc:g = int32(Point:p) { pass p.x; };\n",
+    );
+    let shapes = work.path("lib/shapes.npk");
+    let point = at(SHAPES, "struct:Po|int = ");
+    let editor = work.editor();
+    let all = work.shown(&editor.references(&shapes, point, true));
+    assert_eq!(all.len(), 16, "{all:#?}");
+    assert!(all.iter().all(|l| !l.starts_with("apart")), "{all:#?}");
+    assert_eq!(editor.references(&shapes, point, false).len(), 15);
+    assert_eq!(
+        editor.rename(&shapes, point, "Dot").map(|p| p.len()),
+        Ok(16)
+    );
+    assert_eq!(
+        editor.rename_span(&shapes, point).map(|s| &SHAPES[s]),
+        Ok("Point")
+    );
+    let main = at(MAIN, "func:ma|in");
+    assert_eq!(
+        editor.rename_span(&work.path("main.npk"), main),
+        Err("`main` is called by the runtime under that name".to_owned())
+    );
+
+    // What is typed and not saved yet counts.
+    work.type_in("main.npk", "exit q.x;", " drop origin();|");
+    let origin = at(SHAPES, "func:ori|gin");
+    assert_eq!(work.editor().references(&shapes, origin, true).len(), 4);
+
+    let main = work.path("main.npk");
+    work.open.close(&main);
+    let marks = |around: &str| {
+        let found = work.editor().highlights(&main, at(MAIN, around));
+        let writes = found.iter().filter(|(_, written)| *written).count();
+        (found.len(), writes)
+    };
+    assert_eq!(marks("int32:s|um = "), (9, 3));
+    assert_eq!(marks("break ou|ter"), (2, 1));
+}
+
+#[test]
+fn completion_offers_what_fits_the_place() {
+    let mut work = Work::new();
+    let body = "decreases sum {";
+    let members = work.complete("exit q.x;", " p.|");
+    assert_eq!(labels(&members), ["x", "y", "flip", "moved"]);
+    assert_eq!(one(&members, "x").detail, "int32:x");
+    assert_eq!(
+        one(&members, "flip").comment.as_deref(),
+        Some("The point mirrored.")
+    );
+    let bytes = work.complete("exit q.x;", " \"text\".|");
+    assert_eq!(one(&bytes, "len").detail, "int64:len");
+    assert_eq!(one(&bytes, "clone").kind, Kind::Method);
+
+    let fields = work.complete("exit q.x;", " Point:r = Point{ y: 1i32, |");
+    assert_eq!(labels(&fields), ["x"]);
+    assert_eq!(fields.candidates[0].insert.as_deref(), Some("x: "));
+    assert_eq!(labels(&work.complete(body, " break |;")), ["outer"]);
+    let macros = work.complete(body, " sum = #|;");
+    assert_eq!(macros.candidates[0].label, "twice");
+    assert_eq!(one(&macros, "size_of").detail, "#size_of<T>() -> int64");
+
+    // The name of something new, a number, a comment and a string.
+    for typed in [
+        " int32:co|",
+        " Point:se|",
+        " sum = 12i|",
+        " // the po|",
+        " // |\n",
+        " drop f(\"po|\");",
+        " drop f(`po| &{sum}`);",
+    ] {
+        assert_eq!(labels(&work.complete(body, typed)), [""; 0], "{typed}");
+    }
+    assert!(labels(&work.complete(body, " drop f(`&{su|}`);")).contains(&"sum"));
+
+    // Everything in reach, what is nearest first.
+    let all = work.complete(body, " |");
+    let rank = |label: &str| one(&all, label).rank;
+    assert_eq!(
+        ["sum", "twice", "origin", "string_concat", "while"].map(rank),
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(one(&all, "while").kind, Kind::Keyword);
+    assert!(all.incomplete && !labels(&all).contains(&"EDGE"));
+    // What fits the letters typed so far.
+    let names = work.complete(body, " su|");
+    assert_eq!(&names.typed, &(names.typed.end - 2..names.typed.end));
+    assert!(names.incomplete && labels(&names).contains(&"sum"));
+    assert!(!labels(&names).contains(&"origin"));
+    let names = work.complete(body, " sc|");
+    assert!(labels(&names).contains(&"string_concat"));
+}
+
+#[test]
+fn completion_knows_what_a_pick_picks_from() {
+    let mut work = Work::new();
+    work.write(
+        "main.npk",
+        "mod:main;\nuse \"./lib/shapes.npk\".*;\nfunc:f = int32(Found:f, Error:e) {\n    pick (f) { (Nothing) { pass 0i32; }, \n    }\n    pick (e) { \n    }\n    pass 1i32;\n};\n",
+    );
+    let first = |done: &Completion| -> Vec<String> {
+        let near = done.candidates.iter().filter(|c| c.rank == 0);
+        near.map(|c| c.label.clone()).collect()
+    };
+    let variants = work.complete("pass 0i32; }, ", "(|");
+    assert_eq!(first(&variants), ["Nothing", "At"]);
+    assert_eq!(one(&variants, "At").detail, "At(Point, int64)");
+    let errors = first(&work.complete("pick (e) { ", "(|"));
+    assert!(errors.contains(&"OffGrid".to_owned()), "{errors:?}");
+    assert!(errors.contains(&"DivByZero".to_owned()), "{errors:?}");
+    // An error by its file, with or without an import.
+    let of_file = work.complete("pick (e) { ", "(shapes.|");
+    assert_eq!(labels(&of_file), ["OffGrid"]);
+}
+
+/// Choosing a name of another file writes the import that it needs.
+#[test]
+fn completion_adds_the_import() {
+    let mut work = Work::new();
+    work.write(
+        "tests/deep.npk",
+        "mod:deep;\n\npub func:edges = int32() { pass 1i32; };\n",
+    );
+    let applied = |work: &mut Work, name: &str, after: &str, typed: &str, label: &str| {
+        let cursor = work.type_in(name, after, typed);
+        let done = work.editor().complete(&work.path(name), cursor);
+        let chosen = one(&done, label).clone();
+        let text = fs::read_to_string(work.path(name)).must("the file");
+        let (place, import) = chosen.import.unwrap_or((0, String::new()));
+        let mut text = text;
+        text.insert_str(place, &import);
+        (text, chosen.insert)
+    };
+    // Into the braces of the import that is there.
+    let (text, insert) = applied(&mut work, "main.npk", "exit q.x;", " EDG|", "EDGE");
+    assert!(text.contains("use \"./lib/shapes.npk\".{Point, origin, EDGE};"));
+    assert_eq!(insert, None);
+    // On a line of its own, behind the others or the header.
+    let (text, _) = applied(&mut work, "main.npk", "exit q.x;", " edg|", "edges");
+    assert!(text.contains("origin};\nuse \"./tests/deep.npk\".{edges};\nmacro"));
+    let (text, _) = applied(&mut work, "tests/deep.npk", "{ pass 1i32;", " EDG|", "EDGE");
+    assert!(text.starts_with("mod:deep;\nuse \"../lib/shapes.npk\".{EDGE};\n\npub"));
+    work.write("crlf.npk", "mod:crlf;\r\nfunc:f = int32() {\r\n};\r\n");
+    let (text, _) = applied(&mut work, "crlf.npk", "() {", " EDG|", "EDGE");
+    assert!(text.starts_with("mod:crlf;\r\nuse \"./lib/shapes.npk\".{EDGE};\r\n"));
+    // Through the name the file has already.
+    work.write(
+        "alias.npk",
+        "mod:alias;\nuse \"./lib/shapes.npk\" as shapes;\nfunc:f = int32() { };\n",
+    );
+    let (text, insert) = applied(&mut work, "alias.npk", "int32() {", " EDG|", "EDGE");
+    assert_eq!(insert.as_deref(), Some("shapes.EDGE"));
+    assert_eq!(text, fs::read_to_string(work.path("alias.npk")).must("it"));
+    // What a file keeps to itself is not offered.
+    let hidden = work.complete("exit q.x;", " Hid|");
+    assert!(!labels(&hidden).contains(&"Hidden"));
+
+    // The path of an import is completed too.
+    work.write("lib/more/a.npk", "mod:a;\n");
+    let paths = work.complete("mod:main;", "\nuse \"./lib/|");
+    assert_eq!(labels(&paths), ["shapes.npk", "more/"]);
+    let paths = work.complete("mod:main;", "\nuse \"|");
+    assert_eq!(labels(&paths), ["./", "../"]);
+    // Nothing outside the project is listed.
+    let paths = work.complete("mod:main;", "\nuse \"../|");
+    assert_eq!(labels(&paths), [""; 0]);
+}
+
+#[test]
+fn a_call_shows_its_parameters() {
+    let mut work = Work::new();
+    let mut shown = |typed: &str| {
+        let cursor = work.type_in("main.npk", "exit q.x;", typed);
+        let found = work.editor().signature(&work.path("main.npk"), cursor);
+        found.map(|s| {
+            let active = s
+                .parameters
+                .get(s.active)
+                .map(|p| s.label[p.clone()].to_owned());
+            (s.label, active)
+        })
+    };
+    let moved = "pub func:moved = Point(Point:self, int32:dx, int32:dy) never fails";
+    // The value in front of the dot is the first parameter.
+    assert_eq!(
+        shown(" p.moved(|"),
+        Some((moved.to_owned(), Some("int32:dx".to_owned())))
+    );
+    assert_eq!(
+        shown(" p.moved((1i32 + 2i32), |"),
+        Some((moved.to_owned(), Some("int32:dy".to_owned())))
+    );
+    assert_eq!(
+        shown(" Point.moved(p, |").and_then(|s| s.1).as_deref(),
+        Some("int32:dx")
+    );
+    assert_eq!(
+        shown(" #twice(|").map(|s| s.0).as_deref(),
+        Some("macro:twice = (E)")
+    );
+    assert_eq!(shown(" Point:r = p; |"), None);
+}
+
+#[test]
+fn names_are_described() {
+    let work = Work::new();
+    let main = work.path("main.npk");
+    let told = |around: &str| {
+        let found = work.editor().describe(&main, at(MAIN, around)).must(around);
+        (
+            found.code,
+            found.note.unwrap_or_default(),
+            found.comment.unwrap_or_default(),
+        )
+    };
+    let shapes = "Declared in `lib/shapes.npk`.";
+    assert_eq!(
+        told("|Point:p"),
+        (
+            "pub struct:Point".to_owned(),
+            shapes.to_owned(),
+            "A point on the grid.\nBoth sides count from 0.".to_owned()
+        )
+    );
+    assert_eq!(told("p.|y;").1, format!("A field of `Point`. {shapes}"));
+    assert_eq!(
+        told("p.|moved(").1,
+        format!("A method of `Point`. {shapes}")
+    );
+    assert_eq!(
+        told("exit |q.x"),
+        (
+            "Point:q = raw p.moved(sum, 2i32)".to_owned(),
+            String::new(),
+            String::new()
+        )
+    );
+    let editor = work.editor();
+    assert_eq!(editor.describe(&main, at(MAIN, "decr|eases")), None);
+
+    work.write(
+        "b.npk",
+        "mod:b;\nfunc:f = int32(string:s) { drop string_concat(s, s); if (s.len == EDGE) { pass #size_of<int32>(); } };\n",
+    );
+    let b = work.path("b.npk");
+    let text = fs::read_to_string(&b).must("the file");
+    let told = |around: &str| editor.describe(&b, at(&text, around)).must(around);
+    assert!(told("|string_concat")
+        .note
+        .is_some_and(|n| n == "Part of the language."));
+    assert_eq!(told("s.|len").code, "int64:len");
+    assert!(told("#size|_of")
+        .comment
+        .is_some_and(|c| c.contains("size in bytes")));
+    assert_eq!(
+        told("== |EDGE").note.as_deref(),
+        Some("Not imported here. Declared in `lib/shapes.npk`.")
+    );
+}
+
+#[test]
+fn an_outline_nests_what_is_written_inside() {
+    let work = Work::new();
+    fn lines(entries: &[Entry], depth: usize, out: &mut Vec<String>) {
+        for e in entries {
+            out.push(
+                format!("{}{:?} {} {}", "  ".repeat(depth), e.kind, e.name, e.detail)
+                    .trim_end()
+                    .to_owned(),
+            );
+            assert!(e.span.start <= e.name_span.start && e.name_span.end <= e.span.end);
+            for child in &e.children {
+                assert!(e.span.start <= child.span.start && child.span.end <= e.span.end);
+            }
+            lines(&e.children, depth + 1, out);
+        }
+    }
+    let outline = |name: &str| {
+        let mut out = Vec::new();
+        lines(&work.editor().outline(&work.path(name)), 0, &mut out);
+        out
+    };
+    assert_eq!(
+        outline("lib/shapes.npk"),
+        [
+            "Struct Point",
+            "  Field x int32",
+            "  Field y int32",
+            "Constant EDGE pub fixed int32",
+            "Error OffGrid",
+            "Struct Hidden",
+            "  Field z int32",
+            "Impl impl Point",
+            "  Method flip Point(Point:self)",
+            "  Method moved Point(Point:self, int32:dx, int32:dy)",
+            "Function origin Point()",
+            "Enum Found",
+            "  Variant Nothing",
+            "  Variant At (Point, int64)",
+        ]
+    );
+    // Locals, labels and what a macro holds are no part of it.
+    work.write(
+        "m.npk",
+        "mod:m;\nmod:inner = { fixed int32:K = 1i32; pub func:g = int32() { int32:x = 1i32; pass x; }; };\nmacro:mk = () { func:made = int32() { pass 1i32; }; };\nextern:\"libc\" = { func:getpid = int32(); };\n",
+    );
+    assert_eq!(
+        outline("m.npk"),
+        [
+            "Module inner",
+            "  Constant K fixed int32",
+            "  Function g int32()",
+            "Macro mk",
+            "Impl extern \"libc\"",
+            "  Function getpid int32()",
+        ]
+    );
+    assert_eq!(outline("missing.npk"), [""; 0]);
+}
+
+#[test]
+fn the_project_is_searched_by_name() {
+    let mut work = Work::new();
+    work.write("z.npk", "mod:z;\nfunc:mopped = NIL() { };\nfunc:demo = NIL() { };\nfunc:mo = NIL() { };\nfunc:MO = NIL() { };\n");
+    let find = |work: &Work, query: &str| -> Vec<String> {
+        let found = work.editor().find(query, 5);
+        found.into_iter().map(|f| f.name).collect()
+    };
+    assert_eq!(find(&work, "Point"), ["Point"]);
+    assert_eq!(find(&work, "origin"), ["origin"]);
+    // The start of a name before its middle, that before its letters.
+    assert_eq!(find(&work, "mo"), ["mo", "MO", "moved", "mopped", "demo"]);
+    let edge = &work.editor().find("edge", 5)[0];
+    assert_eq!(
+        (edge.kind, edge.container.as_deref()),
+        (Kind::Constant, None)
+    );
+    assert_eq!(
+        work.editor().find("flip", 5)[0].container.as_deref(),
+        Some("Point")
+    );
+    // Neither fields nor locals, but what is typed and not saved.
+    assert_eq!(find(&work, "sum"), [""; 0]);
+    work.open.set(
+        work.path("main.npk"),
+        "mod:main;\nfunc:fresh = NIL() { };\n",
+    );
+    assert_eq!(find(&work, "fresh"), ["fresh"]);
+    assert_eq!(find(&work, "twice"), [""; 0]);
+}
+
+#[test]
+fn names_are_coloured_by_what_they_are() {
+    let mut work = Work::new();
+    work.open.set(
+        work.path("c.npk"),
+        "mod:c;\nuse \"./lib/shapes.npk\" as shapes;\nenum:Way = { Up; Down; };\nfixed int32:TOP = 9i32;\nfunc:go<T> = int32(shapes.Point:p, T[]:all) {\n    int32:n = p.x + all.len + shapes.EDGE;\n    if (Way.Up == Way.Down) { pass #size_of<T>(); }\n    pass p.flip().y + n + TOP + nowhere;\n};\n",
+    );
+    let path = work.path("c.npk");
+    let editor = work.editor();
+    let source = "mod:c;\nuse \"./lib/shapes.npk\" as shapes;\nenum:Way = { Up; Down; };\nfixed int32:TOP = 9i32;\nfunc:go<T> = int32(shapes.Point:p, T[]:all) {\n    int32:n = p.x + all.len + shapes.EDGE;\n    if (Way.Up == Way.Down) { pass #size_of<T>(); }\n    pass p.flip().y + n + TOP + nowhere;\n};\n";
+    let shown: Vec<String> = editor
+        .colours(&path)
+        .into_iter()
+        .map(|c| {
+            let mark = if c.declared {
+                "!"
+            } else if c.language {
+                "*"
+            } else {
+                ""
+            };
+            format!("{}{mark} {:?}", &source[c.span], c.kind)
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "c! Module",
+            "shapes! Module",
+            "Way! Enum",
+            "Up! Variant",
+            "Down! Variant",
+            "TOP! Constant",
+            "go! Function",
+            "T! TypeParameter",
+            "shapes Module",
+            "Point Struct",
+            "p! Parameter",
+            "T TypeParameter",
+            "all! Parameter",
+            "n! Variable",
+            "p Parameter",
+            "x Field",
+            "all Parameter",
+            "len* Field",
+            "shapes Module",
+            "EDGE Constant",
+            "Way Enum",
+            "Up Variant",
+            "Way Enum",
+            "Down Variant",
+            "size_of* Macro",
+            "T TypeParameter",
+            "p Parameter",
+            "flip Method",
+            "y Field",
+            "n Variable",
+            "TOP Constant",
+        ]
+    );
+    assert!(Path::new("c.npk").is_relative());
+}

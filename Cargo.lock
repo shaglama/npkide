@@ -776,6 +776,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nitpick-names"
+version = "0.1.1"
+dependencies = [
+ "nitpick-syntax",
+ "tempfile",
+]
+
+[[package]]
 name = "nitpick-nikos"
 version = "0.1.1"
 dependencies = [

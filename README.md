@@ -225,7 +225,7 @@ python3 scripts/package_release.py
 (cd release/v0.1.1 && sha256sum --check SHA256SUMS.txt)
 ```
 
-To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`, or pass their paths with `--docs` and `--nitpick`. The bundle keeps every section whole and records the commit of each checkout. Rebuild the Rust binaries after changing the bundle.
+To refresh the bundled reference material, place read-only checkouts of `nitpick-docs` and `nitpick` alongside this repository and run `python3 scripts/build_docs_bundle.py`, or pass their paths with `--docs` and `--nitpick`. The bundle keeps every section whole and records the commit of each checkout. The script also writes `prelude.npk`, the declarations of the prelude and the built-in functions, which completion, hover and rename read. Rebuild the Rust binaries after changing either file.
 
 ## License
 
