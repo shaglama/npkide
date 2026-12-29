@@ -1,0 +1,114 @@
+// A line the compiler refuses ends with `//!` and the number of the rule:
+// 013 is NITPICK-BORROW-013. tests/claim_rules.rs holds Anvil's estimate, and
+// the compiler, to these marks.
+mod:claim_rules;
+
+struct:Pair = { int32:a; int32:b; };
+struct:Link = { Pair->:to; int32:n; };
+
+func:use2 = NIL(int32->:p, int32->:q) never fails { <-p = <-q; pass NIL; };
+func:add = int32(int32:a, int32:b) never fails { pass a +% b; };
+
+func:two_claims = int32() never fails {
+    int32:x = 1i32;
+    int32->:a = $$m x;
+    int32->:b = $$m x; //! 013
+    <-a = 2i32;
+    <-b = 3i32;
+    pass x; //! 013
+};
+func:shared_then_claim = int32() never fails {
+    int32:x = 1i32;
+    int32->:a = $$i x;
+    int32->:b = $$i x;
+    int32:y = x;
+    int32->:c = $$m x; //! 013
+    int32->:d = @x; //! 013
+    x = 3i32; //! 013
+    pass <-a +% <-b +% <-c +% <-d +% y;
+};
+func:claim_then_shared = int32() never fails {
+    int32:x = 1i32;
+    int32->:a = $$m x;
+    int32->:b = $$i x; //! 013
+    int32->:c = @x; //! 013
+    int32:y = raw add(x, 1i32); //! 013
+    drop use2($$m x, @y); //! 013
+    pass <-a +% <-b +% <-c;
+};
+func:address_claims_nothing = int32() never fails {
+    int32:x = 1i32;
+    int32->:a = @x;
+    x = 3i32;
+    pass <-a;
+};
+func:fields = int32() never fails {
+    Pair:pr = Pair { a: 1i32, b: 2i32 };
+    int32->:a = $$m pr.a;
+    pr.b = 5i32;
+    pr.a = 5i32; //! 013
+    Pair:copy = pr; //! 013
+    <-a = 3i32;
+    pass copy.b;
+};
+func:whole = int32() never fails {
+    Pair:pr = Pair { a: 1i32, b: 2i32 };
+    Pair->:w = $$m pr;
+    int32:z = pr.b; //! 013
+    w.a = z;
+    pass z;
+};
+func:elements = int32(int64:i) never fails {
+    int32[4]:t = [1i32, 2i32, 3i32, 4i32];
+    int32->:a = $$m t[0i64];
+    int32->:b = $$m t[i];
+    t[1i64] = 5i32;
+    t[i] = 6i32;
+    t[0i64] = 7i32; //! 013
+    <-a = <-b;
+    pass t[2i64];
+};
+func:blocks = int32() never fails {
+    int32:x = 1i32;
+    { int32->:a = $$m x; <-a = 2i32; }
+    x = 3i32;
+    int32:i = 0i32;
+    while (i < 3i32) decreases 3i32 - i { int32->:b = $$m x; <-b = i; i = i +% 1i32; }
+    drop use2($$m x, @i);
+    drop use2($$m x, @i);
+    pass x;
+};
+func:through_pointer = int32(Pair->:p) never fails {
+    int32->:a = $$m p.a;
+    p.b = 3i32;
+    int32:z = p.a; //! 013
+    <-a = z;
+    pass 0i32;
+};
+func:return_local = int32->() never fails {
+    int32:x = 1i32;
+    pass (@x); //! 001
+};
+func:return_held = int32->() never fails {
+    int32:x = 1i32;
+    int32->:w = @x;
+    pass w; //! 001
+};
+func:return_field = int32->(Pair:own, Pair->:lent, Link:k, Link->:j, int32[]:s, int32:n) never fails {
+    if (n == 1i32) { pass (@own.b); } //! 001
+    if (n == 2i32) { pass (@lent.b); }
+    if (n == 3i32) { pass (@k.to.a); } //! 001
+    if (n == 4i32) { pass (@j.to.a); }
+    if (n == 5i32) { pass (@s[0i64]); } //! 001
+    pass (@(lent.a));
+};
+func:return_lent = int32->(Pair->:p) never fails {
+    int32->:w = $$m p.a;
+    pass w;
+};
+func:return_value = int32() never fails {
+    int32:x = 1i32;
+    int32->:w = @x;
+    if (x == 2i32) { pass raw add(<-w, x); }
+    pass (<-w);
+};

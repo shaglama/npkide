@@ -20,6 +20,9 @@ export function FailsafePane({
   onSyncMissingArms,
 }: FailsafePaneProps) {
   const armMap = new Map(data.requiredArms.map((a) => [a.errorId, a]));
+  const missing = new Set(data.missingArms);
+  // A module without `main` leaves its errors to the programs that use it.
+  const isModule = data.requiredArms.length > 0 && !data.requiredArms.some((a) => a.coveredInPick || missing.has(a.errorId));
   const userArms = data.requiredArms.filter((a) => a.category === "user_error");
 
   const jumpHop = (uri: string, line: number) => {
@@ -55,6 +58,14 @@ export function FailsafePane({
         ) : null}
       </div>
 
+      {isModule ? (
+        <div className="npk-alert">
+          This file has no <code className="npk-code">main</code>, so it needs no{" "}
+          <code className="npk-code">failsafe</code>. A program that uses it must name these errors
+          in its own.
+        </div>
+      ) : null}
+
       {data.deferHazards.length > 0 ? (
         <div className="npk-alert npk-alert-warn">
           <strong>Trap-Bypassed Defer Hazards ({data.deferHazards.length})</strong>
@@ -86,12 +97,13 @@ export function FailsafePane({
         <div className="npk-chip-grid">
           {UNCONDITIONAL_FLOOR_ERRORS.map((err) => {
             const st = armMap.get(err);
-            const covered = st?.coveredInPick ?? false;
+            const cls = st?.coveredInPick
+              ? "npk-chip-ok"
+              : isModule
+                ? "npk-chip-dim"
+                : "npk-chip-missing";
             return (
-              <span
-                key={err}
-                className={`npk-chip ${covered ? "npk-chip-ok" : "npk-chip-missing"}`}
-              >
+              <span key={err} className={`npk-chip ${cls}`}>
                 {err} {st?.exitCode != null ? `(${st.exitCode})` : ""}
               </span>
             );
@@ -108,13 +120,15 @@ export function FailsafePane({
               ? "npk-chip-dim"
               : st.coveredInPick
                 ? "npk-chip-ok"
-                : "npk-chip-err";
+                : missing.has(err)
+                  ? "npk-chip-err"
+                  : "npk-chip-warn";
             return (
               <span key={err} className={`npk-chip ${cls}`}>
                 {err}
                 {st?.exitCode != null
                   ? ` (${st.exitCode})`
-                  : st && !st.coveredInPick
+                  : missing.has(err)
                     ? " (MISSING)"
                     : ""}
               </span>
@@ -130,10 +144,20 @@ export function FailsafePane({
             {userArms.map((u) => (
               <span
                 key={u.errorId}
-                className={`npk-chip ${u.coveredInPick ? "npk-chip-ok" : "npk-chip-err"}`}
+                className={`npk-chip ${
+                  u.coveredInPick
+                    ? "npk-chip-ok"
+                    : missing.has(u.errorId)
+                      ? "npk-chip-err"
+                      : "npk-chip-warn"
+                }`}
               >
                 {u.errorId}{" "}
-                {u.exitCode != null ? `(${u.exitCode})` : u.coveredInPick ? "" : "(MISSING)"}
+                {u.exitCode != null
+                  ? `(${u.exitCode})`
+                  : missing.has(u.errorId)
+                    ? "(MISSING)"
+                    : ""}
               </span>
             ))}
           </div>
@@ -183,7 +207,12 @@ export function FailsafePane({
                     </button>
                     <code className="npk-code-inline">{hop.expr}</code>
                     {hop.smtDischarged === true ? (
-                      <span className="npk-badge npk-badge-ok">Z3 elidable</span>
+                      <span
+                        className="npk-badge npk-badge-ok"
+                        title="Z3 proved that this never divides by zero"
+                      >
+                        Proven safe
+                      </span>
                     ) : null}
                   </div>
                 ))}

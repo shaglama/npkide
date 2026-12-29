@@ -95,3 +95,122 @@ fn trap_passes_the_no_wildx_setting_on() -> Result<(), Box<dyn std::error::Error
     }
     Ok(())
 }
+
+/// Whether everything `--trap` runs is installed.
+fn tools() -> bool {
+    let found = (on_path("npkc") || std::env::var_os("NPKC").is_some())
+        && ["llc", "ld.lld"].iter().all(|tool| on_path(tool))
+        && ["lldb-20", "lldb"].iter().any(|tool| on_path(tool))
+        && nitpick_diffopt::discover_runtime().is_some();
+    if !found {
+        nitpick_testkit::skipped("npkc, npkrt.o, llc, ld.lld or lldb");
+    }
+    found
+}
+
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(tool).is_file()))
+}
+
+/// The files are named the way the program was: from the current folder.
+#[test]
+fn real_trap_says_what_went_wrong_and_where() -> std::io::Result<()> {
+    if !tools() {
+        return Ok(());
+    }
+    let scratch = tempfile::tempdir()?;
+    std::fs::create_dir(scratch.path().join("demo"))?;
+    std::fs::write(
+        scratch.path().join("demo/trapdemo.npk"),
+        include_str!("../../../packaging/onboarding/trapdemo.npk"),
+    )?;
+    let trace = |args: &[&str]| -> std::io::Result<String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_npkdb"))
+            .args(["--trap", "demo/trapdemo.npk"])
+            .args(args)
+            .current_dir(scratch.path())
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    assert_eq!(
+        trace(&[])?,
+        "demo/trapdemo.npk trapped with DivByZero.
+Raised at demo/trapdemo.npk:4: pass 100i32 / d;
+The call chain, innermost first, with the line each function is declared on:
+  third   demo/trapdemo.npk:3
+  second  demo/trapdemo.npk:7
+  main    demo/trapdemo.npk:12
+"
+    );
+    assert_eq!(
+        trace(&["--", "one"])?,
+        "demo/trapdemo.npk ran to the end without a trap and exited with status 101.\n"
+    );
+    let json = trace(&["--json"])?;
+    for part in [
+        "\"file\": \"demo/trapdemo.npk\"",
+        "\"errorName\": \"DivByZero\"",
+        "\"line\": 4",
+        "\"declaredAtLine\": 12",
+    ] {
+        assert!(json.contains(part), "no {part} in {json}");
+    }
+    Ok(())
+}
+
+/// Ctrl-C reaches `npkdb` alone: LLDB, its server and the program are in
+/// process groups of their own. They were left running, the program at full
+/// speed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_signal_ends_the_program_as_well() -> Result<(), Box<dyn std::error::Error>> {
+    if !tools() {
+        return Ok(());
+    }
+    let scratch = tempfile::tempdir()?;
+    let file = scratch.path().join("main.npk");
+    let spin = "func:main = int32(cstring[]:argv) {
+    int32:n = 1i32;
+    while (n > 0i32) unbounded { n = 1i32; }
+    exit 0i32;
+};
+";
+    let head = PROGRAM.split("func:main").next().unwrap_or_default();
+    let head = head.replace("        (IntOverflow) { exit 97i32; },\n", "");
+    std::fs::write(&file, format!("{head}{spin}"))?;
+    let mark = format!("traced-{}", scratch.path().display());
+    let running = |what: &str| {
+        std::fs::read_dir("/proc").is_ok_and(|processes| {
+            processes.flatten().any(|p| {
+                std::fs::read(p.path().join("cmdline"))
+                    .is_ok_and(|line| String::from_utf8_lossy(&line).contains(what))
+            })
+        })
+    };
+    let wait_until = |done: &dyn Fn() -> bool| {
+        (0..3_000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            done()
+        })
+    };
+    for (signal, status) in [("-INT", 130), ("-TERM", 143)] {
+        let mut npkdb = Command::new(env!("CARGO_BIN_EXE_npkdb"))
+            .arg("--trap")
+            .arg(&file)
+            .args(["--", &mark])
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .spawn()?;
+        // The program itself: `npkdb` was started with a path before the mark.
+        let program = format!("prog_-O0\0{mark}\0");
+        assert!(wait_until(&|| running(&program)), "the program never ran");
+        Command::new("kill")
+            .args([signal, &npkdb.id().to_string()])
+            .status()?;
+        assert_eq!(npkdb.wait()?.code(), Some(status));
+        assert!(wait_until(&|| !running(&mark)), "{signal} left a process");
+    }
+    Ok(())
+}

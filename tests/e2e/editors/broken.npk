@@ -1,0 +1,6 @@
+mod:broken;
+use "./helper.npk".*;
+func:main = int32() {
+    int32:x=0xFF;
+    exit raw twice(x);
+};

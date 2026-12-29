@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
@@ -40,6 +41,39 @@ pub struct GoldenFixture {
     pub content: String,
 }
 
+/// Measures the time this thread works. On a busy machine most of the time
+/// that passes is spent waiting for a processor, so a limit on how long
+/// something takes has to be on this time. Where the system does not count
+/// it, it is the time that passes.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkClock {
+    started: Instant,
+    worked: Option<Duration>,
+}
+
+impl WorkClock {
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            worked: Self::worked(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        match (self.worked, Self::worked()) {
+            (Some(before), Some(now)) => now.saturating_sub(before),
+            _ => self.started.elapsed(),
+        }
+    }
+
+    /// What Linux counts for this thread, exact to a few milliseconds.
+    fn worked() -> Option<Duration> {
+        let counted = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let nanos = counted.split(' ').next()?.parse().ok()?;
+        Some(Duration::from_nanos(nanos))
+    }
+}
+
 /// Says in the test log that the calling test did not run because `missing`
 /// is not on this machine. Call it right before the early return: a test that
 /// returns without it counts as passed and nobody learns that it checked
@@ -67,6 +101,28 @@ fn skip_line(missing: &str, at: &std::panic::Location<'_>) -> String {
 
 fn tools_required(setting: Option<&std::ffi::OsStr>) -> bool {
     setting.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Writes an executable script that this process never holds open for
+/// writing. Tests run on threads of one process: a child that another test
+/// forks while a script is being written inherits that open file until it
+/// execs, and running the script in that moment fails with "text file busy".
+/// So the text goes to a draft, and `cp` makes the script from it as a file
+/// of its own.
+#[cfg(unix)]
+pub fn write_script(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, text)?;
+    let _ = std::fs::remove_file(path);
+    let copied = std::process::Command::new("cp")
+        .arg(&draft)
+        .arg(path)
+        .status()?;
+    if !copied.success() {
+        return Err(std::io::Error::other("cp could not write the script"));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
 }
 
 pub fn fixtures_dir() -> PathBuf {
@@ -246,7 +302,7 @@ impl SyntaxEnginePort for MockSyntaxEngine {
             start_col: 0,
             length: 4,
             token_type: "keyword".to_owned(),
-            modifiers: vec!["nitpick.neverFails".to_owned()],
+            modifiers: vec!["neverFails".to_owned()],
         }]
     }
 
@@ -256,10 +312,10 @@ impl SyntaxEnginePort for MockSyntaxEngine {
         }
         vec![CodeFix {
             code: "NITPICK-LEX-003".to_owned(),
-            title: "Convert `0xFF` to Nitpick suffix literal `0FFhexu8`".to_owned(),
+            title: "Convert `0xFF` to `0FFhex`".to_owned(),
             edits: vec![TextEditHunk {
                 range: default_line_col(1, 1, 5),
-                new_text: "0FFhexu8".to_owned(),
+                new_text: "0FFhex".to_owned(),
             }],
         }]
     }
@@ -490,7 +546,9 @@ impl CompilerOraclePort for MockCompilerOracle {
                 hash64: PUMP_SHA256.to_owned(),
                 encoded: true,
                 unencoded: false,
+                derived: None,
                 symbol: "@compute_step_flow".to_owned(),
+                rel_path: "src/pump_ctrl.npk".to_owned(),
                 site_line: 29,
                 tier: 1,
                 smt2_path: "0001.smt2".to_owned(),
@@ -658,14 +716,14 @@ impl LimitRulePort for MockLimitRule {
                     rule_name: "r_duty_pct".to_owned(),
                     target_type: "int32".to_owned(),
                     clauses: vec!["$ >= 0i32".to_owned(), "$ <= 100i32".to_owned()],
-                    includes_vacant_zero: true,
+                    includes_vacant_zero: Some(true),
                     interval_summary: "[0, 100]".to_owned(),
                 },
                 RuleAnalysis {
                     rule_name: "r_nonzero_div".to_owned(),
                     target_type: "int32".to_owned(),
                     clauses: vec!["$ >= 1i32".to_owned(), "$ <= 1000i32".to_owned()],
-                    includes_vacant_zero: false,
+                    includes_vacant_zero: Some(false),
                     interval_summary: "[1, 1000]".to_owned(),
                 },
             ],
@@ -711,6 +769,7 @@ impl Z3VerifierPort for MockZ3Verifier {
                     state: ProofState::Discharged,
                     tier: 1,
                     smt_sha256: PUMP_SHA256.to_owned(),
+                    rel_path: Some("src/pump_ctrl.npk".to_owned()),
                     line: 29,
                     rlimit_used: Some(1_420),
                     wall_ms: Some(4),
@@ -723,6 +782,7 @@ impl Z3VerifierPort for MockZ3Verifier {
                     state: ProofState::Discharged,
                     tier: 1,
                     smt_sha256: PUMP_SHA256.to_owned(),
+                    rel_path: Some("src/pump_ctrl.npk".to_owned()),
                     line: 37,
                     rlimit_used: Some(980),
                     wall_ms: Some(3),
@@ -735,6 +795,7 @@ impl Z3VerifierPort for MockZ3Verifier {
                     state: ProofState::Open,
                     tier: 1,
                     smt_sha256: PUMP_SHA256.to_owned(),
+                    rel_path: Some("src/pump_ctrl.npk".to_owned()),
                     line: 50,
                     rlimit_used: Some(12_300),
                     wall_ms: Some(18),
@@ -794,18 +855,23 @@ impl DiffOptRunnerPort for MockDiffOptRunner {
     ) -> ProtoResult<DualLegDiffReport> {
         Ok(DualLegDiffReport {
             identical_behavior: true,
+            differs_in: Vec::new(),
             leg_o0: OptLegOutcome {
                 opt_label: "-O0".to_owned(),
                 exit_code: 0,
                 stdout: "ok\n".to_owned(),
+                stdout_bytes: 3,
                 stderr: String::new(),
+                stderr_bytes: 0,
                 trapped_failsafe_error: None,
             },
             leg_o2: OptLegOutcome {
                 opt_label: "-O2".to_owned(),
                 exit_code: 0,
                 stdout: "ok\n".to_owned(),
+                stdout_bytes: 3,
                 stderr: String::new(),
+                stderr_bytes: 0,
                 trapped_failsafe_error: None,
             },
             ir_diff_unified: String::new(),
@@ -1120,7 +1186,6 @@ impl Default for MockServiceBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn a_skipped_test_is_named_with_what_it_lacks() {
@@ -1135,8 +1200,23 @@ mod tests {
     }
 
     #[test]
+    fn the_work_clock_stands_still_while_the_thread_waits() {
+        let clock = WorkClock::start();
+        let waiting = Instant::now();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(waiting.elapsed() >= Duration::from_millis(60));
+        if cfg!(target_os = "linux") {
+            assert!(clock.elapsed() < Duration::from_millis(30), "{clock:?}");
+        }
+        // It runs on with the work, however long the machine takes over it.
+        while clock.elapsed() < Duration::from_millis(20) {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
     fn loads_all_25_golden_fixtures_under_2s() -> ProtoResult<()> {
-        let start = Instant::now();
+        let start = WorkClock::start();
         let fixtures = load_golden_fixtures()?;
         assert_eq!(fixtures.len(), 25);
         for f in &fixtures {

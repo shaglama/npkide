@@ -219,6 +219,39 @@ fn escape_len(text: &[u8], at: usize) -> Option<usize> {
     }
 }
 
+/// What a string literal stands for, with its escapes decoded. `None` for
+/// anything that is not one whole literal, and where it is no text.
+pub fn string_value(literal: &str) -> Option<String> {
+    let content = literal.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut bytes = Vec::with_capacity(content.len());
+    let mut at = 0;
+    while let Some(&byte) = content.get(at) {
+        if byte != b'\\' {
+            bytes.push(byte);
+            at += 1;
+            continue;
+        }
+        let escape = content.get(at..at + escape_len(content, at)?)?;
+        at += escape.len();
+        // The digits of `\x41` and `\u{41}`.
+        let digits = || std::str::from_utf8(escape.get(2..)?).ok();
+        match escape[1] {
+            b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
+            b't' => bytes.push(b'\t'),
+            b'0' => bytes.push(0),
+            b'x' => bytes.push(u8::from_str_radix(digits()?, 16).ok()?),
+            b'u' => {
+                let code = digits()?.trim_matches(['{', '}']);
+                let character = char::from_u32(u32::from_str_radix(code, 16).ok()?)?;
+                bytes.extend(character.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            itself => bytes.push(itself),
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Whether every backslash in a string's content starts a real escape.
 fn escapes_are_valid(content: &[u8]) -> bool {
     let mut i = 0;
@@ -1029,21 +1062,209 @@ fn neighbours(source: &str, offset: usize) -> Neighbours<'_> {
     let holds = |start: usize, end: usize| start <= offset && offset < end;
     let ends = |_start: usize, end: usize| end == offset;
     let holding = match innermost(&|code| code.start <= offset && offset < code.end) {
-        Some(code) => token_in(source, code, &holds),
+        Some(code) => token_in(source, code, &mut |t| holds(t.start, t.end)),
         None => top_level(&holds),
     };
     let ending = match innermost(&|code| code.start < offset && offset <= code.end) {
-        Some(code) => token_in(source, code, &ends),
+        Some(code) => token_in(source, code, &mut |t| ends(t.start, t.end)),
         None => top_level(&ends),
     };
     Neighbours { holding, ending }
+}
+
+/// The code of `source`, token by token: without white space and comments,
+/// and with the code inside a template literal's `&{ ... }` right after the
+/// literal it is written in, each piece ended by an empty white space token.
+/// That is where names are declared and used.
+pub fn tokens_with_code(source: &str) -> Vec<TokenAt<'_>> {
+    let (tokens, scanner) = scan_all(source);
+    let mut inner = scanner.template_code;
+    inner.sort_by_key(|code| code.start);
+    let mut found = Vec::new();
+    for t in tokens.iter().filter(|t| !t.kind.is_trivia()) {
+        let token = TokenAt {
+            kind: t.kind,
+            text: t.text,
+            start: t.start as usize,
+            end: t.end as usize,
+        };
+        found.push(token);
+        push_template_code(source, &token, 0, &inner, &mut found);
+    }
+    found
+}
+
+/// Adds the code written in a template literal of the given nesting depth.
+fn push_template_code<'a>(
+    source: &'a str,
+    template: &TokenAt<'a>,
+    depth: usize,
+    inner: &[TemplateCode],
+    found: &mut Vec<TokenAt<'a>>,
+) {
+    if template.kind != SyntaxKind::TemplateString {
+        return;
+    }
+    let from = inner.partition_point(|code| code.start < template.start);
+    for code in inner[from..]
+        .iter()
+        .take_while(|code| code.start < template.end)
+        .filter(|code| code.depth == depth)
+    {
+        let _ = token_in(source, *code, &mut |token| {
+            if !token.kind.is_trivia() {
+                found.push(token);
+                push_template_code(source, &token, depth + 1, inner, found);
+            }
+            false
+        });
+        found.push(TokenAt {
+            kind: SyntaxKind::Whitespace,
+            text: "",
+            start: code.end,
+            end: code.end,
+        });
+    }
+}
+
+/// Something in a text that is only half written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub what: Half,
+    /// Everything the comment or the text has swallowed, or the bracket.
+    pub span: std::ops::Range<usize>,
+}
+
+/// What [`Unfinished`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Half {
+    /// A comment without its `*/`.
+    Comment,
+    /// A string, a template literal or a character without its quote.
+    Text,
+    /// A bracket that nothing closes.
+    Open,
+    /// A bracket that closes nothing.
+    Close,
+}
+
+/// What is only half written in `source`: every comment and text without an
+/// end, and then the first bracket without a partner. What such a comment or
+/// text has swallowed was meant as code, and behind such a bracket the blocks
+/// are not what they look like.
+pub fn unfinished(source: &str) -> Vec<Unfinished> {
+    let (tokens, scanner) = scan_all(source);
+    let whole = |at: usize| {
+        let i = tokens.partition_point(|t| t.end as usize <= at);
+        tokens
+            .get(i)
+            .map_or(at..source.len(), |t| t.start as usize..t.end as usize)
+    };
+    let mut found: Vec<Unfinished> = Vec::new();
+    for diag in &scanner.diags {
+        let what = match diag.code {
+            "NITPICK-LEX-002" => Half::Comment,
+            "NITPICK-LEX-005" | "NITPICK-LEX-006" => Half::Text,
+            "NITPICK-LEX-008" if diag.message.starts_with("unterminated") => Half::Text,
+            _ => continue,
+        };
+        // Inside a template literal the whole literal is one token, so only
+        // the part from the comment or the text on is meant.
+        let span = diag.start..whole(diag.start).end.max(diag.end);
+        found.push(Unfinished { what, span });
+    }
+    // The compiler's lexer has nothing to say about an `&{` without its `}`.
+    let open = scanner
+        .template_code
+        .iter()
+        .filter(|c| c.end == source.len());
+    if let (true, Some(code)) = (found.is_empty(), open.min_by_key(|c| c.start)) {
+        let span = whole(code.start.saturating_sub(1));
+        found.push(Unfinished {
+            what: Half::Text,
+            span,
+        });
+    }
+    found.extend(unpaired(&tokens_with_code(source)));
+    found
+}
+
+/// The first bracket without a partner.
+fn unpaired(tokens: &[TokenAt<'_>]) -> Option<Unfinished> {
+    let half = |what: Half, t: &TokenAt<'_>| {
+        Some(Unfinished {
+            what,
+            span: t.start..t.end,
+        })
+    };
+    let mut open: Vec<&TokenAt<'_>> = Vec::new();
+    for t in tokens {
+        let partner = match t.kind {
+            SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace => {
+                open.push(t);
+                continue;
+            }
+            SyntaxKind::RParen => SyntaxKind::LParen,
+            SyntaxKind::RBracket => SyntaxKind::LBracket,
+            SyntaxKind::RBrace => SyntaxKind::LBrace,
+            _ => continue,
+        };
+        match open.pop() {
+            Some(last) if last.kind == partner => {}
+            Some(last) => return half(Half::Open, last),
+            None => return half(Half::Close, t),
+        }
+    }
+    open.first().and_then(|first| half(Half::Open, first))
+}
+
+/// Whether what is typed at `offset` goes into a comment, a string or a
+/// character. The code inside a template literal's `&{ ... }` is code.
+pub fn in_prose(source: &str, offset: usize) -> bool {
+    // What is open there is what the text before it leaves unfinished.
+    let Some(before) = source.get(..offset) else {
+        return false;
+    };
+    let (tokens, scanner) = scan_all(before);
+    let open = scanner
+        .template_code
+        .iter()
+        .filter(|code| code.end == before.len())
+        .max_by_key(|code| code.start);
+    let mut last = tokens.last().map(|t| (t.kind, t.text));
+    if let Some(code) = open {
+        last = None;
+        let _ = token_in(before, *code, &mut |t| {
+            last = Some((t.kind, t.text));
+            false
+        });
+    }
+    let Some((kind, text)) = last else {
+        return false;
+    };
+    let ended_by = |quote: char| text.len() > 1 && text.ends_with(quote);
+    match kind {
+        SyntaxKind::LineComment => true,
+        SyntaxKind::TemplateString => !ended_by('`'),
+        SyntaxKind::CharLit if !ended_by('\'') => true,
+        SyntaxKind::BlockComment
+        | SyntaxKind::CharLit
+        | SyntaxKind::StringLit
+        | SyntaxKind::RawStringLit
+        | SyntaxKind::BlockStringLit => {
+            let (_, alone) = scan_all(text);
+            let unfinished = |d: &RawDiag| d.message.starts_with("unterminated");
+            alone.diags.iter().any(unfinished)
+        }
+        _ => false,
+    }
 }
 
 /// The first token of one interpolation's code that `wanted` accepts.
 fn token_in<'a>(
     source: &'a str,
     code: TemplateCode,
-    wanted: &dyn Fn(usize, usize) -> bool,
+    wanted: &mut dyn FnMut(TokenAt<'a>) -> bool,
 ) -> Option<TokenAt<'a>> {
     let mut scanner = Scanner {
         source,
@@ -1064,23 +1285,18 @@ fn token_in<'a>(
         while !source.is_char_boundary(end) {
             end += 1;
         }
-        if wanted(i, end) {
-            return Some(TokenAt {
-                kind,
-                text: &source[i..end],
-                start: i,
-                end,
-            });
+        let token = TokenAt {
+            kind,
+            text: &source[i..end],
+            start: i,
+            end,
+        };
+        if wanted(token) {
+            return Some(token);
         }
         i = end;
     }
     None
-}
-
-/// The token whose bytes hold `offset`, with the code inside a template
-/// literal's `&{ ... }` read as code. `None` at the end of the text.
-pub fn token_holding(source: &str, offset: usize) -> Option<TokenAt<'_>> {
-    neighbours(source, offset).holding
 }
 
 /// The token a pointer at `offset` means. Between two tokens the one that
@@ -1283,6 +1499,26 @@ mod tests {
             assert_eq!(codes(bad), ["NITPICK-LEX-007"], "{bad}: {why}");
         }
         assert!(codes(r#""\u{10FFFF}""#).is_empty());
+    }
+
+    #[test]
+    fn a_string_literal_stands_for_its_text() {
+        let value = |literal| string_value(literal).unwrap_or_else(|| "-".to_owned());
+        assert_eq!(value(r#""./\x75til.npk""#), "./util.npk");
+        assert_eq!(value(r#""\u{e9} \xC3\xA9 é""#), "é é é");
+        assert_eq!(value(r#""\n\r\t\0\\\"\'""#), "\n\r\t\0\\\"'");
+        assert_eq!(value("\"\""), "");
+        for none in [
+            "\"",
+            "a",
+            "\"open",
+            r#""\q""#,
+            r#""\x4""#,
+            r#""\u{d800}""#,
+            r#""\xFF""#,
+        ] {
+            assert_eq!(value(none), "-", "{none}");
+        }
     }
 
     #[test]
@@ -1734,11 +1970,132 @@ mod tests {
         assert_eq!(pointed(source, " of ").0, SyntaxKind::TemplateString);
         // Offsets are places in the whole text.
         let count = source.find("count").unwrap_or(0);
-        let found = token_holding(source, count + 2);
+        let found = neighbours(source, count + 2).holding;
         assert_eq!(
             found.map(|t| (t.start, t.end)),
             Some((count, count + "count".len()))
         );
+    }
+
+    #[test]
+    fn prose_is_told_from_code_by_what_is_open_at_the_place() {
+        // `|` marks the places in prose, `^` those in code.
+        for marked in [
+            "^x^ = ^1; // |a| \"b|\n^y /* |c * |/ \" |*/^ z^",
+            "^f(\"|a\\\"|b\"^, r\"|\\\"^, \"\"\"|a \"| \"\"|\"\"\"^)",
+            "^c = '|a|'^; '|\\'|'^; '|ab|'^",
+            "`|a &{^x^.^y^} b|`^ + ``^",
+            "`|&{^f(`|i &{^z^ \"|s\"^ /*|*/^}|`^)^}|`^;",
+            "\"|a|\n^b",
+            "`|a &{^b",
+            "`|a &{^b}|",
+        ] {
+            let mut source = String::new();
+            let mut places = Vec::new();
+            for c in marked.chars() {
+                match c {
+                    '|' | '^' => places.push((source.len(), c == '|')),
+                    _ => source.push(c),
+                }
+            }
+            for (at, prose) in places {
+                assert_eq!(in_prose(&source, at), prose, "at {at} of {source}");
+            }
+        }
+        // Not on the edge of a character, or behind the end.
+        assert!(!in_prose("\"é\"", 2));
+        assert!(!in_prose("\"", 9));
+    }
+
+    #[test]
+    fn half_written_text_is_told_from_what_ends() {
+        let seen = |source: &str| -> Vec<(Half, String)> {
+            let found = unfinished(source).into_iter();
+            found.map(|u| (u.what, source[u.span].to_owned())).collect()
+        };
+        for whole in [
+            "",
+            "func:f = int32() { pass `a &{g(\"}\")} b`; };",
+            "/* { */ // {\n\"{\" '{' r\"{\" \"\"\"\n{\"\"\" `{`",
+            // A wrong escape is an error, and the string still ends.
+            "\"\\q\"",
+            // More than one character, but both quotes are there.
+            "'ab'",
+        ] {
+            assert_eq!(seen(whole), [], "{whole}");
+        }
+        for (source, what, text) in [
+            ("a /* b\nc", Half::Comment, "/* b\nc"),
+            ("a `b\nc", Half::Text, "`b\nc"),
+            ("a `b &{c d", Half::Text, "`b &{c d"),
+            ("a `b &{\"c} d`; e", Half::Text, "\"c} d`; e"),
+            ("a \"\"\"b\nc", Half::Text, "\"\"\"b\nc"),
+            ("a r\"b\nc", Half::Text, "r\"b\nc"),
+            // A plain string stops at the end of its line.
+            ("a \"b c;\nd", Half::Text, "\"b c;"),
+            ("a 'b\nc", Half::Text, "'b"),
+            ("{ ( [ ] )", Half::Open, "{"),
+            ("{ ( ; }", Half::Open, "("),
+            ("{ } }", Half::Close, "}"),
+            ("`&{ f(x }`", Half::Open, "("),
+        ] {
+            assert_eq!(seen(source), [(what, text.to_owned())], "{source}");
+        }
+        // Every text without an end, and the bracket it leaves open.
+        assert_eq!(
+            seen("{ \"a;\n \"b;\n /* }"),
+            [
+                (Half::Text, "\"a;".to_owned()),
+                (Half::Text, "\"b;".to_owned()),
+                (Half::Comment, "/* }".to_owned()),
+                (Half::Open, "{".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_tokens_follow_the_template_they_are_written_in() {
+        let source = "f(`a &{x.y /* no */} b &{ g(`&{z}`, \"&{no}\") }`, w); // no";
+        let texts: Vec<&str> = tokens_with_code(source)
+            .into_iter()
+            .map(|t| {
+                assert_eq!(&source[t.start..t.end], t.text);
+                if t.kind == SyntaxKind::TemplateString {
+                    "`"
+                } else {
+                    t.text
+                }
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "f",
+                "(",
+                "`",
+                "x",
+                ".",
+                "y",
+                "",
+                "g",
+                "(",
+                "`",
+                "z",
+                "",
+                ",",
+                "\"&{no}\"",
+                ")",
+                "",
+                ",",
+                "w",
+                ")",
+                ";"
+            ]
+        );
+        // Unfinished and very deep literals are read as far as they go.
+        assert_eq!(tokens_with_code("`&{a").len(), 3);
+        assert!(tokens_with_code(&"`&{".repeat(500)).len() <= 1500);
+        assert!(tokens_with_code("").is_empty());
     }
 
     #[test]
@@ -1763,7 +2120,7 @@ mod tests {
         // Just after `a`, on the blank before `=`.
         assert_eq!(token_under_pointer(source, 1).map(|t| t.text), Some("a"));
         assert_eq!(
-            token_holding(source, 1).map(|t| t.kind),
+            neighbours(source, 1).holding.map(|t| t.kind),
             Some(SyntaxKind::Whitespace)
         );
         // The end of a line comment is still the comment.
@@ -1777,7 +2134,7 @@ mod tests {
             token_under_pointer(source, source.len()).map(|t| t.text),
             Some("c")
         );
-        assert_eq!(token_holding(source, source.len()), None);
+        assert_eq!(neighbours(source, source.len()).holding, None);
         assert_eq!(token_under_pointer(source, source.len() + 5), None);
         assert_eq!(token_under_pointer("", 0), None);
         // A template that never closes, and one cut inside its code.

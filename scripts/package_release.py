@@ -33,7 +33,9 @@ BINARIES = ("nitpickd", "npkfmt", "nitpick-mcp-stdio", "npkdb")
 
 ANVIL_WRAPPER = """#!/usr/bin/env sh
 set -eu
-SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# A link to this file, as in ~/.local/bin, is followed to the real folder.
+SELF="$(readlink -f -- "$0")"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
 UI_DIST="$SELF_DIR/../share/nitpick-ide/ui-dist"
 exec "$SELF_DIR/nitpickd" --serve-ui --ui-dist "$UI_DIST" "$@"
 """
@@ -107,6 +109,11 @@ def check_version_consistency(version: str) -> None:
                     problems.append(
                         f"{manifest.relative_to(REPO_ROOT)}: {name} pinned to {spec!r}"
                     )
+    grammar = REPO_ROOT / "grammars" / "tree-sitter-nitpick" / "tree-sitter.json"
+    if grammar.is_file():
+        stated = json.loads(grammar.read_text(encoding="utf-8"))["metadata"]["version"]
+        if stated != version:
+            problems.append(f"{grammar.relative_to(REPO_ROOT)}: version {stated!r}")
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     linked = set(re.findall(r"releases/download/([^/]+)/", readme))
     if linked != {version}:
@@ -115,6 +122,9 @@ def check_version_consistency(version: str) -> None:
     if tagged and tagged != {version}:
         problems.append(f"README.md tag links point at {sorted(tagged)}, not {version}")
     problems.extend(stale_readme_mentions(readme, version))
+    unreleased = "meta/unreleased.md"
+    if unreleased in readme and not (REPO_ROOT / unreleased).is_file():
+        problems.append(f"README.md links to {unreleased}, whose notes are in meta/{version}.md now")
     if not (REPO_ROOT / "meta" / f"{version}.md").is_file():
         problems.append(f"meta/{version}.md (this release's notes) is missing")
     if problems:
@@ -446,8 +456,16 @@ def build_neovim_bundle(version: str, out_dir: Path) -> Path:
     bundle_name = f"neovim-nitpick-{version}"
     archive_path = out_dir / f"{bundle_name}.tar.gz"
 
+    grammar = "grammars/tree-sitter-nitpick"
     with reproducible_tar(archive_path) as tf:
         add_source_dir_to_tar(tf, REPO_ROOT, "editors/neovim-nitpick", bundle_name)
+        # The queries where Neovim looks for them, and what the README's
+        # command compiles the parser from.
+        add_source_dir_to_tar(tf, REPO_ROOT, f"{grammar}/queries", f"{bundle_name}/queries/nitpick")
+        for rel in tracked_files(REPO_ROOT, f"{grammar}/src"):
+            if rel.endswith((".c", ".h")):
+                inside = PurePosixPath(rel).relative_to(f"{grammar}/src")
+                add_file_to_tar(tf, REPO_ROOT / rel, f"{bundle_name}/tree-sitter/{inside}")
         add_file_to_tar(tf, REPO_ROOT / "LICENSE", f"{bundle_name}/LICENSE", mode=0o644)
 
     return archive_path

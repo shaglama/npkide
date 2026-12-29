@@ -1,0 +1,29 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "nitpick",
+      "camelcase": "Nitpick",
+      "title": "Nitpick",
+      "scope": "source.nitpick",
+      "file-types": ["npk"],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.1",
+    "license": "Apache-2.0",
+    "description": "Tree-sitter grammar for the Nitpick programming language",
+    "links": {
+      "repository": "https://github.com/shaglama/npkide"
+    }
+  },
+  "bindings": {
+    "c": false,
+    "go": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false
+  }
+}

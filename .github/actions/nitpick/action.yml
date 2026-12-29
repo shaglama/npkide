@@ -1,0 +1,54 @@
+name: The Nitpick compiler and its tools
+description: >-
+  Builds npkc and its runtime in ./nitpick and puts them on PATH, with the LLVM
+  tools, Z3 and LLDB that Anvil runs beside them.
+runs:
+  using: composite
+  steps:
+    # The compiler commit that the README's parity figures and the bundled
+    # reference are for. Move it on purpose, so that a change in the compiler
+    # cannot fail a pull request.
+    - name: Check out the compiler
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: alternative-intelligence-cp/nitpick
+        ref: 2ab8d2c4b258d516400371dc8211d513b915d3cf
+        path: nitpick
+        persist-credentials: false
+    - name: Install LLVM 20.1.8 and Z3 4.16.0, which the compiler pins, and LLDB
+      shell: bash
+      env:
+        LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-Linux-X64.tar.xz
+        LLVM_SHA256: 1ead36b3dfcb774b57be530df42bec70ab2d239fbce9889447c7a29a4ddc1ae6
+        Z3_URL: https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/z3-4.16.0-x64-glibc-2.39.zip
+        Z3_SHA256: 7288c49a5bd6dbafd7b0b0d1f65956b91672da24b08f09242919af159be3418e
+      run: |
+        tools="$RUNNER_TEMP/nitpick-tools"
+        mkdir -p "$tools"
+        curl -fsSL --retry 3 "$LLVM_URL" -o "$tools/llvm.tar.xz"
+        curl -fsSL --retry 3 "$Z3_URL" -o "$tools/z3.zip"
+        sha256sum --check - <<EOS
+        $LLVM_SHA256  $tools/llvm.tar.xz
+        $Z3_SHA256  $tools/z3.zip
+        EOS
+        # Three programs of a release that takes several gigabytes unpacked.
+        tar -xJf "$tools/llvm.tar.xz" -C "$tools" --strip-components=1 --wildcards \
+          '*/bin/llc' '*/bin/opt' '*/bin/lld' '*/bin/ld.lld'
+        unzip -q -j "$tools/z3.zip" '*/bin/z3' -d "$tools/bin"
+        rm "$tools/llvm.tar.xz" "$tools/z3.zip"
+        echo "$tools/bin" >> "$GITHUB_PATH"
+        sudo apt-get update
+        sudo apt-get install -y lldb-20
+    - name: Build the compiler (its INSTALL.md, section 3)
+      shell: bash
+      working-directory: nitpick
+      run: |
+        mkdir -p build
+        llc -O0 -filetype=obj -relocation-model=static runtime/npkrt.ll -o build/npkrt.o
+        llc -O0 -filetype=obj -relocation-model=static bootstrap/seed/stage1.ll -o build/builder.o
+        ld.lld -static -o build/builder build/builder.o build/npkrt.o
+        ./build/builder src/npkc.npk -o build/npkc.ll
+        llc -O0 -filetype=obj -relocation-model=static build/npkc.ll -o build/npkc.o
+        ld.lld -static -o build/npkc build/npkc.o build/npkrt.o
+        echo "$PWD/build" >> "$GITHUB_PATH"
+        echo "NPKRT_O=$PWD/build/npkrt.o" >> "$GITHUB_ENV"

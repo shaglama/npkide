@@ -155,9 +155,17 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             timestamp_utc TEXT NOT NULL,
             stream_final INTEGER,
             quick_choices TEXT,
+            first_seq INTEGER,
             UNIQUE(thread_id, correlation_id)
         );",
     )?;
+    let placed = tx
+        .prepare("SELECT * FROM chat_messages")?
+        .column_names()
+        .contains(&"first_seq");
+    if !placed {
+        tx.execute_batch("ALTER TABLE chat_messages ADD COLUMN first_seq INTEGER;")?;
+    }
     if legacy {
         // The old schema discarded the final flag. Treat historical streams as
         // complete and retain their last seq so existing read cursors still work.
@@ -220,6 +228,18 @@ impl SqliteChatStore {
             .map_err(storage_error)?;
         let rows = stmt.query_map([], |r| r.get(0)).map_err(storage_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(storage_error)
+    }
+
+    /// Grows with every new message and every chunk added to one, in any
+    /// thread. While it stays the same, so does everything that can be read.
+    pub fn revision(&self) -> ProtoResult<u64> {
+        self.connection()?
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM chat_messages",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)
     }
 
     pub fn submit_user_reply(
@@ -294,6 +314,7 @@ impl SqliteChatStore {
 
         // Move a growing message to the newest sequence number. A client
         // polling afterSeq sees the updated text and replaces it by msgId.
+        // The number it had first is kept: that is its place for a reader.
         let choices = quick_choices
             .map(serde_json::to_string)
             .transpose()
@@ -305,6 +326,7 @@ impl SqliteChatStore {
                  chunk_index, timestamp_utc, stream_final, quick_choices)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(thread_id, correlation_id) DO UPDATE SET
+                first_seq = COALESCE(chat_messages.first_seq, chat_messages.seq),
                 seq = excluded.seq, markdown = chat_messages.markdown || excluded.markdown,
                 chunk_index = excluded.chunk_index, stream_final = excluded.stream_final
              RETURNING *",
@@ -327,6 +349,7 @@ impl SqliteChatStore {
         Ok(record)
     }
 
+    /// The newest messages of a thread, in the order in which they began.
     pub async fn read_latest(
         &self,
         thread_id: &str,
@@ -337,12 +360,16 @@ impl SqliteChatStore {
             .prepare("SELECT * FROM chat_messages WHERE thread_id = ?1 ORDER BY seq DESC LIMIT ?2")
             .map_err(storage_error)?;
         let mut messages = stmt
-            .query_map(params![thread_id, limit], message)
+            .query_map(params![thread_id, limit], |row| {
+                let record = message(row)?;
+                let began = row.get::<_, Option<u64>>("first_seq")?;
+                Ok((began.unwrap_or(record.seq), record))
+            })
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        messages.reverse();
-        Ok(messages)
+        messages.sort_by_key(|(began, _)| *began);
+        Ok(messages.into_iter().map(|(_, record)| record).collect())
     }
 
     /// Resume an earlier question without duplicating it. The request state
@@ -548,6 +575,59 @@ mod tests {
         assert_eq!(store.read_latest("a", 1).await?, [updated]);
         assert_eq!(store.read_latest("b", 10).await?, [b]);
         assert!(store.read_thread(Some("a"), u64::MAX, 10).await?.is_empty());
+        Ok(())
+    }
+
+    /// A person reads a conversation from top to bottom: what was said while
+    /// an answer was still being written stays below the answer.
+    #[tokio::test]
+    async fn a_growing_answer_stays_where_it_began() -> ProtoResult<()> {
+        let tmp = tempfile::tempdir().map_err(storage_error)?;
+        let path = tmp.path().join("chat.sqlite3");
+        let store = SqliteChatStore::open_file(&path)?;
+        let read = |store: SqliteChatStore| async move {
+            let messages = store.read_latest("a", 10).await?;
+            let texts = messages.into_iter().map(|m| m.markdown);
+            ProtoResult::Ok(texts.collect::<Vec<_>>())
+        };
+        store.submit_user_reply("a", "Question")?;
+        store.post_message(&chunk("a", 0, "An ", false)).await?;
+        store.submit_user_reply("a", "One more thing")?;
+        for (index, text) in ["answer", " in", " parts"].iter().enumerate() {
+            let index = u32::try_from(index).map_err(storage_error)? + 1;
+            store
+                .post_message(&chunk("a", index, text, index == 3))
+                .await?;
+        }
+        store.submit_user_reply("a", "Thanks")?;
+        let all = ["Question", "An answer in parts", "One more thing", "Thanks"];
+        assert_eq!(read(store).await?, all);
+        assert_eq!(read(SqliteChatStore::open_file(&path)?).await?, all);
+
+        // A history from before the place was kept is read as it was.
+        let old = Connection::open(&path).map_err(storage_error)?;
+        old.execute_batch("ALTER TABLE chat_messages DROP COLUMN first_seq;")
+            .map_err(storage_error)?;
+        drop(old);
+        let kept = read(SqliteChatStore::open_file(&path)?).await?;
+        assert_eq!(kept, ["Question", all[2], all[1], "Thanks"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_revision_changes_with_every_message_and_chunk() -> ProtoResult<()> {
+        let store = SqliteChatStore::in_memory()?;
+        let mut seen = vec![store.revision()?];
+        store.post_message(&chunk("a", 0, "x", false)).await?;
+        seen.push(store.revision()?);
+        store.post_message(&chunk("a", 1, "y", true)).await?;
+        seen.push(store.revision()?);
+        store.submit_user_reply("another thread", "z")?;
+        seen.push(store.revision()?);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+        // The same chunk again changes nothing.
+        store.post_message(&chunk("a", 1, "y", true)).await?;
+        assert_eq!(store.revision()?, seen[3]);
         Ok(())
     }
 

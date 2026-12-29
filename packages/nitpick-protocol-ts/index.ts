@@ -205,6 +205,12 @@ export const NITPICK_LSP_METHODS = {
 
 export type NitpickLspMethod = (typeof NITPICK_LSP_METHODS)[keyof typeof NITPICK_LSP_METHODS];
 
+/** A place as LSP has it: zero-based, in UTF-16 units. */
+export interface LspPosition {
+  readonly line: number;
+  readonly character: number;
+}
+
 export type FailsafeArmCategory = "unconditional_system" | "conditional_system" | "user_error";
 
 export interface ArmStatus {
@@ -238,9 +244,8 @@ export interface DeferHazard {
 
 export interface FailsafePathsParams {
   readonly textDocument: { readonly uri: string };
-  readonly rootFn?: string;
+  /** Only the witness paths of this error. */
   readonly errorFilter?: string;
-  readonly maxPaths?: number;
 }
 
 export interface FailsafePathsResponse {
@@ -258,8 +263,15 @@ export interface SyncFailsafeArmsParams {
 }
 
 export interface SyncFailsafeArmsResponse {
-  readonly edits: readonly TextEditHunk[];
-  readonly addedArms: readonly string[];
+  readonly uri: string;
+  readonly missingArms: readonly string[];
+  /** Text edits as LSP has them: zero-based, in UTF-16 units. */
+  readonly edits: readonly {
+    readonly range: { readonly start: LspPosition; readonly end: LspPosition };
+    readonly newText: string;
+  }[];
+  /** The same edits as the workbench has them. */
+  readonly hunks: readonly TextEditHunk[];
 }
 
 export interface BorrowClaim {
@@ -280,9 +292,11 @@ export interface BindingLifecycle {
   readonly movedAtLine: number | null;
 }
 
+/** The function is the one named, or the one the place is in, or the first. */
 export interface BorrowRangesParams {
   readonly textDocument: { readonly uri: string };
-  readonly fnRange?: LineColRange;
+  readonly position?: LspPosition;
+  readonly fnName?: string;
 }
 
 export interface BorrowRangesResponse {
@@ -298,7 +312,9 @@ export interface RuleAnalysis {
   readonly ruleName: string;
   readonly targetType: string;
   readonly clauses: readonly string[];
-  readonly includesVacantZero: boolean;
+  /** Whether a struct field may have the rule: a field starts as zero.
+   *  `null` when a clause is not one the analyser reads. */
+  readonly includesVacantZero: boolean | null;
   readonly intervalSummary: string;
 }
 
@@ -317,21 +333,24 @@ export interface LimitInferenceResponse {
 
 export interface EvaluateRuleParams {
   readonly textDocument: { readonly uri: string };
-  readonly ruleName: string;
-  readonly sampleLiterals: readonly string[];
-  readonly compareSubsumes?: string;
+  /** The rule that each of `samples`, a literal, is tried against. */
+  readonly ruleName?: string;
+  readonly samples?: readonly string[];
+  /** Asks whether every value of `subRule` satisfies `superRule`. */
+  readonly subRule?: string;
+  readonly superRule?: string;
 }
 
 export interface EvaluateRuleResponse {
-  readonly sampleResults: readonly {
-    readonly literal: string;
-    readonly passed: boolean;
-    readonly failedClauses: readonly string[];
-  }[];
-  readonly subsumption?: {
-    readonly holds: boolean;
-    readonly counterexample?: string;
-  };
+  /** A sample that cannot be told, because the literal or a clause is not one
+   *  the analyser reads, is not `ok`. */
+  readonly samples: readonly { readonly literal: string; readonly ok: boolean }[] | null;
+  readonly subsumption: {
+    readonly subRule: string;
+    readonly superRule: string;
+    readonly subsumed: boolean;
+    readonly counterexample: string | null;
+  } | null;
 }
 
 export type ProofState =
@@ -351,6 +370,9 @@ export interface ProofObligationRow {
   readonly state: ProofState;
   readonly tier: 0 | 1 | 2;
   readonly smtSha256: string;
+  /** The file `line` is in: a workspace path, or an absolute path outside the
+   * workspace. Null for code that is in no file, like the compiler's prelude. */
+  readonly relPath: string | null;
   readonly line: number;
   readonly rlimitUsed: number | null;
   readonly wallMs: number | null;
@@ -371,6 +393,14 @@ export interface ProofStatusParams {
 
 export interface ProofStatusResponse {
   readonly obligations: readonly ProofObligationRow[];
+  readonly elisionSummary: ElisionSummary;
+}
+
+/** What changed in a proof table since a revision the client has seen. */
+export interface ProofProgress {
+  /** Ask for what comes after this one next time. */
+  readonly revision: number;
+  readonly changed: readonly ProofObligationRow[];
   readonly elisionSummary: ElisionSummary;
 }
 
@@ -413,8 +443,14 @@ export interface DualOptDiffParams {
 export interface OptLegOutcome {
   readonly optLabel: "-O0" | "-O2";
   readonly exitCode: number;
+  /** The start of the output, up to 256 KiB. */
   readonly stdout: string;
+  /** The size of the whole output. */
+  readonly stdoutBytes: number;
+  /** The start of the error output, up to 256 KiB. */
   readonly stderr: string;
+  /** The size of the whole error output. */
+  readonly stderrBytes: number;
   /**
    * The `failsafe` arm the exit status belongs to, such as `lesson_01.EBadInput`
    * or `*` for the catch-all. Read from source; `null` for a clean exit or when
@@ -427,14 +463,43 @@ export interface TrapFrame {
   readonly symbol: string;
   readonly function: string;
   readonly module: string | null;
+  /** Where the function is declared, when that is the traced file (one based). */
   readonly declaredAtLine: number | null;
+  /**
+   * The file that declares a function of another module, by its workspace path,
+   * or by its absolute path when it lies outside.
+   */
   readonly declaredInFile?: string | null;
   readonly moduleLine?: number | null;
 }
 
-/** First trap in a saved build. Lines are entry-file declarations (one based). */
+/** A line that raised an error or passed it on. */
+export interface TrapErrorStep {
+  readonly module: string;
+  /** Named like `TrapFrame.declaredInFile`; `null` for the compiler's own prelude. */
+  readonly file: string | null;
+  readonly line: number;
+  /** What the line says. */
+  readonly source: string | null;
+}
+
+/** First trap in a saved build. */
 export interface TrapReport {
   readonly trapped: boolean;
+  /** The error as a `failsafe` arm names it, such as `DivByZero` or `app.EBadInput`. */
+  readonly errorName?: string | null;
+  /** Its number at run time. */
+  readonly errorCode?: number | null;
+  /**
+   * The runtime's record of the error, oldest first: the line that raised it,
+   * then each `relay` and `?!` it went through. The last is where the program
+   * stopped. Empty when the runtime itself raised the error.
+   */
+  readonly errorPath?: readonly TrapErrorStep[];
+  /** Later lines the runtime did not keep. */
+  readonly omittedSteps?: number;
+  /** The signal behind a machine fault, as the debugger describes it. */
+  readonly signal?: string | null;
   readonly exitStatus: number | null;
   /** Innermost first. A very deep stack keeps only its innermost frames here. */
   readonly frames: readonly TrapFrame[];
@@ -444,8 +509,13 @@ export interface TrapReport {
   readonly outerFrames?: readonly TrapFrame[];
 }
 
+/** Something two builds of one program did differently. */
+export type BehaviorDifference = "exitCode" | "stdout" | "stderr";
+
 export interface DualOptDiffResponse {
   readonly identicalBehavior: boolean;
+  /** Empty when the runs behaved alike. Outputs are compared whole, past what the legs show. */
+  readonly differsIn: readonly BehaviorDifference[];
   readonly legO0: OptLegOutcome;
   readonly legO2: OptLegOutcome;
   readonly irDiffUnified: string;
@@ -453,7 +523,7 @@ export interface DualOptDiffResponse {
 
 export interface DocAtNodeParams {
   readonly textDocument: { readonly uri: string };
-  readonly position: { readonly line: number; readonly character: number };
+  readonly position: LspPosition;
 }
 
 export interface DocCard {

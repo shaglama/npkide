@@ -42,7 +42,15 @@ try {
   assert.equal(await page.getByLabel("Workspace file").inputValue(), "hello.npk");
   assert.equal(await page.evaluate(() => window.anvilDesktop?.isElectron), true);
   assert.equal(await page.evaluate(() => typeof window.require), "undefined");
-  assert.equal(await page.evaluate(() => window.open("about:blank") === null), true);
+  // A link to the web opens in the system's browser, anything else nowhere.
+  await desktop.evaluate(({ shell }) => {
+    globalThis.opened = [];
+    shell.openExternal = async (target) => void globalThis.opened.push(target);
+  });
+  for (const target of ["about:blank", "file:///etc/hosts", "https://example.invalid/page"]) {
+    assert.equal(await page.evaluate((url) => window.open(url) === null, target), true, target);
+  }
+  assert.deepEqual(await desktop.evaluate(() => globalThis.opened), ["https://example.invalid/page"]);
   const session = JSON.parse(await readFile(endpoint, "utf8"));
   assert.ok(existsSync(session.bearerTokenFile));
 

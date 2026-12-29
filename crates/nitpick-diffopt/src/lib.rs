@@ -7,77 +7,61 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nitpick_failsafe::ExitMap;
-use nitpick_oracle::discover_npkc;
-use nitpick_proto::domain::{DualLegDiffReport, OptLegOutcome};
+use nitpick_oracle::{discover_npkc, program_files, ProcessTree};
+use nitpick_proto::domain::{BehaviorDifference, DualLegDiffReport, OptLegOutcome};
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::DiffOptRunnerPort;
+use sha2::{Digest, Sha256};
 use similar::TextDiff;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 const MAX_CAPTURED_STREAM_BYTES: usize = 256 * 1024;
 
-struct ProcessGroupGuard {
-    pgid: Option<u32>,
+/// What a program wrote to one stream.
+#[derive(Debug, Default)]
+struct Captured {
+    /// The start of it, up to [`MAX_CAPTURED_STREAM_BYTES`].
+    text: String,
+    bytes: u64,
+    /// SHA-256 of all of it: `text` leaves out the end of a long output, and
+    /// shows every byte that is not UTF-8 as the same mark.
+    digest: [u8; 32],
 }
 
-impl ProcessGroupGuard {
-    fn new(pgid: Option<u32>) -> Self {
-        Self { pgid }
-    }
-
-    fn disarm(&mut self) {
-        self.pgid = None;
-    }
-
-    fn kill_now(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", "--", &format!("-{pgid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
-async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+async fn capture(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Captured {
     let Some(mut pipe) = pipe else {
-        return String::new();
+        return Captured::default();
     };
-    let mut buf = Vec::new();
+    let mut kept = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match pipe.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < MAX_CAPTURED_STREAM_BYTES {
-                    let take = n.min(MAX_CAPTURED_STREAM_BYTES - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
+    let mut bytes = 0u64;
+    let mut hasher = Sha256::new();
+    while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+        let part = &chunk[..n];
+        bytes += u64::try_from(n).unwrap_or(0);
+        hasher.update(part);
+        let room = MAX_CAPTURED_STREAM_BYTES - kept.len();
+        kept.extend_from_slice(&part[..n.min(room)]);
+    }
+    let whole = u64::try_from(kept.len()).is_ok_and(|kept| kept == bytes);
+    if !whole {
+        // Not in the middle of a character.
+        if let Err(e) = std::str::from_utf8(&kept) {
+            if e.error_len().is_none() {
+                kept.truncate(e.valid_up_to());
             }
-            Err(_) => break,
         }
     }
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if truncated {
-        text.push_str("\n...[output truncated at 256 KiB]");
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if !whole {
+        text.push_str("\n...[only the first 256 KiB are shown]");
     }
-    text
+    Captured {
+        text,
+        bytes,
+        digest: hasher.finalize().into(),
+    }
 }
 
 pub fn discover_runtime() -> Option<PathBuf> {
@@ -110,25 +94,115 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     -1
 }
 
-pub fn compare_leg_outcomes(
-    leg_o0: OptLegOutcome,
-    leg_o2: OptLegOutcome,
-    ir_o0: &str,
-    ir_o2: &str,
-) -> DualLegDiffReport {
-    let identical_behavior = leg_o0.exit_code == leg_o2.exit_code
-        && leg_o0.stdout == leg_o2.stdout
-        && leg_o0.stderr == leg_o2.stderr
-        && leg_o0.trapped_failsafe_error == leg_o2.trapped_failsafe_error;
+/// One finished run of a program.
+#[derive(Debug)]
+struct Run {
+    exit_code: i32,
+    stdout: Captured,
+    stderr: Captured,
+}
+
+impl Run {
+    fn into_leg(self, label: &str) -> OptLegOutcome {
+        OptLegOutcome {
+            opt_label: label.to_owned(),
+            exit_code: self.exit_code,
+            stdout: self.stdout.text,
+            stdout_bytes: self.stdout.bytes,
+            stderr: self.stderr.text,
+            stderr_bytes: self.stderr.bytes,
+            trapped_failsafe_error: None,
+        }
+    }
+}
+
+/// What the two runs of a program do not have in common.
+fn differences(o0: &Run, o2: &Run) -> Vec<BehaviorDifference> {
+    let streams = |a: &Captured, b: &Captured| a.digest != b.digest;
+    [
+        (o0.exit_code != o2.exit_code).then_some(BehaviorDifference::ExitCode),
+        streams(&o0.stdout, &o2.stdout).then_some(BehaviorDifference::Stdout),
+        streams(&o0.stderr, &o2.stderr).then_some(BehaviorDifference::Stderr),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Runs `program` in `folder` with nothing on its standard input.
+async fn run_program(
+    program: &Path,
+    args: &[String],
+    folder: &Path,
+    timeout_ms: u64,
+) -> ProtoResult<Run> {
+    let failed = |e: std::io::Error| NitpickProtoError::OracleExecFailed {
+        detail: format!("failed to run binary: {e}"),
+    };
+    let mut cmd = Command::new(program);
+    cmd.current_dir(folder)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(failed)?;
+    // Dropped before the child is, so that what the program started is still
+    // below it.
+    let mut tree = ProcessTree::new(child.id());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let ended = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        tokio::join!(child.wait(), capture(stdout), capture(stderr))
+    })
+    .await;
+    let Ok((status, stdout, stderr)) = ended else {
+        tree.end(&mut child).await;
+        return Err(NitpickProtoError::OracleExecFailed {
+            detail: format!("binary timed out after {timeout_ms}ms"),
+        });
+    };
+    tree.finished();
+    Ok(Run {
+        exit_code: exit_code_of(&status.map_err(failed)?),
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs one of the two builds, both of which lie in `dir`. Each runs from the
+/// same path and in the same folder, because a program may print either, and
+/// the second finds nothing that the first one wrote.
+async fn run_leg(program: &Path, args: &[String], dir: &Path, timeout_ms: u64) -> ProtoResult<Run> {
+    let failed = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+        detail: e.to_string(),
+    };
+    let place = dir.join("run");
+    let folder = place.join("folder");
+    std::fs::create_dir_all(&folder).map_err(failed)?;
+    let at = place.join("program");
+    std::fs::rename(program, &at).map_err(failed)?;
+    let run = run_program(&at, args, &folder, timeout_ms).await?;
+    // Out of the way, which works even where the program left something that
+    // cannot be removed.
+    std::fs::rename(&place, program).map_err(failed)?;
+    Ok(run)
+}
+
+fn dual_leg_report(o0: Run, o2: Run, ir_o0: &str, ir_o2: &str) -> DualLegDiffReport {
+    let differs_in = differences(&o0, &o2);
     let ir_diff_unified = TextDiff::from_lines(ir_o0, ir_o2)
         .unified_diff()
         .context_radius(2)
         .header("out-O0.ll", "out-O2.ll")
         .to_string();
     DualLegDiffReport {
-        identical_behavior,
-        leg_o0,
-        leg_o2,
+        identical_behavior: differs_in.is_empty(),
+        differs_in,
+        leg_o0: o0.into_leg("-O0"),
+        leg_o2: o2.into_leg("-O2"),
         ir_diff_unified,
     }
 }
@@ -154,43 +228,13 @@ pub fn llvm_too_old(tool: &str, version_text: &str) -> Option<String> {
     })
 }
 
-/// More `.npk` files than this under the entry's folder, and the comparison
-/// does not try to rule out other exits.
-const MAX_PROGRAM_FILES: usize = 2_000;
-
-/// The exits of the program rooted at `entry`: its own file and the library
-/// files under its folder. `None` when the entry cannot be read or the folder
-/// holds too many files to read.
+/// The exits of the program rooted at `entry`: its own file and the files it
+/// imports. `None` when the entry cannot be read.
 pub fn program_exit_map(entry: &Path) -> Option<ExitMap> {
-    let mut map = ExitMap::read(&std::fs::read_to_string(entry).ok()?);
-    let mut pending = vec![entry.parent()?.to_path_buf()];
-    let mut read = 0usize;
-    while let Some(dir) = pending.pop() {
-        let Ok(items) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in items.flatten() {
-            let path = item.path();
-            let name = item.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
-                continue;
-            }
-            let Ok(kind) = item.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                pending.push(path);
-            } else if kind.is_file() && name.ends_with(".npk") && path != entry {
-                read += 1;
-                if read > MAX_PROGRAM_FILES {
-                    return None;
-                }
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    map.include(ExitMap::read(&text));
-                }
-            }
-        }
+    let mut files = program_files(entry).into_iter();
+    let mut map = ExitMap::read(&files.next()?.text);
+    for file in files {
+        map.include(ExitMap::read(&file.text));
     }
     Some(map)
 }
@@ -305,82 +349,15 @@ impl DiffOptRunnerService {
     }
 
     /// Builds `entry_path` without optimisation into a static binary in
-    /// `work_dir` and returns its path, for running under a debugger.
+    /// `work_dir`, for running under a debugger. Returns its path and the IR
+    /// it was made from.
     pub async fn build_unoptimised(
         &self,
         entry_path: &str,
         work_dir: &Path,
-    ) -> ProtoResult<PathBuf> {
+    ) -> ProtoResult<(PathBuf, String)> {
         let ll_path = self.emit_ll(entry_path, work_dir).await?;
-        self.build_leg("-O0", &ll_path, work_dir)
-            .await
-            .map(|(bin_path, _)| bin_path)
-    }
-
-    async fn build_and_run_leg(
-        &self,
-        label: &str,
-        ll_path: &Path,
-        work_dir: &Path,
-        args: &[String],
-        timeout_ms: u64,
-    ) -> ProtoResult<(OptLegOutcome, String)> {
-        let (bin_path, ir_text) = self.build_leg(label, ll_path, work_dir).await?;
-        let mut cmd = Command::new(&bin_path);
-        cmd.current_dir(work_dir)
-            .kill_on_drop(true)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("failed to run binary: {e}"),
-            })?;
-        let mut pg_guard = ProcessGroupGuard::new(child.id());
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-
-        let run = async {
-            let (status, stdout, stderr) = tokio::join!(
-                child.wait(),
-                read_capped(stdout_pipe),
-                read_capped(stderr_pipe)
-            );
-            status.map(|s| (s, stdout, stderr))
-        };
-        let (status, stdout, stderr) =
-            match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
-                Ok(res) => {
-                    pg_guard.disarm();
-                    res.map_err(|e| NitpickProtoError::OracleExecFailed {
-                        detail: format!("failed to run binary: {e}"),
-                    })?
-                }
-                Err(_) => {
-                    pg_guard.kill_now();
-                    let _ = child.kill().await;
-                    return Err(NitpickProtoError::OracleExecFailed {
-                        detail: format!("binary timed out after {timeout_ms}ms"),
-                    });
-                }
-            };
-
-        Ok((
-            OptLegOutcome {
-                opt_label: label.to_owned(),
-                exit_code: exit_code_of(&status),
-                stdout,
-                stderr,
-                trapped_failsafe_error: None,
-            },
-            ir_text,
-        ))
+        self.build_leg("-O0", &ll_path, work_dir).await
     }
 
     /// Optimises (for `-O2`), compiles and links one leg; returns the binary and its IR.
@@ -448,14 +425,16 @@ impl DiffOptRunnerPort for DiffOptRunnerService {
         })?;
         let ll_path = self.emit_ll(entry_rel_path, dir.path()).await?;
 
-        let (mut o0, ir0) = self
-            .build_and_run_leg("-O0", &ll_path, dir.path(), args, timeout_ms)
-            .await?;
-        let (mut o2, ir2) = self
-            .build_and_run_leg("-O2", &ll_path, dir.path(), args, timeout_ms)
-            .await?;
-        name_failsafe_arms(Path::new(entry_rel_path), [&mut o0, &mut o2]);
-        Ok(compare_leg_outcomes(o0, o2, &ir0, &ir2))
+        let (o0, ir0) = self.build_leg("-O0", &ll_path, dir.path()).await?;
+        let (o2, ir2) = self.build_leg("-O2", &ll_path, dir.path()).await?;
+        let o0 = run_leg(&o0, args, dir.path(), timeout_ms).await?;
+        let o2 = run_leg(&o2, args, dir.path(), timeout_ms).await?;
+        let mut report = dual_leg_report(o0, o2, &ir0, &ir2);
+        name_failsafe_arms(
+            Path::new(entry_rel_path),
+            [&mut report.leg_o0, &mut report.leg_o2],
+        );
+        Ok(report)
     }
 }
 
@@ -487,6 +466,21 @@ mod tests {
         }
     }
 
+    /// Runs a shell script the way a leg is run.
+    #[cfg(unix)]
+    async fn script(text: &str, folder: &Path, timeout_ms: u64) -> ProtoResult<Run> {
+        let args = ["-c".to_owned(), text.to_owned()];
+        run_program(Path::new("/bin/sh"), &args, folder, timeout_ms).await
+    }
+
+    fn finished(exit_code: i32) -> Run {
+        Run {
+            exit_code,
+            stdout: Captured::default(),
+            stderr: Captured::default(),
+        }
+    }
+
     #[test]
     fn different_crash_signals_do_not_compare_identical() {
         if cfg!(unix) {
@@ -499,47 +493,132 @@ mod tests {
             if let (Ok(segv), Ok(abrt)) = (segv, abrt) {
                 assert_eq!(exit_code_of(&segv), -11);
                 assert_eq!(exit_code_of(&abrt), -6);
-                let leg = |code: i32| OptLegOutcome {
-                    opt_label: "-O0".to_owned(),
-                    exit_code: code,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    trapped_failsafe_error: None,
-                };
-                let r = compare_leg_outcomes(
-                    leg(exit_code_of(&segv)),
-                    leg(exit_code_of(&abrt)),
-                    "",
-                    "",
-                );
-                assert!(!r.identical_behavior);
+                let o0 = finished(exit_code_of(&segv));
+                let o2 = finished(exit_code_of(&abrt));
+                assert_eq!(differences(&o0, &o2), [BehaviorDifference::ExitCode]);
             }
         }
     }
 
-    #[test]
-    fn detects_planted_divergence() {
-        let r = compare_leg_outcomes(
-            OptLegOutcome {
-                opt_label: "-O0".to_owned(),
-                exit_code: 0,
-                stdout: "ok\n".to_owned(),
-                stderr: String::new(),
-                trapped_failsafe_error: None,
-            },
-            OptLegOutcome {
-                opt_label: "-O2".to_owned(),
-                exit_code: 65,
-                stdout: String::new(),
-                stderr: String::new(),
-                trapped_failsafe_error: Some("IntOverflow".to_owned()),
-            },
-            "ret i32 0\n",
-            "ret i32 65\n",
-        );
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detects_planted_divergence() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let o0 = script("echo ok", dir.path(), 5_000).await?;
+        let o2 = script("echo oops >&2; exit 65", dir.path(), 5_000).await?;
+        let r = dual_leg_report(o0, o2, "ret i32 0\n", "ret i32 65\n");
         assert!(!r.identical_behavior);
+        assert_eq!(
+            r.differs_in,
+            [
+                BehaviorDifference::ExitCode,
+                BehaviorDifference::Stdout,
+                BehaviorDifference::Stderr
+            ]
+        );
+        assert_eq!(
+            (r.leg_o0.stdout.as_str(), r.leg_o0.stdout_bytes),
+            ("ok\n", 3)
+        );
+        assert_eq!(
+            (r.leg_o2.opt_label.as_str(), r.leg_o2.exit_code),
+            ("-O2", 65)
+        );
         assert!(r.ir_diff_unified.contains("-ret i32 0"));
         assert!(r.ir_diff_unified.contains("+ret i32 65"));
+        Ok(())
+    }
+
+    /// The pane gets the first 256 KiB of a stream. Two builds that part ways
+    /// after that were reported as behaving alike, and so were two that wrote
+    /// different bytes that are not UTF-8.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_compared_past_the_part_that_is_shown() -> ProtoResult<()> {
+        let dir = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        })?;
+        let long = |end: &str| format!("head -c 300000 /dev/zero | tr '\\0' x; printf '{end}'");
+        let o0 = script(&long("one"), dir.path(), 20_000).await?;
+        let o2 = script(&long("two"), dir.path(), 20_000).await?;
+        assert_eq!(o0.stdout.text, o2.stdout.text, "the parts that are shown");
+        assert!(o0.stdout.text.ends_with("256 KiB are shown]"));
+        let r = dual_leg_report(o0, o2, "", "");
+        assert_eq!(r.differs_in, [BehaviorDifference::Stdout]);
+        assert_eq!(r.leg_o0.stdout_bytes, 300_003);
+        assert!(!r.identical_behavior);
+
+        let o0 = script("printf '\\377'", dir.path(), 5_000).await?;
+        let o2 = script("printf '\\376'", dir.path(), 5_000).await?;
+        assert_eq!(differences(&o0, &o2), [BehaviorDifference::Stdout]);
+        Ok(())
+    }
+
+    /// The two builds used to run in folders and under names of their own,
+    /// and a program that prints either was said to behave differently.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn both_builds_run_at_the_same_place_and_from_the_start() -> ProtoResult<()> {
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        let says = "#!/bin/sh\npwd; echo \"$0 $*\"; ls; echo left > file; chmod 500 .\n";
+        let mut runs = Vec::new();
+        for name in ["prog_-O0", "prog_-O2x"] {
+            let program = dir.path().join(name);
+            nitpick_testkit::write_script(&program, says).map_err(io)?;
+            runs.push(run_leg(&program, &["one".to_owned()], dir.path(), 5_000).await?);
+        }
+        assert_eq!(
+            runs[0].stdout.text.lines().count(),
+            2,
+            "nothing in the folder"
+        );
+        assert_eq!(runs[0].stdout.text, runs[1].stdout.text);
+        assert!(differences(&runs[0], &runs[1]).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shown_output_does_not_end_inside_a_character() {
+        let text = "x".to_owned() + &"é".repeat(MAX_CAPTURED_STREAM_BYTES / 2);
+        let shown = capture(Some(text.as_bytes())).await;
+        assert!(!shown.text.contains('\u{fffd}'));
+        assert_eq!(shown.bytes, text.len() as u64);
+        let whole = capture(Some("é\n".as_bytes())).await;
+        assert_eq!((whole.text.as_str(), whole.bytes), ("é\n", 3));
+    }
+
+    /// The time limit ends what the program started as well, wherever that
+    /// put itself.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_run_that_takes_too_long_leaves_nothing_behind() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let pid_file = dir.path().join("pid");
+        let late = script(
+            "setsid sh -c 'echo $$ > pid; sleep 60' & sleep 60",
+            dir.path(),
+            1_500,
+        )
+        .await;
+        assert!(
+            matches!(&late, Err(e) if e.to_string().contains("timed out")),
+            "{late:?}"
+        );
+        let pid = std::fs::read_to_string(pid_file).map_err(|e| e.to_string())?;
+        let stat = format!("/proc/{}/stat", pid.trim());
+        for _ in 0..500 {
+            match std::fs::read_to_string(&stat) {
+                Ok(s) if !s.contains(") Z ") => {}
+                _ => return Ok(()),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err(format!("process {pid} still runs"))
     }
 
     #[test]
@@ -570,13 +649,7 @@ mod tests {
             dir.path().join("lesson_02.npk"),
         )
         .map_err(io)?;
-        let leg = |exit_code| OptLegOutcome {
-            opt_label: "-O0".to_owned(),
-            exit_code,
-            stdout: String::new(),
-            stderr: String::new(),
-            trapped_failsafe_error: None,
-        };
+        let leg = |exit_code| finished(exit_code).into_leg("-O0");
         let (mut trapped, mut clean) = (leg(66), leg(0));
         name_failsafe_arms(&entry, [&mut trapped, &mut clean]);
         assert_eq!(
@@ -585,13 +658,27 @@ mod tests {
         );
         assert_eq!(clean.trapped_failsafe_error, None);
 
-        // A library module under the folder that can also exit 66 makes it uncertain.
+        // A library that can also exit 66 makes it uncertain, once the program
+        // imports it. It may lie outside the entry's folder.
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).map_err(io)?;
         std::fs::create_dir(dir.path().join("lib")).map_err(io)?;
         std::fs::write(
             dir.path().join("lib/util.npk"),
-            "mod:util;\nfunc:stop = int32() { exit 66i32; };\n",
+            "mod:util;\npub func:stop = int32() { exit 66i32; };\n",
         )
         .map_err(io)?;
+        let entry = app.join("lesson_01.npk");
+        let lesson = std::fs::read_to_string(lessons.join("lesson_01.npk")).map_err(io)?;
+        std::fs::write(&entry, &lesson).map_err(io)?;
+        let mut alone = leg(66);
+        name_failsafe_arms(&entry, [&mut alone, &mut leg(0)]);
+        assert!(alone.trapped_failsafe_error.is_some());
+        let importing = lesson.replace(
+            "mod:lesson_01;\n",
+            "mod:lesson_01;\nuse \"../lib/util.npk\".*;\n",
+        );
+        std::fs::write(&entry, importing).map_err(io)?;
         let mut again = leg(66);
         let mut other = leg(65);
         name_failsafe_arms(&entry, [&mut again, &mut other]);
@@ -668,7 +755,7 @@ mod tests {
         let report = svc
             .run_dual_leg(&target.display().to_string(), &[], 5_000)
             .await?;
-        assert!(report.identical_behavior);
+        assert!(report.identical_behavior && report.differs_in.is_empty());
         assert_eq!(report.leg_o0.exit_code, 0);
         assert_eq!(report.leg_o2.stdout, "hello from Nitpick\n");
         assert_eq!(report.leg_o0.trapped_failsafe_error, None);

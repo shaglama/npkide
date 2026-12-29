@@ -1,0 +1,338 @@
+=================================
+Operators bind as in the compiler
+=================================
+
+int32:a = 1 + 2 * 3 - 4;
+bool:b = a & 1 == 0 || !c && d;
+int32:e = f() ?? g() ?! EBad;
+int64:h = -x => int64 + 1i64;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (binary_expr
+        (expr
+          (binary_expr
+            (expr
+              (number_literal))
+            (expr
+              (binary_expr
+                (expr
+                  (number_literal))
+                (expr
+                  (number_literal))))))
+        (expr
+          (number_literal)))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (binary_expr
+        (expr
+          (binary_expr
+            (expr
+              (identifier))
+            (expr
+              (binary_expr
+                (expr
+                  (number_literal))
+                (expr
+                  (number_literal))))))
+        (expr
+          (binary_expr
+            (expr
+              (unary_result_expr
+                (expr
+                  (identifier))))
+            (expr
+              (identifier)))))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (binary_expr
+        (expr
+          (binary_expr
+            (expr
+              (call_expr
+                (expr
+                  (identifier))))
+            (expr
+              (call_expr
+                (expr
+                  (identifier))))))
+        (expr
+          (identifier)))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (binary_expr
+        (expr
+          (unary_result_expr
+            (expr
+              (cast_expr
+                (expr
+                  (identifier))
+                (type_expr
+                  (builtin_type))))))
+        (expr
+          (number_literal))))))
+
+=============================
+Results, borrows and pointers
+=============================
+
+int32:a = raw f(x)?.y;
+int32->:b = $$m list.items[i + 1];
+int32:c = (<-p).len;
+int32:d = relay g::<int32, 4>(@x);
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (unary_result_expr
+        (expr
+          (member_expr
+            (expr
+              (call_expr
+                (expr
+                  (identifier))
+                (expr
+                  (identifier))))
+            (identifier))))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (unary_result_expr
+        (expr
+          (index_expr
+            (expr
+              (member_expr
+                (expr
+                  (identifier))
+                (identifier)))
+            (expr
+              (binary_expr
+                (expr
+                  (identifier))
+                (expr
+                  (number_literal)))))))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (member_expr
+        (expr
+          (expr
+            (unary_result_expr
+              (expr
+                (identifier)))))
+        (identifier))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (unary_result_expr
+        (expr
+          (call_expr
+            (expr
+              (generic_call
+                (expr
+                  (identifier))
+                (type_args
+                  (type_expr
+                    (builtin_type))
+                  (const_arg
+                    (number_literal)))))
+            (expr
+              (unary_result_expr
+                (expr
+                  (identifier))))))))))
+
+===========================
+Values that need no operand
+===========================
+
+int32:a = is (ready) : 1i32 : 2i32;
+int32[]:b = [];
+Result<int32>:c = Result{ error: NIL, value: 0i32 };
+int64:d = comptime(#size_of<Point>());
+func int32(int32) never fails:e = twice;
+dyn Show & Copy:g = @h;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (conditional_expr
+        (expr
+          (identifier))
+        (expr
+          (number_literal))
+        (expr
+          (number_literal)))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (array_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type)
+      (type_args
+        (type_expr
+          (builtin_type))))
+    (identifier)
+    (expr
+      (result_literal
+        (field_init
+          (identifier)
+          (expr
+            (constant_literal)))
+        (field_init
+          (identifier)
+          (expr
+            (number_literal))))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (comptime_expr
+        (expr
+          (builtin_expr
+            (identifier)
+            (type_args
+              (type_expr
+                (identifier))))))))
+  (var_decl
+    (type_expr
+      (type_expr
+        (builtin_type))
+      (type_expr
+        (builtin_type)))
+    (identifier)
+    (expr
+      (identifier)))
+  (var_decl
+    (type_expr
+      (type_expr
+        (identifier))
+      (type_expr
+        (identifier)))
+    (identifier)
+    (expr
+      (unary_result_expr
+        (expr
+          (identifier))))))
+
+======================
+Literals of every base
+======================
+
+int32:a = 0FFhexu8;
+int32:b = 1011bini32;
+int32:c = 17oct;
+int32:d = 1Ttrii64;
+int32:e = 4Dnon;
+flt64:f = 1.5e-3;
+dim256:g = 2.0dim256<Metre>;
+int32:h = 0xFF;
+char8:i = '\n';
+string:j = r"C:\";
+string:k = """two
+lines""";
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (number_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (dimensioned_literal
+        (identifier))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (invalid_prefix_number)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (char_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (raw_string)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (block_string))))

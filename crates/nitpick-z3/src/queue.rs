@@ -6,13 +6,38 @@ use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
 use super::*;
+use crate::batch::Effort;
+use nitpick_proto::domain::{ProofProgress, ProofScript, ProofScripts};
 
 const MAX_JOBS: usize = 16;
 
 struct Job {
     id: String,
-    result: Arc<Mutex<Result<Vec<ProofObligationRow>, String>>>,
+    result: Arc<Mutex<Result<Table, String>>>,
     task: AbortHandle,
+}
+
+/// A job's rows, each with the revision of the table that last changed it.
+struct Table {
+    rows: Vec<ProofObligationRow>,
+    changed_in: Vec<u64>,
+    revision: u64,
+}
+
+impl Table {
+    fn new(rows: Vec<ProofObligationRow>) -> Self {
+        Self {
+            changed_in: vec![0; rows.len()],
+            rows,
+            revision: 0,
+        }
+    }
+
+    fn settled(&self) -> bool {
+        let pending =
+            |r: &ProofObligationRow| matches!(r.state, ProofState::Queued | ProofState::Verifying);
+        !self.rows.iter().any(pending)
+    }
 }
 
 pub(super) struct Jobs {
@@ -38,7 +63,8 @@ fn error(message: impl Into<String>) -> NitpickProtoError {
 }
 
 impl Jobs {
-    pub(super) fn status(&self, id: &str) -> ProtoResult<ProofStatusResponse> {
+    /// Looks at a job's table. A job that failed answers with its error.
+    fn look<T>(&self, id: &str, read: impl FnOnce(&Table) -> T) -> ProtoResult<T> {
         let entries = self
             .entries
             .lock()
@@ -47,29 +73,47 @@ impl Jobs {
             .iter()
             .find(|j| j.id == id)
             .ok_or_else(|| error("unknown or expired proof job"))?;
+        // Read before the table: a job that ends in between has settled it.
+        let ended = job.task.is_finished();
         let result = job
             .result
             .lock()
             .map_err(|_| error("proof result unavailable"))?;
-        let rows = result.as_ref().map_err(|e| error(e.clone()))?;
-        if job.task.is_finished()
-            && rows
-                .iter()
-                .any(|r| matches!(r.state, ProofState::Queued | ProofState::Verifying))
-        {
+        let table = result.as_ref().map_err(|e| error(e.clone()))?;
+        if ended && !table.settled() {
             return Err(error("proof worker stopped unexpectedly"));
         }
-        Ok(summarize(rows.clone()))
+        Ok(read(table))
+    }
+
+    pub(super) fn status(&self, id: &str) -> ProtoResult<ProofStatusResponse> {
+        self.look(id, |table| summarize(table.rows.clone()))
     }
 }
 
 impl Z3VerifierService {
+    /// The rows of a job that changed after revision `since`. All rows are
+    /// queued, or settled without a solver, in revision 0.
+    pub fn progress(&self, id: &str, since: u64) -> ProtoResult<ProofProgress> {
+        self.jobs.look(id, |table| ProofProgress {
+            revision: table.revision,
+            changed: table
+                .rows
+                .iter()
+                .zip(&table.changed_in)
+                .filter(|(_, revision)| **revision > since)
+                .map(|(row, _)| row.clone())
+                .collect(),
+            elision_summary: totals(&table.rows),
+        })
+    }
+
     /// Start a verification with the scripts returned by the compiler. Poll
     /// the returned id via Z3VerifierPort::query_status until all rows settle.
     pub fn enqueue_batches(
         &self,
         rows: Vec<SmtRowRecord>,
-        scripts: BTreeMap<String, String>,
+        scripts: ProofScripts,
         tier: u8,
         rlimit: u64,
         timeout_ms: u64,
@@ -91,26 +135,30 @@ impl Z3VerifierService {
         }
         let seq = self.jobs.next.fetch_add(1, Ordering::Relaxed);
         let id = format!("z3-job-tier{tier}-{seq}");
-        let result = Arc::new(Mutex::new(Ok(rows
-            .iter()
-            .map(|r| proof_row(r, if r.encoded { tier } else { r.tier }))
-            .collect::<Vec<_>>())));
+        let result = Arc::new(Mutex::new(Ok(Table::new(
+            rows.iter()
+                .map(|r| proof_row(r, if r.encoded { tier } else { r.tier }))
+                .collect(),
+        ))));
         let output = Arc::clone(&result);
         let worker = self.clone();
         let task = tokio::spawn(async move {
             let Ok(_slot) = worker.jobs.slots.acquire().await else {
                 return;
             };
+            let effort = Effort {
+                tier,
+                rlimit,
+                timeout_ms,
+            };
             let run = worker
-                .run_batches(&rows, &scripts, tier, rlimit, timeout_ms, |i, upd| {
+                .run_batches(&rows, scripts, effort, |news| {
                     if let Ok(mut lock) = output.lock() {
-                        if let Ok(ref mut obligations) = *lock {
-                            obligations[i].state = upd.state;
-                            if upd.wall_ms.is_some() {
-                                obligations[i].wall_ms = upd.wall_ms;
-                            }
-                            if upd.counterexample.is_some() {
-                                obligations[i].candidate_counterexample = upd.counterexample;
+                        if let Ok(table) = lock.as_mut() {
+                            table.revision += 1;
+                            for (index, update) in news {
+                                update.apply(&mut table.rows[index]);
+                                table.changed_in[index] = table.revision;
                             }
                         }
                     }
@@ -174,6 +222,10 @@ impl Z3VerifierService {
             let script = tokio::fs::read_to_string(path)
                 .await
                 .map_err(|e| error(format!("cannot read {path}: {e}")))?;
+            let script = ProofScript {
+                text: script,
+                twin: None,
+            };
             scripts.insert(file.clone(), script);
         }
         self.enqueue_batches(rows, scripts, tier, rlimit, timeout)
@@ -193,7 +245,9 @@ mod tests {
             hash64: "0".repeat(64),
             encoded: true,
             unencoded: false,
+            derived: None,
             symbol: "divide".into(),
+            rel_path: "main.npk".into(),
             site_line: 14,
             tier: 1,
             smt2_path: file.into(),
@@ -239,6 +293,66 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn progress_names_only_the_rows_that_changed() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fake = dir.path().join("solver");
+        // Answers the first script at once and the second when told to.
+        nitpick_testkit::write_script(
+            &fake,
+            "#!/bin/sh\nif grep -q second; then while [ ! -e \"${0%/*}/go\" ]; do sleep 0.01; done; fi\necho unsat\n",
+        )?;
+        let mut svc = Z3VerifierService::in_memory()?;
+        svc.z3_path = Some(fake);
+        let mut checker = row("");
+        (checker.encoded, checker.row_k) = (false, 2);
+        let second = SmtRowRecord {
+            file_index: "0002".into(),
+            ..row("")
+        };
+        let script = |text: &str| ProofScript {
+            text: format!("; {text}\n(check-sat)\n"),
+            twin: None,
+        };
+        let id = svc.enqueue_batches(
+            vec![row(""), checker, second],
+            BTreeMap::from([
+                ("0001".into(), script("first")),
+                ("0002".into(), script("second")),
+            ]),
+            1,
+            1_000,
+            30_000,
+        )?;
+        let ids = |p: &ProofProgress| -> Vec<(String, ProofState)> {
+            let pair = |r: &ProofObligationRow| (r.id.clone(), r.state);
+            p.changed.iter().map(pair).collect()
+        };
+        let mut seen = svc.progress(&id, 0)?;
+        for _ in 0..500 {
+            if ids(&seen).contains(&("0001_1".into(), ProofState::Discharged)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            seen = svc.progress(&id, 0)?;
+        }
+        // The row the compiler settled never changes, so it is never sent.
+        assert!(!ids(&seen).iter().any(|(id, _)| id == "0001_2"));
+        assert_eq!(seen.elision_summary.total, 3);
+        assert_eq!(seen.elision_summary.discharged, 1);
+        std::fs::write(dir.path().join("go"), "")?;
+        let after = seen.revision;
+        settled(&svc, &id).await?;
+        let seen = svc.progress(&id, after)?;
+        assert_eq!(ids(&seen), [("0002_1".into(), ProofState::Discharged)]);
+        assert_eq!(seen.elision_summary.discharged, 2);
+        let nothing = svc.progress(&id, seen.revision)?;
+        assert!(nothing.changed.is_empty() && nothing.revision == seen.revision);
+        assert!(svc.progress("z3-job-tier1-99", 0).is_err());
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancelling_a_running_job_terminates_the_solver(
@@ -246,7 +360,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let pid = dir.path().join("pid");
         let fake = dir.path().join("solver");
-        crate::tests::write_script(
+        nitpick_testkit::write_script(
             &fake,
             "#!/bin/sh\necho $$ > \"${0%/*}/pid\"\nexec sleep 30\n",
         )?;
@@ -254,7 +368,13 @@ mod tests {
         svc.z3_path = Some(fake);
         let id = svc.enqueue_batches(
             vec![row("")],
-            BTreeMap::from([("0001".into(), "(check-sat)".into())]),
+            BTreeMap::from([(
+                "0001".into(),
+                ProofScript {
+                    text: "(check-sat)".into(),
+                    twin: None,
+                },
+            )]),
             1,
             1000,
             30_000,

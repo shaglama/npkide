@@ -1,0 +1,54 @@
+===============================
+Comments between any two tokens
+===============================
+
+/* one */ mod /* two */ : a; // three
+/** four **/
+/* five * / still five */ error:E; /**/
+
+---
+
+(source_file
+  (block_comment)
+  (mod_decl
+    (block_comment)
+    (identifier))
+  (line_comment)
+  (block_comment)
+  (block_comment)
+  (error_decl
+    (identifier))
+  (block_comment))
+
+=============================================
+What looks like a comment in a string is text
+=============================================
+
+string:a = "/* no */"; string:b = `// no`; int32:c = 4 / 2;
+
+---
+
+(source_file
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (string_literal)))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (template_string
+        (template_chars))))
+  (var_decl
+    (type_expr
+      (builtin_type))
+    (identifier)
+    (expr
+      (binary_expr
+        (expr
+          (number_literal))
+        (expr
+          (number_literal))))))

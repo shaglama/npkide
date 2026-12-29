@@ -13,178 +13,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkspaceManifestPort;
-use nitpick_syntax::{lex, parse_syntax_tree, LexToken, SyntaxKind};
-use toml_edit::DocumentMut;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ItemKind {
-    Func,
-    Struct,
-    Enum,
-    Trait,
-    Impl,
-    Error,
-    Rules,
-    Extern,
-    Unit,
-    Macro,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ItemEntry {
-    pub kind: ItemKind,
-    pub name: String,
-    pub is_pub: bool,
-    pub signature_hash: String,
-    pub start_byte: u32,
-    pub end_byte: u32,
-    /// Where the name is written, for an outline's selection.
-    pub name_start_byte: u32,
-    pub name_end_byte: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ItemTree {
-    pub module_name: Option<String>,
-    pub items: Vec<ItemEntry>,
-    pub interface_blake3: String,
-}
-
-/// A declaration's name as the outline shows it, where the name is written
-/// inside the declaration's text, and whether the declaration is `pub`.
-struct DeclHeader {
-    name: String,
-    /// Byte range of the name inside the declaration's text.
-    name_range: (usize, usize),
-    is_pub: bool,
-}
-
-/// Reads a declaration's header from its tokens.
-///
-/// The text search this replaces took the first `func:` it found, which could
-/// be one inside a comment above the declaration; gave a generic
-/// `impl:<T: Ord>:Box<T>:Ord` an empty name, which editors refuse in an
-/// outline; and did not see `pub` behind a leading comment.
-fn decl_header(text: &str, keyword: &str) -> Option<DeclHeader> {
-    let (tokens, _) = lex(text);
-    let code: Vec<&LexToken<'_>> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
-    let is_pub = code.first().is_some_and(|t| t.text == "pub");
-    // The header ends where the declaration's value begins.
-    let header_len = code
-        .iter()
-        .position(|t| {
-            matches!(
-                t.kind,
-                SyntaxKind::Eq | SyntaxKind::LBrace | SyntaxKind::Semi
-            )
-        })
-        .unwrap_or(code.len());
-    let header = &code[..header_len];
-    let at = header.iter().position(|t| t.text == keyword)?;
-    let span = |from: &LexToken<'_>, to: &LexToken<'_>| (from.start as usize, to.end as usize);
-    let (name, name_range) = match keyword {
-        // `Rules<Point>:r_q1`: the rule's own name is the last word.
-        "Rules" => {
-            let name = header.last().filter(|t| t.kind == SyntaxKind::Ident)?;
-            (name.text.to_owned(), span(name, name))
-        }
-        // `impl:<T: Ord>:Box<T>:Ord`: everything after `impl:`, as written.
-        "impl" => {
-            let first = header.get(at + 2)?;
-            let last = header.last()?;
-            let (from, to) = span(first, last);
-            let written = text.get(from..to)?;
-            let name = written.split_whitespace().collect::<Vec<_>>().join(" ");
-            (name, (from, to))
-        }
-        _ => {
-            let colon = header.get(at + 1)?;
-            let name = header.get(at + 2)?;
-            if colon.kind != SyntaxKind::Colon {
-                return None;
-            }
-            let shown = match name.kind {
-                SyntaxKind::Ident | SyntaxKind::Keyword => name.text,
-                // `extern:"libc"`
-                SyntaxKind::StringLit => name.text.trim_matches('"'),
-                _ => return None,
-            };
-            (shown.to_owned(), span(name, name))
-        }
-    };
-    (!name.is_empty()).then_some(DeclHeader {
-        name,
-        name_range,
-        is_pub,
-    })
-}
-
-pub fn build_item_tree(source: &str) -> ItemTree {
-    let root = parse_syntax_tree(source);
-    let mut module_name: Option<String> = None;
-    let mut items = Vec::new();
-    let mut iface_hasher = blake3::Hasher::new();
-
-    for child in root.children() {
-        let kind = match child.kind() {
-            SyntaxKind::ModDecl => {
-                // The file's own header comes first; a later `mod:util;`
-                // names a module the file loads.
-                if module_name.is_none() {
-                    module_name =
-                        decl_header(&child.text().to_string(), "mod").map(|header| header.name);
-                }
-                continue;
-            }
-            SyntaxKind::FuncDecl => (ItemKind::Func, "func"),
-            SyntaxKind::StructDecl => (ItemKind::Struct, "struct"),
-            SyntaxKind::EnumDecl => (ItemKind::Enum, "enum"),
-            SyntaxKind::TraitDecl => (ItemKind::Trait, "trait"),
-            SyntaxKind::ImplDecl => (ItemKind::Impl, "impl"),
-            SyntaxKind::ErrorDecl => (ItemKind::Error, "error"),
-            SyntaxKind::RulesDecl => (ItemKind::Rules, "Rules"),
-            SyntaxKind::ExternDecl => (ItemKind::Extern, "extern"),
-            SyntaxKind::UnitDecl => (ItemKind::Unit, "unit"),
-            SyntaxKind::MacroDecl => (ItemKind::Macro, "macro"),
-            _ => continue,
-        };
-        let text = child.text().to_string();
-        let sig_slice = text.split('{').next().unwrap_or(&text).trim();
-        let sig_hash = blake3::hash(sig_slice.as_bytes()).to_hex().to_string();
-        let start_byte: u32 = child.text_range().start().into();
-        let end_byte: u32 = child.text_range().end().into();
-        let header = decl_header(&text, kind.1);
-        // A declaration too broken to name still gets a line in the outline,
-        // and a name an editor accepts (an empty one is refused).
-        let (name, name_range, is_pub) = match header {
-            Some(h) => (h.name, h.name_range, h.is_pub),
-            None => (format!("({})", kind.1), (0, 0), false),
-        };
-        let within = |offset: usize| {
-            start_byte
-                .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX))
-                .min(end_byte)
-        };
-        iface_hasher.update(sig_slice.as_bytes());
-        iface_hasher.update(b"\n");
-        items.push(ItemEntry {
-            kind: kind.0,
-            name,
-            is_pub,
-            signature_hash: sig_hash,
-            start_byte,
-            end_byte,
-            name_start_byte: within(name_range.0),
-            name_end_byte: within(name_range.1),
-        });
-    }
-
-    ItemTree {
-        module_name,
-        items,
-        interface_blake3: iface_hasher.finalize().to_hex().to_string(),
-    }
-}
+use toml_edit::{DocumentMut, TableLike};
 
 pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     let (extra_picky, debounce, trigger, tier1_rlimit) = match profile {
@@ -225,13 +54,45 @@ pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     }
 }
 
+/// What stands in the folder where a project begins.
+const PROJECT_TOP: &[&str] = &[
+    ".git",
+    "nitpick.toml",
+    "Cargo.toml",
+    "package.json",
+    "CMakeLists.txt",
+    "Makefile",
+];
+
+/// Whether a folder of this name holds what tools have put there and no source
+/// of the project. `beside` says whether something of a name stands next to
+/// it: a project's own `target`, `build` and `dist` are filled by its build,
+/// and further down, as in `src/target`, these are names like any other.
+pub fn is_filled_by_tools(name: &str, beside: impl Fn(&str) -> bool) -> bool {
+    match name {
+        "node_modules" => true,
+        "target" | "build" | "dist" => PROJECT_TOP.iter().any(|top| beside(top)),
+        _ => false,
+    }
+}
+
 /// The formatter widths the settings accept. A width given with one format
 /// request is held to the same range.
 pub const FORMATTER_MAX_WIDTH: std::ops::RangeInclusive<u32> = 60..=200;
 
-fn config_error(detail: impl std::fmt::Display) -> NitpickProtoError {
+/// The tables of a settings file. Beside them it can choose a `profile`.
+const SECTIONS: [&str; 4] = ["toolchain", "formatter", "verify", "mcp_server"];
+
+/// Says what is wrong and in which of the two files.
+fn config_error(in_workspace: bool, detail: impl std::fmt::Display) -> NitpickProtoError {
+    let file = if in_workspace {
+        ".nitpick/ide.toml".to_owned()
+    } else {
+        let own = user_global_config_path();
+        own.map_or_else(|| "your own file".to_owned(), |p| p.display().to_string())
+    };
     NitpickProtoError::StorageOrIo {
-        detail: format!("invalid IDE settings: {detail}"),
+        detail: format!("invalid IDE settings in {file}: {detail}"),
     }
 }
 
@@ -243,29 +104,41 @@ fn layered_config(
     workspace: Option<&toml::Value>,
 ) -> ProtoResult<LayeredIdeConfig> {
     let mut profile = IdeProfile::Standard;
-    for layer in [user, workspace].into_iter().flatten() {
+    for (layer, is_workspace) in [(user, false), (workspace, true)] {
+        let Some(layer) = layer.and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let known = |name: &&String| *name == "profile" || SECTIONS.contains(&name.as_str());
+        if let Some(name) = layer.keys().find(|name| !known(name)) {
+            let detail = format!(
+                "unknown setting {name}; it can have profile and the tables {}",
+                SECTIONS.join(", ")
+            );
+            return Err(config_error(is_workspace, detail));
+        }
         if let Some(value) = layer.get("profile") {
             profile = value
                 .clone()
                 .try_into()
-                .map_err(|e| config_error(format!("profile: {e}")))?;
+                .map_err(|e| config_error(is_workspace, format!("profile: {e}")))?;
         }
     }
     let mut cfg = profile_defaults(profile);
     for (layer, is_workspace) in [(user, false), (workspace, true)] {
         let Some(layer) = layer else { continue };
-        let mut effective = toml::Value::try_from(&cfg).map_err(config_error)?;
-        for section in ["toolchain", "formatter", "verify", "mcp_server"] {
+        let wrong = |detail: String| config_error(is_workspace, detail);
+        let mut effective = toml::Value::try_from(&cfg).map_err(|e| wrong(e.to_string()))?;
+        for section in SECTIONS {
             let Some(values) = layer.get(section) else {
                 continue;
             };
             let values = values
                 .as_table()
-                .ok_or_else(|| config_error(format!("{section} must be a table")))?;
+                .ok_or_else(|| wrong(format!("{section} must be a table")))?;
             let target = effective
                 .get_mut(section)
                 .and_then(toml::Value::as_table_mut)
-                .ok_or_else(|| config_error(section))?;
+                .ok_or_else(|| wrong(section.to_owned()))?;
             for (key, value) in values {
                 // A checkout may tighten access. It cannot select an executable
                 // or reverse a restriction from the user's own file.
@@ -278,10 +151,10 @@ fn layered_config(
                 target.insert(key.clone(), value.clone());
             }
         }
-        let mut next: LayeredIdeConfig = effective.try_into().map_err(config_error)?;
+        let mut next: LayeredIdeConfig = effective.try_into().map_err(|e| wrong(e.to_string()))?;
         if !next.mcp_server.require_diff_approval {
-            return Err(config_error(
-                "mcp_server.require_diff_approval must be true",
+            return Err(wrong(
+                "mcp_server.require_diff_approval must be true".to_owned(),
             ));
         }
         if is_workspace {
@@ -347,7 +220,7 @@ fn layered_config(
             ),
         ] {
             if !(min..=max).contains(&value) {
-                return Err(config_error(format!("{key} must be in {min}..={max}")));
+                return Err(wrong(format!("{key} must be in {min}..={max}")));
             }
         }
         cfg = next;
@@ -355,24 +228,28 @@ fn layered_config(
     Ok(cfg)
 }
 
-fn merge_toml_edit_table(target: &mut toml_edit::Table, patch: &toml_edit::Table) {
-    for (k, v) in patch.iter() {
-        if let Some(patch_tbl) = v.as_table() {
-            if let Some(existing_tbl) = target.get_mut(k).and_then(toml_edit::Item::as_table_mut) {
-                merge_toml_edit_table(existing_tbl, patch_tbl);
-                continue;
+/// Writes what `patch` sets into `target` and leaves the rest as it is: the
+/// order, the comments, and whether a table is written as `[formatter]`, as
+/// `formatter = { … }` or with dots.
+fn merge_tables(target: &mut dyn TableLike, patch: &dyn TableLike) {
+    for (key, new) in patch.iter() {
+        let Some(old) = target.get_mut(key) else {
+            target.insert(key, new.clone());
+            continue;
+        };
+        if let (Some(table), Some(patch)) = (old.as_table_like_mut(), new.as_table_like()) {
+            merge_tables(table, patch);
+            // New values came with the spacing they had in the patch.
+            if let Some(table) = old.as_inline_table_mut() {
+                table.fmt();
             }
+            continue;
         }
-        if let Some(existing) = target.get_mut(k) {
-            // Preserve leading/trailing decor comments when replacing scalar values
-            if let (Some(old_val), Some(new_val)) = (existing.as_value(), v.as_value()) {
-                let mut cloned = new_val.clone();
-                *cloned.decor_mut() = old_val.decor().clone();
-                *existing = toml_edit::Item::Value(cloned);
-                continue;
-            }
+        let mut new = new.clone();
+        if let (Some(old), Some(new)) = (old.as_value(), new.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
         }
-        target.insert(k, v.clone());
+        *old = new;
     }
 }
 
@@ -381,6 +258,34 @@ fn user_global_config_path() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME"),
         std::env::var_os("HOME"),
     )
+}
+
+/// Why `folder`, which is canonical, holds more than a project: it is the file
+/// system root, the user's home folder, or a folder that holds it.
+pub fn too_wide(folder: &Path) -> Option<&'static str> {
+    wider_than_a_project(folder, std::env::var_os("HOME").map(PathBuf::from))
+}
+
+fn wider_than_a_project(folder: &Path, home: Option<PathBuf>) -> Option<&'static str> {
+    if folder.parent().is_none() {
+        return Some("is the file system root");
+    }
+    let home = home.filter(|h| h.is_absolute()).map(|h| {
+        // A `..` after a folder that does not exist cannot be resolved, so
+        // it is taken out by name first.
+        h.canonicalize().unwrap_or_else(|_| {
+            let mut named = PathBuf::new();
+            for part in h.components() {
+                match part {
+                    std::path::Component::ParentDir => _ = named.pop(),
+                    part => named.push(part),
+                }
+            }
+            named.canonicalize().unwrap_or(named)
+        })
+    });
+    home.is_some_and(|h| h.starts_with(folder))
+        .then_some("is or holds your home folder")
 }
 
 /// `$XDG_CONFIG_HOME`, else `~/.config`. An empty or relative value is
@@ -690,10 +595,10 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
                     detail: format!("invalid existing TOML in {}: {e}", ws_cfg_path.display()),
                 })?;
 
-        merge_toml_edit_table(doc.as_table_mut(), patch_doc.as_table());
+        merge_tables(doc.as_table_mut(), patch_doc.as_table());
         // Validate the complete result before replacing a working file.
         let text = doc.to_string();
-        let updated = toml::from_str(&text).map_err(config_error)?;
+        let updated = toml::from_str(&text).map_err(|e| config_error(true, e))?;
         let user = user_global_config_path()
             .map(|p| read_config_layer(&p))
             .transpose()?
@@ -733,6 +638,21 @@ impl WorkspaceManifestPort for WorkspaceManifestService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project's build fills `target` next to what makes the folder a
+    /// project. The same name further down is the project's own.
+    #[test]
+    fn tools_fill_the_folders_where_a_project_begins() {
+        let begins = |name: &str| name == "nitpick.toml";
+        let does_not = |_: &str| false;
+        for name in ["target", "build", "dist"] {
+            assert!(is_filled_by_tools(name, begins), "{name}");
+            assert!(!is_filled_by_tools(name, does_not), "{name}");
+        }
+        assert!(is_filled_by_tools("node_modules", does_not));
+        assert!(!is_filled_by_tools("src", begins));
+        assert!(!is_filled_by_tools("builds", begins));
+    }
 
     /// The user's file is the one place trusted to name programs to run, so
     /// it must never be found relative to the current folder, which may be a
@@ -985,104 +905,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn declarations_are_named_from_their_tokens() {
-        let src = "\
-// see func:wrong and struct:Wrong, which this comment only mentions
-mod:shapes;
-mod:util;
-
-/* pub func:also_wrong */
-pub func:area = int64(Box<int64>:b) never fails { pass 1i64; };
-func : spaced = int32() { pass 1i32; };
-pub struct:Pair<A, B> = { A:left; B:right; };
-enum:Colour = { Red, Green };
-trait:Ord = { func:cmp = int32(Self:self, Self:other); };
-impl:Pair = { };
-impl:Pair:Ord = { };
-impl:<T: Ord>:Box<T>:Ord = { pub func:cmp = int32(Box<T>:self, Box<T>:other) { pass 0i32; }; };
-impl:<A,
-      B>:Pair<A, B> = { };
-pub error:EBad;
-Rules<Point>:r_q1 = { $.x >= 0i32, $.y >= 0i32 };
-extern:\"libc\" = { };
-";
-        let tree = build_item_tree(src);
-        assert_eq!(tree.module_name.as_deref(), Some("shapes"));
-        let seen: Vec<(ItemKind, &str, bool)> = tree
-            .items
-            .iter()
-            .map(|i| (i.kind.clone(), i.name.as_str(), i.is_pub))
-            .collect();
-        assert_eq!(
-            seen,
-            vec![
-                (ItemKind::Func, "area", true),
-                (ItemKind::Func, "spaced", false),
-                (ItemKind::Struct, "Pair", true),
-                (ItemKind::Enum, "Colour", false),
-                (ItemKind::Trait, "Ord", false),
-                (ItemKind::Impl, "Pair", false),
-                (ItemKind::Impl, "Pair:Ord", false),
-                (ItemKind::Impl, "<T: Ord>:Box<T>:Ord", false),
-                (ItemKind::Impl, "<A, B>:Pair<A, B>", false),
-                (ItemKind::Error, "EBad", true),
-                (ItemKind::Rules, "r_q1", false),
-                (ItemKind::Extern, "libc", false),
-            ]
-        );
-        for item in &tree.items {
-            // The name's range lies inside the item and holds the name as written.
-            assert!(item.start_byte <= item.name_start_byte, "{}", item.name);
-            assert!(item.name_start_byte < item.name_end_byte, "{}", item.name);
-            assert!(item.name_end_byte <= item.end_byte, "{}", item.name);
-            let written = &src[item.name_start_byte as usize..item.name_end_byte as usize];
-            let squeezed = written.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert_eq!(squeezed.trim_matches('"'), item.name);
-        }
-        // Unfinished declarations get a placeholder, never an empty name.
-        for broken in ["impl", "func:", "struct = {};", "Rules<", "impl: = {};"] {
-            for item in build_item_tree(broken).items {
-                assert!(!item.name.is_empty(), "{broken}");
-                assert!(item.name_start_byte <= item.name_end_byte);
-            }
-        }
-    }
-
-    #[test]
-    fn extracts_item_tree_from_pump_ctrl() -> ProtoResult<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("fixtures")
-            .join("npk")
-            .join("03_pump_ctrl.npk");
-        let src = fs::read_to_string(path).map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: e.to_string(),
-        })?;
-        let tree = build_item_tree(&src);
-        assert_eq!(tree.module_name.as_deref(), Some("pump_ctrl"));
-        assert!(tree
-            .items
-            .iter()
-            .any(|i| i.kind == ItemKind::Struct && i.name == "PumpState"));
-        assert!(tree
-            .items
-            .iter()
-            .any(|i| i.kind == ItemKind::Func && i.name == "compute_step_flow"));
-        assert!(tree
-            .items
-            .iter()
-            .any(|i| i.kind == ItemKind::Func && i.name == "failsafe"));
-        // Editing whitespace inside a function body does NOT change interface hash
-        let edited = src.replace("st.ticks += 1i64;", "st.ticks +=   1i64;");
-        assert_eq!(
-            tree.interface_blake3,
-            build_item_tree(&edited).interface_blake3
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn loads_nitpick_toml() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -1130,6 +952,70 @@ extern:\"libc\" = { };
         })?;
         assert!(written.contains("# Team header comment"));
         assert!(written.contains("# Keep this note"));
+        Ok(())
+    }
+
+    /// A section can be written in three ways, and a saved setting joins what
+    /// is there in each of them.
+    #[tokio::test]
+    async fn saving_a_setting_keeps_the_others_of_its_section(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (before, after) in [
+            (
+                "formatter = { indent_spaces = 2 } # ours\nprofile = \"learner\"\n",
+                "formatter = { indent_spaces = 2, max_width = 120 } # ours\nprofile = \"learner\"\n",
+            ),
+            (
+                "formatter = { max_width = 80, indent_spaces = 2 }\n",
+                "formatter = { max_width = 120, indent_spaces = 2 }\n",
+            ),
+            (
+                "formatter.indent_spaces = 2\n\n[verify]\ntrigger = \"manual\"\n",
+                "formatter.indent_spaces = 2\nformatter.max_width = 120\n\n[verify]\ntrigger = \"manual\"\n",
+            ),
+            (
+                "[formatter] # ours\nindent_spaces = 2\n",
+                "[formatter] # ours\nindent_spaces = 2\nmax_width = 120\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(".nitpick/ide.toml");
+            std::fs::create_dir(dir.path().join(".nitpick"))?;
+            std::fs::write(&path, before)?;
+            let root = dir.path().display().to_string();
+            for patch in [
+                "[formatter]\nmax_width = 120\n",
+                "formatter = { max_width = 120 }\n",
+            ] {
+                let saved = WorkspaceManifestService::new()
+                    .save_ide_config_patch(&root, patch)
+                    .await?;
+                assert_eq!(saved.formatter.max_width, 120, "{before}");
+                assert_eq!(saved.formatter.indent_spaces, 2, "{before}");
+                assert_eq!(std::fs::read_to_string(&path)?, after);
+            }
+        }
+        Ok(())
+    }
+
+    /// `[mcp]` with `enabled = false` would otherwise leave the server on and
+    /// say nothing.
+    #[test]
+    fn a_section_that_does_not_exist_is_refused() -> ProtoResult<()> {
+        for text in [
+            "[mcp]\nenabled = false\n",
+            "Profile = \"learner\"\n",
+            "indent_spaces = 2\n",
+            "verify.trigger = \"manual\"\nformater.max_width = 80\n",
+        ] {
+            let layer: toml::Value = toml::from_str(text).map_err(|e| config_error(true, e))?;
+            for (user, workspace) in [(Some(&layer), None), (None, Some(&layer))] {
+                let refused = layered_config(user, workspace);
+                let why = refused.map_or_else(|e| e.to_string(), |_| "accepted".to_owned());
+                assert!(why.contains("unknown setting"), "{text}: {why}");
+                assert!(why.contains("mcp_server"), "{text}: {why}");
+            }
+        }
         Ok(())
     }
 

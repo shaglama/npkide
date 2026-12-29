@@ -19,10 +19,12 @@ nitpick-hir = { path = "../nitpick-hir" }
 nitpick-failsafe = { path = "../nitpick-failsafe" }
 nitpick-borrow = { path = "../nitpick-borrow" }
 nitpick-limits = { path = "../nitpick-limits" }
+nitpick-names = { path = "../nitpick-names" }
 nitpick-pkg = { path = "../nitpick-pkg" }
 nitpick-docs-index = { path = "../nitpick-docs-index" }
 nitpick-oracle = { path = "../nitpick-oracle" }
 lsp-server = { workspace = true }
+crossbeam-channel = { workspace = true }
 lsp-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -12,7 +12,10 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 mod cards;
+mod keywords;
+mod search;
 pub use cards::{closed_fences, literal_in, number_card, OperatorCard, TokenCard, NO_LITERAL};
+pub use keywords::KeywordCard;
 
 const BUNDLED_DOCS_JSON: &str = include_str!("../../../assets/docs-bundle/docs_bundle.json");
 
@@ -47,17 +50,33 @@ pub struct RunnableExample {
     pub source: String,
 }
 
-fn sanitize_fts_query(raw: &str) -> String {
-    let terms: Vec<String> = raw
-        .split_whitespace()
-        .map(|t| t.replace('"', ""))
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\""))
-        .collect();
-    if terms.is_empty() {
-        "\"nitpick\"".to_owned()
-    } else {
-        terms.join(" AND ")
+/// The beginning of a section. Of a longer one it is whole lines, or whole
+/// sentences where a paragraph is one long line, so that no word and no mark is
+/// cut in two, and it ends with an ellipsis.
+fn excerpt(markdown: &str) -> String {
+    let Some((end, _)) = markdown.char_indices().nth(EXCERPT_CHARS) else {
+        return markdown.to_owned();
+    };
+    match markdown[..end].rfind('\n').filter(|at| at * 2 > end) {
+        Some(at) => format!("{}\n…", markdown[..at].trim_end()),
+        None => cards::shortened(markdown, EXCERPT_CHARS),
+    }
+}
+
+/// The name by which a link refers to a heading, by GitHub's rule: the words
+/// in lower case, without their marks and joined by hyphens.
+fn anchor_of(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+fn storage(error: impl std::fmt::Display) -> NitpickProtoError {
+    NitpickProtoError::StorageOrIo {
+        detail: format!("docs index: {error}"),
     }
 }
 
@@ -65,15 +84,20 @@ pub struct OfflineDocsIndex {
     conn: Mutex<Connection>,
     /// Every section in bundle order; a section's id is its position here.
     sections: Vec<BundleEntry>,
+    /// What each section is about, by the same id.
+    subjects: Vec<search::Subject>,
     examples: Vec<RunnableExample>,
     /// The Operator Reference's table rows, by the operator's spelling.
     operators: BTreeMap<String, OperatorCard>,
+    /// What each keyword does, by the keyword.
+    keywords: BTreeMap<String, KeywordCard>,
 }
 
 impl std::fmt::Debug for OfflineDocsIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OfflineDocsIndex")
             .field("operator_count", &self.operators.len())
+            .field("keyword_count", &self.keywords.len())
             .field("section_count", &self.sections.len())
             .field("example_count", &self.examples.len())
             .finish()
@@ -148,6 +172,8 @@ impl OfflineDocsIndex {
             }));
         Ok(Self {
             conn: Mutex::new(conn),
+            subjects: bundle.entries.iter().map(search::Subject::new).collect(),
+            keywords: keywords::read_keyword_cards(&bundle.entries),
             sections: bundle.entries,
             examples: bundle.examples,
             operators,
@@ -171,35 +197,16 @@ impl OfflineDocsIndex {
             .unwrap_or(0);
         cards::token_card(source, offset, |spelling| {
             self.operator_card(spelling)
-                .map(|card| card.markdown(levels))
+                .map(|card| (card.markdown(levels), card.section_id))
         })
     }
 
-    /// The reference card for a word of source. A keyword always has one. Any
-    /// other word has one only when a section is about it, which is to say
-    /// its title names the word as code (`` `exit` ``, `` `limit<Rules>` ``):
-    /// a full-text search finds some section for almost any word, and showing
-    /// that under a local variable called `total` is noise.
-    pub fn word_card(&self, word: &str) -> ProtoResult<Option<DocCard>> {
-        let word = word.trim();
-        if word.is_empty() {
-            return Ok(None);
-        }
-        let names_it = |card: &DocCard| {
-            card.title.split('`').skip(1).step_by(2).any(|code| {
-                code.split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|part| part == word)
-            })
-        };
-        let mut hits = self.query_fts(word, 24)?;
-        if let Some(at) = hits.iter().position(names_it) {
-            return Ok(Some(hits.swap_remove(at)));
-        }
-        Ok(if nitpick_syntax::is_keyword(word) && !hits.is_empty() {
-            Some(hits.swap_remove(0))
-        } else {
-            None
-        })
+    /// What a keyword does, or a program's `main` or `failsafe`, with the
+    /// section to read on in. Any other word has no card: a search finds some
+    /// section for almost any word, and showing that under a local variable
+    /// called `total` is noise.
+    pub fn keyword_card(&self, word: &str) -> Option<&KeywordCard> {
+        self.keywords.get(word)
     }
 
     /// The section with this id, whole: its own text followed by every
@@ -251,12 +258,46 @@ impl OfflineDocsIndex {
         })
     }
 
+    /// The section that a link in section `id` leads to, whole. Such a link
+    /// names a file beside its own and may name a heading in it, as in
+    /// `10_MODULES.md#sealed-and-hidden-fields`. `None` when the bundle does
+    /// not have that file.
+    pub fn linked_section(&self, id: u32, link: &str) -> Option<DocSection> {
+        let from = self.sections.get(usize::try_from(id).ok()?)?;
+        let (file, anchor) = link.split_once('#').unwrap_or((link, ""));
+        let path = if file.is_empty() {
+            from.rel_path.clone()
+        } else {
+            let mut folders: Vec<&str> = from.rel_path.split('/').collect();
+            folders.pop();
+            for part in file.split('/') {
+                match part {
+                    "." => {}
+                    ".." => {
+                        folders.pop()?;
+                    }
+                    _ => folders.push(part),
+                }
+            }
+            folders.join("/")
+        };
+        let mut file = (0u32..)
+            .zip(&self.sections)
+            .filter(|(_, s)| s.source_kind == from.source_kind && s.rel_path == path)
+            .peekable();
+        // A heading that has been renamed since still leads to its page.
+        let (top, _) = *file.peek()?;
+        let named = file
+            .find(|(_, s)| !anchor.is_empty() && anchor_of(&s.title) == anchor)
+            .map(|(id, _)| id);
+        self.section(named.unwrap_or(top))
+    }
+
     /// The best match for a query, whole, for a reader that wants one page.
     pub fn best_section(&self, query: &str) -> ProtoResult<Option<DocSection>> {
-        Ok(self
-            .query_fts(query, 1)?
-            .first()
-            .and_then(|card| card.section_id)
+        let best = self.find(query)?.first().copied();
+        Ok(best
+            .and_then(|id| u32::try_from(id).ok())
             .and_then(|id| self.section(id)))
     }
 
@@ -268,8 +309,39 @@ impl OfflineDocsIndex {
         self.examples.iter().find(|ex| ex.id == id)
     }
 
-    pub fn lookup(&self, token: &str) -> ProtoResult<Option<DocCard>> {
-        Ok(self.query_fts(token, 1)?.pop())
+    /// The best match for a query, for a reader that wants its beginning.
+    pub fn lookup(&self, query: &str) -> ProtoResult<Option<DocCard>> {
+        Ok(self.search(query, 1)?.pop())
+    }
+
+    fn search(&self, query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
+        let found = self.find(query)?;
+        let cards = found.into_iter().filter_map(|id| self.card(id));
+        Ok(cards.take(limit).collect())
+    }
+
+    /// The ids of the sections for a query, the best first.
+    fn find(&self, query: &str) -> ProtoResult<Vec<usize>> {
+        let conn = self.conn.lock().map_err(storage)?;
+        let mut found = search::find(&conn, &self.sections, &self.subjects, query)?;
+        if let Some(about) = self.section_about(query) {
+            found.retain(|id| *id != about);
+            found.insert(0, about);
+        }
+        Ok(found)
+    }
+
+    /// The section about an operator or a keyword, where that is all the
+    /// query asks for, or about several of one kind: `never fails`.
+    fn section_about(&self, query: &str) -> Option<usize> {
+        let mut sections = query.split_whitespace().map(|word| {
+            let keyword = self.keywords.get(word).map(|card| card.section_id);
+            keyword.or_else(|| self.operators.get(word).map(|card| card.section_id))
+        });
+        let about = sections.next()??;
+        let all = sections.all(|section| section == Some(about));
+        all.then_some(about)
+            .and_then(|about| usize::try_from(about).ok())
     }
 
     fn card(&self, id: usize) -> Option<DocCard> {
@@ -280,95 +352,34 @@ impl OfflineDocsIndex {
             tutorial_rel_path: tutorial.then(|| section.rel_path.clone()),
             spec_rel_path: (!tutorial).then(|| section.rel_path.clone()),
             decision_ids: section.decisions.clone(),
-            markdown_excerpt: section.markdown.chars().take(EXCERPT_CHARS).collect(),
+            markdown_excerpt: excerpt(&section.markdown),
             runnable_example_id: None,
             section_id: u32::try_from(id).ok(),
         })
-    }
-
-    fn query_exact_error_code(&self, code: &str) -> Option<DocCard> {
-        let id = self.sections.iter().position(|entry| {
-            entry
-                .error_codes
-                .iter()
-                .any(|item| item.eq_ignore_ascii_case(code))
-        })?;
-        self.card(id)
-    }
-
-    fn query_fts(&self, raw_query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| NitpickProtoError::StorageOrIo {
-                detail: "docs index mutex poisoned".to_owned(),
-            })?;
-        let fts_query = sanitize_fts_query(raw_query);
-        let mut stmt = guard
-            .prepare(
-                "SELECT rowid
-                 FROM docs_fts
-                 WHERE docs_fts MATCH ?1
-                 ORDER BY (substr(title, 1, length(?3) + 1) = ?3 || ' ' COLLATE NOCASE) DESC,
-                          bm25(docs_fts), rowid
-                 LIMIT ?2",
-            )
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("FTS5 prepare error: {e}"),
-            })?;
-        let rows = stmt
-            .query_map(
-                params![
-                    fts_query,
-                    i64::try_from(limit).unwrap_or(i64::MAX),
-                    raw_query.trim()
-                ],
-                |row| row.get::<_, usize>(0),
-            )
-            .map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("FTS5 query error: {e}"),
-            })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            let rowid = row.map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("FTS5 row decode error: {e}"),
-            })?;
-            if let Some(card) = rowid.checked_sub(1).and_then(|id| self.card(id)) {
-                out.push(card);
-            }
-        }
-        Ok(out)
     }
 }
 
 #[async_trait]
 impl DocsIndexPort for OfflineDocsIndex {
     async fn search_docs(&self, query: &str, limit: usize) -> ProtoResult<Vec<DocCard>> {
-        self.query_fts(query, limit)
+        self.search(query, limit)
     }
 
+    /// `None` for a code no section has, and for text that is no code: what a
+    /// search finds for it would pass for its documentation.
     async fn doc_for_error_code(&self, error_code: &str) -> ProtoResult<Option<DocCard>> {
-        if let Some(exact) = self.query_exact_error_code(error_code) {
-            return Ok(Some(exact));
-        }
-        let mut hits = self.query_fts(error_code, 1)?;
-        Ok(hits.pop())
+        search::error_code(error_code).map_or(Ok(None), |code| self.lookup(&code))
     }
 
     async fn doc_for_token(&self, token_text: &str) -> ProtoResult<Option<DocCard>> {
-        let mut hits = self.query_fts(token_text, 1)?;
-        Ok(hits.pop())
+        self.lookup(token_text)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use nitpick_testkit::WorkClock;
 
     #[test]
     fn every_operator_the_reference_tabulates_has_a_card() -> ProtoResult<()> {
@@ -434,6 +445,8 @@ mod tests {
             "{fallback}"
         );
         for card in idx.operators.values() {
+            // The file has tables with a row for `tbb8` or `int32` too.
+            assert!(!nitpick_syntax::is_keyword(&card.spelling));
             let shown = card.markdown(19);
             assert_eq!(shown.matches('`').count() % 2, 0, "{}", card.spelling);
             assert!(!card.name.is_empty(), "{}", card.spelling);
@@ -452,54 +465,197 @@ mod tests {
         Ok(())
     }
 
+    /// A refreshed bundle can rename a section or reword a line: the keywords
+    /// that lose their place are named here.
     #[test]
-    fn a_word_has_a_card_only_when_the_reference_is_about_it() -> ProtoResult<()> {
+    fn every_keyword_has_a_card_and_no_other_word() -> ProtoResult<()> {
         let idx = OfflineDocsIndex::from_bundled()?;
-        // Every keyword has something to show.
-        for keyword in nitpick_syntax::KEYWORDS {
-            assert!(idx.word_card(keyword)?.is_some(), "{keyword}");
+        let mut words = nitpick_syntax::KEYWORDS.to_vec();
+        words.extend(["main", "failsafe"]);
+        let known = |word: &&str| idx.keyword_card(word).is_some();
+        let lost: Vec<&&str> = words.iter().filter(|word| !known(word)).collect();
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(idx.keywords.len(), words.len());
+        for (word, card) in &idx.keywords {
+            let shown = &card.markdown;
+            assert!(shown.starts_with(&format!("**`{word}`**\n\n")), "{shown}");
+            // Every card can be opened in the Docs pane, and says where.
+            let section = idx.section(card.section_id);
+            let file = section.map(|s| s.rel_path).unwrap_or_default();
+            let file = file.rsplit('/').next().unwrap_or_default();
+            assert!(shown.ends_with(&format!(" ({file})*")), "{shown}");
+            // Nothing is cut inside a code span or a code block, and no link
+            // is left that only the documentation's own pages could follow.
+            assert_eq!(shown.matches('`').count() % 2, 0, "{shown}");
+            assert!(!shown.contains("]("), "{shown}");
+            assert!(shown.chars().count() < 1_200, "{shown}");
         }
-        for keyword in ["failsafe", "defer", "pick", "wild"] {
-            let title = idx.word_card(keyword)?.map(|c| c.title).unwrap_or_default();
-            assert!(title.contains(keyword), "{keyword}: {title}");
+        // A name of the program has none, even one that stands in many
+        // sections, or is a keyword in another case.
+        for name in ["total", "buffers", "tmp", "npk_failsafe", "While", ""] {
+            assert_eq!(idx.keyword_card(name), None, "{name}");
         }
-        // A local name that merely occurs in some section's prose has none.
-        for name in ["total", "counter", "my_buffer", "tmp", "result_code", ""] {
-            assert_eq!(idx.word_card(name)?.map(|c| c.title), None, "{name}");
-        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_keyword_card_tells_what_the_word_does() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        let shown = |word: &str| {
+            let card = idx.keyword_card(word);
+            card.map(|card| card.markdown.clone()).unwrap_or_default()
+        };
+        // The meaning and the example of a row of the cheat sheet.
+        assert_eq!(
+            shown("relay"),
+            "**`relay`**\n\nYield the successful value, or return the same error to the caller; \
+             like `fail`, not in `main`.\n\nExample: `int32:a = relay lookup(present); \
+             int32:b = _^ lookup(present);`\n\n*Passing a failure up with `relay` (05_ERRORS.md)*"
+        );
+        // A list item, without its mark; a paragraph, up to the sentence that
+        // introduces what is not shown.
+        assert!(shown("is").contains("\n\n`is (cond) : a : b` is an expression that gives `a`"));
+        let loops = shown("for");
+        assert!(loops.contains("\n\n`for` goes through a range"), "{loops}");
+        assert!(
+            loops.contains("as shown below.)\n\nExample: `for ("),
+            "{loops}"
+        );
+        // The beginning of a section, its code included.
+        assert!(shown("error").contains("\n\n```nitpick\nerror:EOdd;\n```\n\n"));
+        // A type's name alone is no example of its use.
+        let flags = shown("oflags");
+        assert!(!flags.contains("Example"), "{flags}");
+        assert!(
+            flags.contains("*8. Flag Types — the bitflag families as types (TYPE_REFERENCE.md)*")
+        );
+        // The functions that the language calls.
+        assert!(shown("failsafe").contains("and every trap ends there"));
+        assert!(shown("main").contains("takes the command line and returns an `int32`"));
+        // The two words of a pair have their own headings and one meaning.
+        assert_eq!(shown("then").replace("`then`**", "`end`**"), shown("end"));
         Ok(())
     }
 
     #[tokio::test]
     async fn offline_fts5_searches_under_10ms() -> ProtoResult<()> {
         let idx = OfflineDocsIndex::from_bundled()?;
-        let t0 = Instant::now();
+        let clock = WorkClock::start();
         let hits = idx.search_docs("failsafe", 5).await?;
-        let elapsed = t0.elapsed();
+        let elapsed = clock.elapsed();
         assert!(!hits.is_empty());
         assert!(elapsed.as_millis() < 20, "search took {elapsed:?}");
 
-        let err_doc = idx.doc_for_error_code("NITPICK-REACH-002").await?;
-        assert!(err_doc.is_some());
-        // The exact-code path (not the full-text fallback) finds it, and a
-        // code no section carries does not exact-match anything.
-        assert!(idx.query_exact_error_code("NITPICK-REACH-002").is_some());
-        assert!(idx.query_exact_error_code("NITPICK-NOPE-999").is_none());
-
-        let d179 = idx.search_docs("D-179", 3).await?;
-        assert!(d179[0].title.starts_with("D-179 "));
-        assert!(idx.query_exact_error_code("NITPICK-%").is_none());
-        assert!(err_doc
-            .and_then(|c| c.section_id)
-            .and_then(|id| idx.section(id))
-            .is_some());
-
-        let kw = idx.doc_for_token("wildx").await?;
-        assert!(kw.is_some());
-
+        assert!(idx.doc_for_token("wildx").await?.is_some());
         assert!(idx.load_runnable_example("01_hello").is_some());
         assert!(idx.load_runnable_example("03_pump_ctrl").is_some());
         assert!(idx.load_runnable_example("04_trapdemo").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_error_code_is_found_however_the_documentation_writes_it() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        let full = idx.doc_for_error_code("NITPICK-REACH-002").await?;
+        let id = full.and_then(|card| card.section_id);
+        assert!(id.and_then(|id| idx.section(id)).is_some());
+        // As the reference shortens it, and as someone types it.
+        for short in ["REACH-002", "reach-002", " nitpick-reach-002 "] {
+            let card = idx.doc_for_error_code(short).await?;
+            assert_eq!(card.and_then(|card| card.section_id), id, "{short}");
+            let hit = idx.search(short, 1)?.pop();
+            assert_eq!(hit.and_then(|card| card.section_id), id, "{short}");
+        }
+        // This one stands nowhere in its long form.
+        let short_only = idx.doc_for_error_code("NITPICK-TYPE-072").await?;
+        assert!(short_only.is_some());
+        // No section is passed off as being about a code it does not have.
+        for none in [
+            "NITPICK-NOPE-999",
+            "NITPICK-%",
+            "NITPICK-REACH-0021",
+            "D-179",
+            "",
+        ] {
+            assert!(idx.doc_for_error_code(none).await?.is_none(), "{none}");
+        }
+        Ok(())
+    }
+
+    /// The titles of the first sections found, each with its file.
+    fn found(idx: &OfflineDocsIndex, query: &str, limit: usize) -> ProtoResult<Vec<String>> {
+        let hits = idx.search(query, limit)?.into_iter();
+        Ok(hits
+            .map(|hit| {
+                let path = hit.tutorial_rel_path.or(hit.spec_rel_path);
+                format!("{} [{}]", hit.title, path.unwrap_or_default())
+            })
+            .collect())
+    }
+
+    #[test]
+    fn what_teaches_or_specifies_comes_before_the_record() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        for query in [
+            "failsafe",
+            "List",
+            "borrow",
+            "loop invariant",
+            "integer overflow",
+            "template string",
+            "how do I free memory",
+        ] {
+            let first = found(&idx, query, 1)?.pop().unwrap_or_default();
+            assert!(!first.is_empty(), "{query}");
+            assert!(!first.ends_with("DECISIONS.md]"), "{query}: {first}");
+        }
+        // A keyword, or several of one kind, asks for the section about them.
+        for (query, title) in [
+            ("in", "Walking a range or an array with `for`"),
+            ("while", "Repeating with `while`"),
+            ("never fails", "A function that can fail"),
+            ("string", "A string owns its text"),
+        ] {
+            let first = found(&idx, query, 1)?.pop().unwrap_or_default();
+            assert!(first.starts_with(title), "{query}: {first}");
+        }
+        // The number of a decision asks for that decision.
+        for query in ["D-179", "d-179"] {
+            let first = found(&idx, query, 1)?.pop().unwrap_or_default();
+            assert!(first.starts_with("D-179 "), "{query}: {first}");
+        }
+        // Without a section that has all the words, some of them will do.
+        assert!(!found(&idx, "quicksort of a borrow", 3)?.is_empty());
+        assert_eq!(found(&idx, "quicksort", 3)?, [""; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_operator_can_be_searched_for() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        for (query, title) in [
+            ("?!", "5. Result & Safety"),
+            ("?|", "5. Result & Safety"),
+            ("=>!", "7. Casting"),
+            ("$$m", "6. Pointers & Memory"),
+        ] {
+            let first = found(&idx, query, 1)?.pop().unwrap_or_default();
+            assert!(first.starts_with(title), "{query}: {first}");
+        }
+        // Beside words it narrows them down to the sections that have it.
+        let with_words = found(&idx, "?! operator", 15)?;
+        assert!(!with_words.is_empty());
+        for hit in idx.search("?! operator", 15)? {
+            let text = hit.section_id.and_then(|id| idx.section(id));
+            assert!(text.is_some_and(|text| text.markdown.contains("?!")));
+        }
+        // Characters that mean something to the full-text search do not.
+        for query in [
+            "\"", "*", "a OR", "NEAR(", "^x", "title:", "- -", "(", "x < y", "\"a b",
+        ] {
+            found(&idx, query, 3)?;
+        }
+        assert_eq!(found(&idx, "  ", 3)?, [""; 0]);
         Ok(())
     }
 
@@ -525,7 +681,7 @@ mod tests {
             "examples": [],
         });
         let idx = OfflineDocsIndex::from_json(&bundle.to_string())?;
-        let hit = idx.query_fts("zebra", 1)?;
+        let hit = idx.search("zebra", 1)?;
         assert_eq!(hit.first().and_then(|c| c.section_id), Some(1));
 
         let one = idx.section(1).ok_or(NitpickProtoError::StorageOrIo {
@@ -559,6 +715,89 @@ mod tests {
     }
 
     #[test]
+    fn an_excerpt_ends_where_a_line_or_a_sentence_does() -> ProtoResult<()> {
+        assert_eq!(excerpt("## Short\n\nAll of it."), "## Short\n\nAll of it.");
+        let row = format!("| `a` | {} |\n", "x".repeat(90));
+        let table = format!("## T\n\n| A | B |\n|---|---|\n{}", row.repeat(9));
+        assert!(table.starts_with(excerpt(&table).trim_end_matches('…')));
+        assert!(excerpt(&table).ends_with("x |\n…"), "{}", excerpt(&table));
+        let sentence = "Größe is a `name` as any other. ";
+        let paragraph = format!("## P\n\n{}", sentence.repeat(40));
+        assert!(excerpt(&paragraph).ends_with("any other. …"));
+        assert_eq!(excerpt(&"é".repeat(601)), format!("{} …", "é".repeat(600)));
+
+        let idx = OfflineDocsIndex::from_bundled()?;
+        for (id, section) in idx.sections.iter().enumerate() {
+            let shown = idx.card(id).map(|c| c.markdown_excerpt);
+            let shown = shown.ok_or_else(|| storage("no card"))?;
+            let length = shown.chars().count();
+            assert!(length <= EXCERPT_CHARS + 2, "{}: {length}", section.title);
+            let whole = section.markdown.chars().count() <= EXCERPT_CHARS;
+            assert_eq!(shown == section.markdown, whole, "{}", section.title);
+            assert!(whole || shown.ends_with('…'), "{}", section.title);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_leads_to_the_section_it_names() -> ProtoResult<()> {
+        let bundle = serde_json::json!({
+            "entries": [
+                entry("docs/a.md", "Start", 1, "see [b](b.md)"),
+                entry("docs/a.md", "`pick`, and *more*: all of it", 2, "arms"),
+                entry("docs/b.md", "Other", 1, "intro"),
+                entry("docs/b.md", "Snake_case and Größe", 3, "detail"),
+                entry("top.md", "Top", 1, "above"),
+            ],
+            "examples": [],
+        });
+        let idx = OfflineDocsIndex::from_json(&bundle.to_string())?;
+        let led = |from, link| idx.linked_section(from, link).map(|s| s.id);
+        assert_eq!(led(0, "b.md"), Some(2));
+        assert_eq!(led(0, "./b.md#snake_case-and-größe"), Some(3));
+        assert_eq!(led(0, "#pick-and-more-all-of-it"), Some(1));
+        assert_eq!(led(3, "../top.md"), Some(4));
+        assert_eq!(led(4, "docs/a.md"), Some(0));
+        // A heading that is gone leads to its page, a missing page nowhere.
+        assert_eq!(led(0, "b.md#renamed-since"), Some(2));
+        for nowhere in ["c.md", "../../b.md", "../b.md", "b.md/../../../x"] {
+            assert_eq!(led(4, nowhere), None, "{nowhere}");
+        }
+        assert_eq!(led(9, "b.md"), None);
+        Ok(())
+    }
+
+    /// Of the pages that the bundled documents link to, only the readmes of
+    /// the examples are not in the bundle.
+    #[test]
+    fn links_between_the_bundled_documents_lead_somewhere() -> ProtoResult<()> {
+        let idx = OfflineDocsIndex::from_bundled()?;
+        let mut followed = 0;
+        for (id, section) in (0u32..).zip(&idx.sections) {
+            for link in section.markdown.split("](").skip(1) {
+                let link = link.split(')').next().unwrap_or_default();
+                let file = link.split('#').next().unwrap_or_default();
+                if !(file.ends_with(".md") || link.starts_with('#')) || link.contains(':') {
+                    continue;
+                }
+                let found = idx.linked_section(id, link);
+                if link.starts_with("examples/") {
+                    assert!(found.is_none(), "{link}");
+                    continue;
+                }
+                let led = found.ok_or_else(|| storage(format!("{link} leads nowhere")))?;
+                assert!(file.is_empty() || led.rel_path.ends_with(file), "{link}");
+                if let Some((_, anchor)) = link.split_once('#') {
+                    assert_eq!(anchor_of(&led.title), anchor, "{link}");
+                }
+                followed += 1;
+            }
+        }
+        assert!(followed > 50, "only {followed} links were looked at");
+        Ok(())
+    }
+
+    #[test]
     fn bundled_sections_are_not_cut_short() -> ProtoResult<()> {
         let idx = OfflineDocsIndex::from_bundled()?;
         // D-142's table of trap codes ran past the 4,000 characters 0.0.4 kept.
@@ -572,7 +811,7 @@ mod tests {
         assert!(d142.markdown.contains("InvariantViolated"));
         // A heading inside a code block does not start a section.
         assert!(idx
-            .query_fts("\"nitpick-smt-manifest v1\"", 20)?
+            .search("nitpick-smt-manifest v1", 20)?
             .iter()
             .all(|c| c.title != "nitpick-smt-manifest v1"));
         Ok(())

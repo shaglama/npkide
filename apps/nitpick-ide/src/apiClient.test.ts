@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { adoptUiToken, evalLimitSamples, formatCode, saveFile } from "./apiClient.js";
+import {
+  adoptUiToken,
+  evalLimitSamples,
+  fetchChat,
+  fetchFiles,
+  fetchOllamaModels,
+  formatCode,
+  saveFile,
+} from "./apiClient.js";
 
 /** A tab's sessionStorage, address and history, as far as the client uses them. */
 function stubTab(href: string): { replaced: string[]; stored: Map<string, string> } {
@@ -67,10 +75,70 @@ describe("a refused request is not reported as a lost connection", () => {
   });
 });
 
+describe("files that other programs change", () => {
+  it("passes on what is on disk when a save is refused for it", async () => {
+    const refused = { error: "a.npk changed on disk.", onDisk: "beef" };
+    answerWith(409, JSON.stringify(refused), "application/json");
+    expect(await saveFile("a.npk", "x", "")).toEqual(refused);
+  });
+
+  it("asks what became of the watched files", async () => {
+    const list = { workspaceRoot: "/w", files: ["a.npk"], onDisk: { "a.npk": null } };
+    answerWith(200, JSON.stringify(list), "application/json");
+    expect(await fetchFiles(["a.npk"])).toEqual(list);
+    const init = vi.mocked(fetch).mock.calls[0]?.[1];
+    expect(init?.body).toBe('{"watch":["a.npk"]}');
+  });
+
+  it("tells a daemon with another key from none", async () => {
+    answerWith(401, "", "text/plain");
+    expect(await fetchFiles()).toBe("refused");
+    answerWith(500, "", "text/plain");
+    expect(await fetchFiles()).toBe("unreachable");
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
+    expect(await fetchFiles()).toBe("unreachable");
+  });
+});
+
+describe("the project a page is of", () => {
+  it("goes with every request, so that a daemon of another one refuses it", async () => {
+    vi.resetModules();
+    const client = await import("./apiClient.js");
+    stubTab("http://127.0.0.1:4000/");
+    const sent: (string | null)[] = [];
+    let answer: { status: number; body: unknown } = {
+      status: 200,
+      body: { workspace: "aaaa0001", workspaceRoot: "/p/one", files: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        sent.push(new Headers(init.headers).get("x-nitpick-workspace"));
+        return new Response(JSON.stringify(answer.body), { status: answer.status });
+      }),
+    );
+    expect(await client.fetchFiles()).toHaveProperty("workspaceRoot", "/p/one");
+    await client.fetchFile("a.npk");
+    answer = {
+      status: 412,
+      body: { error: "This page is of another project.", workspaceRoot: "/p/two" },
+    };
+    expect(await client.fetchFiles()).toEqual({ otherProject: "/p/two" });
+    expect(await client.saveFile("a.npk", "x", "")).toEqual({
+      error: "This page is of another project.",
+    });
+    // What it is of does not change by asking again.
+    answer = { status: 200, body: { workspace: "bbbb0002", workspaceRoot: "/p/two", files: [] } };
+    await client.fetchFiles();
+    await client.fetchFiles();
+    expect(sent).toEqual([null, ...Array(5).fill("aaaa0001")]);
+  });
+});
+
 describe("the workbench token comes from the address, not the page", () => {
   it("keeps the token for the tab, clears it from the address, and sends it", async () => {
     const tab = stubTab("http://127.0.0.1:4000/?x=1#token=abc123");
-    adoptUiToken();
+    expect(adoptUiToken()).toBe(true);
     expect(tab.stored.get("nitpick-ui-token")).toBe("abc123");
     expect(tab.replaced).toEqual(["/?x=1"]);
     const fetch = vi.fn(
@@ -85,7 +153,7 @@ describe("the workbench token comes from the address, not the page", () => {
   it("keeps the stored token when the address has none, as after a reload", () => {
     const tab = stubTab("http://127.0.0.1:4000/");
     tab.stored.set("nitpick-ui-token", "kept");
-    adoptUiToken();
+    expect(adoptUiToken()).toBe(false);
     expect(tab.stored.get("nitpick-ui-token")).toBe("kept");
     expect(tab.replaced).toEqual([]);
   });
@@ -110,5 +178,33 @@ describe("a subsumption check that has no answer", () => {
     stubTab("http://127.0.0.1:4000/");
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
     expect(await evalLimitSamples("x", {})).toHaveProperty("error");
+  });
+});
+
+describe("the chat", () => {
+  const chat = { threadId: "a b", revision: "7-ff", threads: [], messages: [], proposals: [] };
+  const asked = () => vi.mocked(fetch).mock.calls[0]?.[0];
+
+  it("is not sent again while it is what the page shows", async () => {
+    const same = { threadId: "a b", revision: "7-ff", unchanged: true };
+    answerWith(200, JSON.stringify(same), "application/json");
+    expect(await fetchChat("a b", chat)).toBe("unchanged");
+    expect(asked()).toBe("/api/workbench/chat?threadId=a+b&revision=7-ff");
+  });
+
+  it("is sent whole for a thread that is not shown yet", async () => {
+    answerWith(200, JSON.stringify(chat), "application/json");
+    expect(await fetchChat("a b", { ...chat, threadId: "other" })).toEqual(chat);
+    expect(asked()).toBe("/api/workbench/chat?threadId=a+b");
+  });
+});
+
+describe("local models", () => {
+  it("tells an Ollama with no models from no Ollama", async () => {
+    const answer = (body: object) => answerWith(200, JSON.stringify(body), "application/json");
+    answer({ models: [], reachable: true });
+    expect(await fetchOllamaModels()).toEqual([]);
+    answer({ models: [], reachable: false, detail: "Ollama unreachable: refused" });
+    expect(await fetchOllamaModels()).toBeNull();
   });
 });

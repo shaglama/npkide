@@ -3,10 +3,13 @@
 
 Checks that need the compiler, Z3 or LLVM 20 run when the daemon's doctor finds
 them and are listed as skipped otherwise, so a green run says what it covered.
+With NITPICK_REQUIRE_TOOLS=1 a check that cannot run is a failure instead.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -21,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 NITPICKD = Path(os.environ.get("NITPICK_BIN_DIR", REPO_ROOT / "target" / "debug")) / "nitpickd"
 UI_DIST = Path(os.environ.get("ANVIL_DIST", REPO_ROOT / "apps" / "nitpick-ide" / "dist"))
 HELLO_SRC = REPO_ROOT / "fixtures" / "npk" / "01_hello.npk"
+TOOLS_REQUIRED = os.environ.get("NITPICK_REQUIRE_TOOLS", "") not in ("", "0")
 
 
 UI_TOKEN = ""
@@ -46,6 +50,52 @@ def http_req(
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")
+
+
+def running(mark: str) -> list[str]:
+    """The command lines of every process started with `mark` in an argument."""
+    found = []
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            line = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if mark in line:
+            found.append(line)
+    return found
+
+
+def wait_for(done: Callable[[], bool], what: str) -> None:
+    deadline = time.monotonic() + 30
+    while not done():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.05)
+
+
+def check_abandoned_runs(base_url: str, ws: Path) -> None:
+    """A program without an end stops with the request that started it."""
+    text = (REPO_ROOT / "packaging" / "onboarding" / "trapdemo.npk").read_text(encoding="utf-8")
+    text = text.replace("mod:trapdemo;", "mod:endless;").replace(
+        "int32:r = second(zero) ?| 0i32;",
+        "int32:r = second(1i32) ?| 0i32;\n    while (zero < 99i32) unbounded { r = 1i32; }",
+    )
+    (ws / "endless.npk").write_text(text, encoding="utf-8")
+    mark = f"abandoned-{ws.name}"
+    body = json.dumps({
+        "relPath": "endless.npk", "args": [mark],
+        "expectedBaseSha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    })
+    host = base_url.removeprefix("http://")
+    for action, program in (("trap", "/prog_-O0"), ("diffopt", "/program")):
+        conn = http.client.HTTPConnection(host, timeout=30)
+        conn.request("POST", f"/api/workbench/{action}", body,
+                     {"Content-Type": "application/json", "x-nitpick-ui-token": UI_TOKEN})
+        # The program itself, not the debugger that is given its arguments.
+        wait_for(lambda: any(f"{program}\0{mark}" in line for line in running(mark)),
+                 f"{action} never ran the program")
+        conn.close()
+        wait_for(lambda: not running(mark), f"{action} left a process: {running(mark)}")
+    (ws / "endless.npk").unlink()
 
 
 def check_transports() -> None:
@@ -195,12 +245,17 @@ def main() -> None:
                 doctor[tool]["ok"] is True for tool in ("npkrt.o", "llc", "opt", "ld_lld")
             )
             skipped: list[str] = []
+
+            def skip(what: str) -> None:
+                assert not TOOLS_REQUIRED, f"NITPICK_REQUIRE_TOOLS is set, but not checked: {what}"
+                skipped.append(what)
+
             if not have_npkc:
-                skipped.append("compiler analysis, diagnostics and gated checks (no npkc)")
+                skip("compiler analysis, diagnostics and gated checks (no npkc)")
             if not have_z3:
-                skipped.append("Z3 obligations (no npkc or z3)")
+                skip("Z3 obligations (no npkc or z3)")
             if not have_llvm:
-                skipped.append("-O0/-O2 comparison (no npkc, npkrt.o or LLVM 20 tools)")
+                skip("-O0/-O2 comparison (no npkc, npkrt.o or LLVM 20 tools)")
 
             st, files_txt = http_req(f"{base_url}/api/workbench/files")
             assert st == 200 and "hello.npk" in json.loads(files_txt)["files"]
@@ -216,7 +271,9 @@ def main() -> None:
                 f"{base_url}/api/workbench/docs/section?id={d142_card['sectionId']}"
             )
             d142 = json.loads(section_txt)
-            assert st == 200 and d142["markdown"].startswith(d142_card["markdownExcerpt"])
+            excerpt = d142_card["markdownExcerpt"]
+            assert excerpt.endswith("…"), excerpt
+            assert st == 200 and d142["markdown"].startswith(excerpt.rstrip(" \n…"))
             assert len(d142["markdown"]) > 4000 and "InvariantViolated" in d142["markdown"]
             st, _ = http_req(f"{base_url}/api/workbench/docs/section?id=999999")
             assert st == 404
@@ -274,7 +331,31 @@ def main() -> None:
                 body={"relPath": "hello.npk", "content": hello_text, "fnName": "main"},
             )
             bor_json = json.loads(bor_txt)
-            assert st == 200 and bor_json["borrows"]["fnName"] == "main" and "main" in bor_json["functions"]
+            assert st == 200 and bor_json["borrows"]["fnName"] == "main"
+            assert "main" in [f["name"] for f in bor_json["functions"]]
+
+            # The function around a line, in an `impl` too. What the compiler
+            # said of the same text replaces the reports read from it.
+            impl_src = (
+                "mod:claims;\nstruct:Box = { int32:v; };\n"
+                "impl:Box = {\n    func:get = int32(Self->:self) never fails {\n"
+                "        int32:x = 1i32;\n        int32->:w = $$m x;\n"
+                "        x = 2i32;\n        pass <-w;\n    };\n};\n"
+            )
+            impl_req = {"relPath": "claims.npk", "content": impl_src, "line": 7}
+            st, est_txt = http_req(
+                f"{base_url}/api/workbench/borrows", method="POST", body=impl_req
+            )
+            est_json = json.loads(est_txt)
+            assert st == 200 and est_json["borrows"]["fnName"] == "Box.get"
+            assert est_json["functions"] == [{"name": "Box.get", "startLine": 4, "endLine": 9}]
+            assert [v["code"] for v in est_json["borrows"]["escapeViolations"]] == ["NITPICK-BORROW-013"]
+            st, clean_txt = http_req(
+                f"{base_url}/api/workbench/borrows",
+                method="POST",
+                body={**impl_req, "cleanExit": True, "diagnostics": []},
+            )
+            assert st == 200 and json.loads(clean_txt)["borrows"]["escapeViolations"] == []
 
             rules_src = (
                 "Rules<int32>:r_sub = { $ >= 1i32, $ <= 10i32 };\n"
@@ -369,7 +450,7 @@ def main() -> None:
                 assert bad_json["failsafe"] is None and not bad_json["armEdits"]
                 assert "before reporting reachability" in bad_json["sectionErrors"]["failsafe"]
                 assert bad_json["diagnostics"][0]["relPath"] == "hello.npk"
-                assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhexu8"
+                assert bad_json["quickfixes"][0]["edits"][0]["newText"] == "0FFhex"
 
                 # Open sibling drafts, including brand-new modules, participate
                 # only in this analysis. Neither the disk nor MCP sees a write.
@@ -381,6 +462,12 @@ def main() -> None:
                 st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", req)
                 assert st == 200 and json.loads(response)["cleanExit"], response
                 assert not (ws / "helper.npk").exists()
+                # A call whose result is left over is written as its function
+                # needs, which is declared in another draft.
+                left_over = with_import.replace("exit raw answer();", "answer();\n    exit 0i32;")
+                st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {**req, "content": left_over})
+                titles = [fix["title"] for fix in json.loads(response)["quickfixes"]]
+                assert st == 200 and titles == ["Throw its value away: `discard(raw answer());`"], titles
                 st, response = http_req(f"{base_url}/api/workbench/analyze", "POST", {
                     "relPath": "hello.npk", "content": with_import,
                 })
@@ -453,6 +540,26 @@ def main() -> None:
                 assert [(f["function"], f["declaredAtLine"]) for f in report["frames"]] == [
                     ("third", 3), ("second", 7), ("main", 12)
                 ], report
+                assert report["errorName"] == "DivByZero", report
+                assert [(s["file"], s["line"], s["source"]) for s in report["errorPath"]] == [
+                    ("trapdemo.npk", 4, "pass 100i32 / d;")
+                ], report
+                # Files are named from the workspace, wherever the program lies.
+                (ws / "deep" / "lib").mkdir(parents=True)
+                library = "mod:helper;\npub func:third = int32(int32:d) {\n    pass 100i32 / d;\n};\n"
+                (ws / "deep" / "lib" / "helper.npk").write_text(library, encoding="utf-8")
+                nested = src.read_text(encoding="utf-8").replace("mod:trapdemo;", "mod:app;")
+                start, end = nested.index("func:third"), nested.index("func:second")
+                nested = nested[:start] + 'use "./lib/helper.npk".*;\n' + nested[end:]
+                (ws / "deep" / "app.npk").write_text(nested, encoding="utf-8")
+                st, response = http_req(f"{base_url}/api/workbench/trap", "POST", {
+                    "relPath": "deep/app.npk",
+                    "expectedBaseSha256": hashlib.sha256(nested.encode("utf-8")).hexdigest(),
+                })
+                report = json.loads(response)
+                assert st == 200 and report["errorPath"][0]["file"] == "deep/lib/helper.npk", report
+                assert report["frames"][0]["declaredInFile"] == "deep/lib/helper.npk", report
+                assert report["frames"][0]["moduleLine"] == 2, report
                 # Passing program args ["one"] exercises trapdemo's clean exit 101.
                 st, clean_resp = http_req(f"{base_url}/api/workbench/trap", "POST", {
                     "relPath": "trapdemo.npk",
@@ -461,8 +568,9 @@ def main() -> None:
                 })
                 clean_rep = json.loads(clean_resp)
                 assert st == 200 and not clean_rep["trapped"] and clean_rep["exitStatus"] == 101, clean_rep
+                check_abandoned_runs(base_url, ws)
             else:
-                skipped.append("trap backtrace (no compiler, runtime, LLVM or LLDB)")
+                skip("trap backtrace (no compiler, runtime, LLVM or LLDB)")
 
             if have_llvm:
                 # 5. Real -O0 vs -O2 dual-opt runner. A program that fails into its
@@ -483,7 +591,9 @@ def main() -> None:
                     method="POST",
                     body={"relPath": "hello.npk"},
                 )
-                assert st == 200 and json.loads(diff_txt)["identicalBehavior"] is True
+                same = json.loads(diff_txt)
+                assert st == 200 and same["identicalBehavior"] is True and same["differsIn"] == [], same
+                assert same["legO0"]["stdoutBytes"] == len(same["legO0"]["stdout"]), same
 
             # 6. Full MCP 2026-07-28 security & chat/diff tests
             st, _ = http_req(f"{base_url}/mcp", method="GET")
@@ -671,7 +781,7 @@ def main() -> None:
             ), templates
 
             # The reference: a result's section comes back whole, by id or as a page.
-            hit = call("nitpick.docs.lookup", {"query": "D-142 npk_trap route"})[0]
+            hit = call("nitpick.docs.lookup", {"query": "D-142 npk_trap route"})["results"][0]
             whole = call("nitpick.docs.lookup", {"sectionId": hit["sectionId"]})
             assert whole["title"] == hit["title"] and whole["markdown"] == d142["markdown"]
             page = mcp("resources/read", {"uri": "nitpick://docs/spec/D-142%20npk_trap%20route"})
@@ -700,6 +810,9 @@ def main() -> None:
             assert json.loads(ctx_txt)["reveal"] == {"seq": 1, "relPath": "draft.npk", "line": 1, "col": 3}
             if have_llvm:
                 assert call("ide.pane.get_snapshot", {"pane": "diffopt"})["relPath"] == "hello.npk"
+            if have_llvm and doctor["lldb"]["ok"]:
+                traced = call("ide.pane.get_snapshot", {"pane": "trap"})
+                assert traced["relPath"] == "trapdemo.npk" and traced["exitStatus"] == 101, traced
 
             if have_npkc:
                 # 8. A file in a subfolder: the compiler names it `main.npk`, the workbench by its path.

@@ -1,0 +1,4 @@
+mod:helper;
+
+/// Two times `n`.
+pub func:twice = int32(int32:n) never fails { pass n +% n; };

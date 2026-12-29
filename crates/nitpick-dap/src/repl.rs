@@ -70,43 +70,96 @@ pub fn format_value(raw_bytes_hex: &str, nitpick_type: &str) -> StructuredDebugV
     // ordinary bit patterns, not zero, which is what an i64-only parse
     // used to report for them.
     let parsed = u64::from_str_radix(&cleaned, 16).ok();
-    let (summary, mut children) = match parsed {
+    let summary = match parsed {
         Some(bits) => {
-            let val = bits as i64;
-            let summary = match nitpick_type {
-                "trit" | "tryte" | "npk::Trit" | "npk::Tryte" => {
-                    format!("{} ({val})", to_balanced_ternary(val))
-                }
-                "nit" | "nyte" | "npk::Nit" | "npk::Nyte" => {
-                    format!("{} ({val})", to_balanced_nonary(val))
-                }
-                "int8" => format!("{} ({cleaned}hex)", (bits as u8) as i8),
-                "int16" => format!("{} ({cleaned}hex)", (bits as u16) as i16),
-                "int32" => format!("{} ({cleaned}hex)", (bits as u32) as i32),
-                "int64" => format!("{val} ({cleaned}hex)"),
-                "uint8" => format!("{} ({cleaned}hex)", bits as u8),
-                "uint16" => format!("{} ({cleaned}hex)", bits as u16),
-                "uint32" => format!("{} ({cleaned}hex)", bits as u32),
-                "uint64" => format!("{bits} ({cleaned}hex)"),
-                t if t.contains("Handle") => format!(
-                    "Handle(slot={}, gen={})",
-                    bits & 0xFFFF,
-                    (bits >> 32) & 0xFFFF
-                ),
-                t if t.contains("Result") => format!("pass({val})"),
-                _ => format!("{cleaned}hex ({bits})"),
+            // The value a type of `width` bits holds, sign included.
+            let signed = |width: u32| (bits << (64 - width)) as i64 >> (64 - width);
+            // The smallest number stands for a failed calculation.
+            let or_err = |width: u32, show: &dyn Fn(i64) -> String| match signed(width) {
+                v if v == i64::MIN >> (64 - width) => "ERR".to_owned(),
+                v => show(v),
             };
-            (summary, Vec::new())
+            let ternary = |v: i64| format!("{} ({v})", to_balanced_ternary(v));
+            let nonary = |v: i64| format!("{} ({v})", to_balanced_nonary(v));
+            let whole = |v: &dyn std::fmt::Display| format!("{v} ({cleaned}hex)");
+            let plain = |v: i64| whole(&v);
+            match nitpick_type {
+                "trit" | "npk::Trit" => or_err(8, &ternary),
+                "tryte" | "npk::Tryte" => or_err(16, &ternary),
+                "nit" | "npk::Nit" => or_err(8, &nonary),
+                "nyte" | "npk::Nyte" => or_err(16, &nonary),
+                "tbb8" => or_err(8, &plain),
+                "tbb16" => or_err(16, &plain),
+                "tbb32" => or_err(32, &plain),
+                "tbb64" => or_err(64, &plain),
+                "int8" => plain(signed(8)),
+                "int16" => plain(signed(16)),
+                "int32" => plain(signed(32)),
+                "int64" => plain(signed(64)),
+                "uint8" => whole(&(bits as u8)),
+                "uint16" => whole(&(bits as u16)),
+                "uint32" => whole(&(bits as u32)),
+                "uint64" => whole(&bits),
+                "flt32" => whole(&f32::from_bits(bits as u32)),
+                "flt64" => whole(&f64::from_bits(bits)),
+                "bool" => whole(&(bits & 1 == 1)),
+                t if t.contains("CompactHandle") => {
+                    format!("Handle(slot={}, gen={})", bits as u32, bits >> 32)
+                }
+                _ => format!("{cleaned}hex ({bits})"),
+            }
         }
-        None => (
-            format!("{cleaned}hex (not a 64-bit hex value)"),
-            vec![("error".to_owned(), "unparsable hex".to_owned())],
-        ),
+        None => format!("{cleaned}hex (not a 64-bit hex value)"),
     };
+    let mut children = Vec::new();
+    if parsed.is_none() {
+        children.push(("error".to_owned(), "unparsable hex".to_owned()));
+    }
     children.push(("raw_hex".to_owned(), raw_bytes_hex.to_owned()));
     StructuredDebugValue {
         display_summary: summary,
         nitpick_type: nitpick_type.to_owned(),
         children,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_has_the_width_of_its_type() {
+        for (bits, of, shown) in [
+            // A `tryte` is kept in 16 bits. This is -1, not 65535.
+            ("0xFFFF", "tryte", "0Ttri (-1)"),
+            ("0x05", "tryte", "1TTtri (5)"),
+            ("0xFF", "trit", "0Ttri (-1)"),
+            ("0xFFFE", "nyte", "0Bnon (-2)"),
+            ("0xFC", "nit", "0Dnon (-4)"),
+            ("0xFFFFFFFFFFFFFFFE", "npk::Nyte", "0Bnon (-2)"),
+            ("0x8000", "tryte", "ERR"),
+            ("0x80", "nit", "ERR"),
+            ("0x80", "tbb8", "ERR"),
+            ("0x80", "tbb16", "128 (80hex)"),
+            ("0x8000000000000000", "tbb64", "ERR"),
+            ("0x80", "int8", "-128 (80hex)"),
+            ("0xFFFF_FFFF", "int32", "-1 (FFFFFFFFhex)"),
+            ("0xFFFF_FFFF", "uint32", "4294967295 (FFFFFFFFhex)"),
+            ("0xFFFFFFFF", "int64", "4294967295 (FFFFFFFFhex)"),
+            ("0x3ff8000000000000", "flt64", "1.5 (3ff8000000000000hex)"),
+            ("0xc0200000", "flt32", "-2.5 (c0200000hex)"),
+            ("0x1", "bool", "true (1hex)"),
+            (
+                "0x0001000200030004",
+                "CompactHandle<Node>",
+                "Handle(slot=196612, gen=65538)",
+            ),
+            // Nothing in 64 bits says whether a `Result` has failed.
+            ("0x2a", "Result<int32>", "2ahex (42)"),
+        ] {
+            assert_eq!(format_value(bits, of).display_summary, shown, "{bits} {of}");
+        }
+        let bad = format_value("0xZZ", "int8");
+        assert_eq!(bad.children[0].0, "error");
     }
 }

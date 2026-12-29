@@ -12,6 +12,12 @@ use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+/// The protocol versions this server speaks, newest first. 2025-06-18 asks
+/// for nothing the server does otherwise than under 2025-11-25, and agents
+/// built on older libraries still open with it.
+pub(crate) const MCP_VERSIONS: [&str; 3] =
+    [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25, "2025-06-18"];
+
 pub fn validate_loopback_bind(addr: IpAddr) -> ProtoResult<()> {
     if !addr.is_loopback() {
         return Err(NitpickProtoError::McpNonLoopbackForbidden {
@@ -178,8 +184,8 @@ fn write_private(path: &Path, data: &str) -> ProtoResult<()> {
 }
 
 /// The eight hex digits that name a workspace's files in the runtime
-/// directory, from the workspace's canonical path.
-fn workspace_tag(workspace_root: &Path) -> String {
+/// directory, and the workspace to its page, from its canonical path.
+pub(crate) fn workspace_tag(workspace_root: &Path) -> String {
     let mut hash = Sha256::new();
     hash.update(workspace_root.display().to_string().as_bytes());
     hex::encode(hash.finalize())[..8].to_owned()
@@ -256,7 +262,7 @@ pub fn write_session_and_token_files(
         "pid": std::process::id(),
         "unixSocket": socket,
         "bearerTokenFile": token_path.display().to_string(),
-        "supportedMcpVersions": [MCP_VERSION_2026_07_28, MCP_VERSION_2025_11_25]
+        "supportedMcpVersions": MCP_VERSIONS
     });
     if let Some(endpoint) = http_endpoint {
         session_json["httpEndpoint"] = serde_json::json!(endpoint);
@@ -348,7 +354,7 @@ pub fn validate_mcp_header_parity(
     body_tool_name: Option<&str>,
 ) -> Result<(), (i32, String)> {
     if let Some(ver) = proto_ver_header {
-        if ver != MCP_VERSION_2026_07_28 && ver != MCP_VERSION_2025_11_25 {
+        if !MCP_VERSIONS.contains(&ver) {
             return Err((
                 MCP_ERR_HEADER_BODY_MISMATCH,
                 format!("unsupported MCP-Protocol-Version `{ver}`"),

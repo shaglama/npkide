@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod doctor;
+mod names;
 pub mod tools;
 pub mod transport;
 
@@ -11,6 +12,7 @@ pub use crate::auth::{
     generate_ephemeral_token_hex, remove_session_and_token_files, validate_loopback_bind,
     write_session_and_token_files,
 };
+pub use crate::names::Names;
 pub use crate::transport::{build_router, workbench_link, AppState, UI_TOKEN_HEADER};
 pub use nitpick_hir::apply_user_toolchain;
 
@@ -204,6 +206,74 @@ mod tests {
         // 7. Non-loopback bind refused
         assert!(auth::validate_loopback_bind("0.0.0.0".parse()?).is_err());
         assert!(auth::validate_loopback_bind("127.0.0.1".parse()?).is_ok());
+        Ok(())
+    }
+
+    /// A client offers the newest version it knows. The answer to one this
+    /// server does not have is one it does have, not an error: the client
+    /// decides whether it can go on.
+    #[tokio::test]
+    async fn initialize_settles_on_a_version() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let token = "deadbeef".repeat(8);
+        let app = build_router(AppState::build_with_state(
+            dir.path().to_path_buf(),
+            token.clone(),
+            None,
+            dir.path().join("state"),
+        )?);
+        let post = |header: Option<&'static str>, body: Value| {
+            let app = app.clone();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"));
+            if let Some(version) = header {
+                request = request.header("mcp-protocol-version", version);
+            }
+            async move {
+                let res = app
+                    .oneshot(request.body(Body::from(body.to_string()))?)
+                    .await?;
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+                Ok::<_, Box<dyn std::error::Error>>((
+                    status,
+                    serde_json::from_slice::<Value>(&bytes)?,
+                ))
+            }
+        };
+        for (asked, settled) in [
+            ("2025-11-25", "2025-11-25"),
+            ("2025-06-18", "2025-06-18"),
+            ("2024-11-05", "2025-11-25"),
+            ("2031-01-01", "2025-11-25"),
+            ("2026-07-28", "2026-07-28"),
+        ] {
+            let (_, answer) = post(
+                None,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": asked}}),
+            )
+            .await?;
+            assert_eq!(answer["result"]["protocolVersion"], settled, "{asked}");
+        }
+        // The version that was settled on is then named with each request.
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let (status, _) = post(Some("2025-06-18"), ping.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post(Some("2024-11-05"), ping).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // 2026-07-28 has no such handshake and names the version in `_meta`.
+        let discover = json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover", "params":
+            {"_meta": {"io.modelcontextprotocol/protocolVersion": "2031-01-01"}}});
+        let (_, refused) = post(None, discover).await?;
+        assert_eq!(refused["error"]["code"], -32022, "{refused}");
+        assert_eq!(refused["error"]["data"]["requested"], "2031-01-01");
+        assert!(refused["error"]["data"]["supported"]
+            .as_array()
+            .is_some_and(|known| known.contains(&json!("2026-07-28"))));
         Ok(())
     }
 
@@ -433,6 +503,508 @@ mod tests {
         let huge = json!({"content": "x".repeat(transport::SOURCE_BODY_LIMIT + 1)}).to_string();
         let (status, _) = post_json(&app, &token, "/api/workbench/format", huge).await?;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
+
+    /// With a range, formatting answers what to change in those lines and
+    /// leaves the others alone.
+    #[tokio::test]
+    async fn a_selection_is_formatted_on_its_own() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, _dist, app, token) = served_workbench()?;
+        let content = "mod:a;\nint32:x=1i32;\nint32:y=2i32;\n";
+        let ask = |line: u32| {
+            let range = json!({"startLine": line, "startCol": 1, "endLine": line, "endCol": 13});
+            json!({"content": content, "range": range}).to_string()
+        };
+        let (status, answer) = post_json(&app, &token, "/api/workbench/format", ask(2)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let around = |col: u32| {
+            json!({"newText": " ", "range":
+                {"startLine": 2, "startCol": col, "endLine": 2, "endCol": col}})
+        };
+        assert_eq!(answer["edits"], json!([around(8), around(9)]));
+        let (status, answer) = post_json(&app, &token, "/api/workbench/format", ask(1)).await?;
+        assert_eq!((status, &answer["edits"]), (StatusCode::OK, &json!([])));
+        Ok(())
+    }
+
+    /// The editor of the workbench asks what a language server is asked, of
+    /// the text in its window, its other drafts and the project's files.
+    #[tokio::test]
+    async fn the_editor_follows_names_through_the_project() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let util = "mod:util;\n// Twice a number.\npub func:twice = int32(int32:n) {\n    pass n + n;\n};\npub func:thrice = int32(int32:n) { pass n; };\n";
+        std::fs::create_dir(dir.path().join("src"))?;
+        std::fs::write(dir.path().join("src/util.npk"), util)?;
+        let main = "mod:main;\nuse \"./util.npk\".{twice};\nfunc:main = int32() {\n    int32:four = raw twice(2i32);\n    exit four;\n};\n";
+        std::fs::write(dir.path().join("src/main.npk"), "mod:main;\n")?;
+        // A place is written as `file:line:column` and what is asked as an object.
+        let ask = |rel: &str, text: &str, place: &str, more: Value| {
+            let offset = text.find(place).unwrap_or(text.len());
+            let line = text[..offset].matches('\n').count() + 1;
+            let col = offset - text[..offset].rfind('\n').map_or(0, |at| at + 1) + 1;
+            let mut body = json!({"relPath": rel, "content": text, "line": line, "col": col});
+            for (key, value) in more.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, "/api/workbench/names", body.to_string()).await }
+        };
+        let main_asks = |place: &'static str, more: Value| ask("src/main.npk", main, place, more);
+
+        let (status, at) = main_asks("twice(2", json!({"ask": "definition"})).await?;
+        assert_eq!(status, StatusCode::OK, "{at}");
+        assert_eq!(
+            at,
+            json!({"places": [{
+                "relPath": "src/util.npk",
+                "range": {"startLine": 3, "startCol": 10, "endLine": 3, "endCol": 15},
+                "line": "pub func:twice = int32(int32:n) {",
+            }]})
+        );
+        let (_, at) = main_asks("twice(2", json!({"ask": "references"})).await?;
+        let files: Vec<&Value> = at["places"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| &p["relPath"])
+            .collect();
+        assert_eq!(files, ["src/main.npk", "src/main.npk", "src/util.npk"]);
+
+        let (_, call) = main_asks("2i32", json!({"ask": "signature"})).await?;
+        assert_eq!(
+            (&call["label"], &call["parameters"], &call["active"]),
+            (
+                &json!("pub func:twice = int32(int32:n)"),
+                &json!([[23, 30]]),
+                &json!(0)
+            ),
+            "{call}"
+        );
+        let (_, marked) = main_asks("four;", json!({"ask": "highlights"})).await?;
+        assert_eq!(
+            marked["highlights"],
+            json!([
+                {"range": {"startLine": 4, "startCol": 11, "endLine": 4, "endCol": 15}, "written": true},
+                {"range": {"startLine": 5, "startCol": 10, "endLine": 5, "endCol": 14}, "written": false},
+            ])
+        );
+        let (_, tree) = main_asks("", json!({"ask": "outline"})).await?;
+        assert_eq!(tree["outline"][0]["name"], "main", "{tree}");
+        assert_eq!(tree["outline"][0]["kind"], "function", "{tree}");
+
+        let (_, names) = main_asks("", json!({"ask": "colours"})).await?;
+        assert_eq!(
+            names["colours"].as_array().map(|n| &n[n.len() - 3..]),
+            Some(
+                &[
+                    json!([4, 11, 4, "variable", true, false]),
+                    json!([4, 22, 5, "function", false, false]),
+                    json!([5, 10, 4, "variable", false, false]),
+                ][..]
+            ),
+            "{names}"
+        );
+
+        // A name that is not imported is offered with the import it needs.
+        let typed = main.replace("exit four", "exit raw thri");
+        let after = typed.replace("exit raw thri", "exit raw thri|");
+        let (_, offered) = ask(
+            "src/main.npk",
+            &typed,
+            "thri;",
+            json!({"ask": "completion", "col": after.lines().nth(4).and_then(|l| l.find('|')).unwrap_or(0) + 1}),
+        )
+        .await?;
+        let first = &offered["candidates"][0];
+        assert_eq!(
+            (&first["label"], &first["kind"], &first["import"]["newText"]),
+            (&json!("thrice"), &json!("function"), &json!(", thrice")),
+            "{offered}"
+        );
+        assert_eq!(
+            offered["range"],
+            json!({"startLine": 5, "startCol": 14, "endLine": 5, "endCol": 18})
+        );
+
+        // A rename answers with every file's edits and writes none of them.
+        let (_, name) = main_asks("twice(2", json!({"ask": "renameable"})).await?;
+        assert_eq!(name["name"], "twice", "{name}");
+        let (_, renamed) =
+            main_asks("twice(2", json!({"ask": "rename", "newName": "double"})).await?;
+        let counts: Vec<(&Value, usize)> = renamed["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| (&f["relPath"], f["edits"].as_array().map_or(0, Vec::len)))
+            .collect();
+        assert_eq!(
+            counts,
+            [(&json!("src/main.npk"), 2), (&json!("src/util.npk"), 1)]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/util.npk"))?,
+            util
+        );
+        for refused in [json!("pass"), json!("not a name")] {
+            let (status, why) =
+                main_asks("twice(2", json!({"ask": "rename", "newName": refused})).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(why["refused"].as_str().is_some_and(|w| !w.is_empty()));
+        }
+
+        // Unsaved text of another file counts, and so does a file just saved.
+        let draft = util.replace("twice", "doubled");
+        let drafts = json!({"src/util.npk": draft});
+        let (_, found) = ask(
+            "",
+            "",
+            "",
+            json!({"ask": "find", "query": "doub", "moduleDrafts": drafts}),
+        )
+        .await?;
+        assert_eq!(found["found"][0]["name"], "doubled", "{found}");
+        assert_eq!(found["found"][0]["relPath"], "src/util.npk", "{found}");
+        assert_eq!(found["more"], false);
+        let saved = json!({"relPath": "late.npk", "content": "mod:late;\nerror:Lately;\n",
+                           "saveToDisk": true, "expectedBaseSha256": ""});
+        let (status, _) = post_json(&app, &token, "/api/workbench/file", saved.to_string()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (_, found) = ask("", "", "", json!({"ask": "find", "query": "Lately"})).await?;
+        assert_eq!(found["found"][0]["relPath"], "late.npk", "{found}");
+
+        // The pointer shows how a name is declared, with its comment.
+        let hover = json!({"relPath": "src/main.npk", "content": main, "line": 4, "col": 23});
+        let (_, shown) = post_json(&app, &token, "/api/workbench/hover", hover.to_string()).await?;
+        let text = shown["markdown"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("pub func:twice = int32(int32:n)")
+                && text.contains("Twice a number.")
+                && text.contains("Declared in `src/util.npk`"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown["range"],
+            json!({"startLine": 4, "startCol": 22, "endLine": 4, "endCol": 27})
+        );
+        assert_eq!(shown["sectionId"], Value::Null);
+        // Below the functions the language itself calls, what the reference
+        // says about them, with the section to read on in.
+        let failsafe = json!({"content": "func:failsafe = int32(Error:e) { exit 1i32; };", "line": 1, "col": 8});
+        let (_, shown) =
+            post_json(&app, &token, "/api/workbench/hover", failsafe.to_string()).await?;
+        let text = shown["markdown"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("Every program has exactly one `failsafe` function"),
+            "{shown}"
+        );
+        assert!(shown["sectionId"].is_u64(), "{shown}");
+
+        // Only files of the workspace can be asked about.
+        for rel in ["../out.npk", "/etc/passwd", "notes.md"] {
+            let (status, answer) = ask(rel, "", "", json!({"ask": "outline"})).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rel}: {answer}");
+            let drafts = json!({rel: "x"});
+            let (status, _) = ask(
+                "src/main.npk",
+                main,
+                "",
+                json!({"ask": "outline", "moduleDrafts": drafts}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "draft {rel}");
+        }
+        Ok(())
+    }
+
+    async fn get_json(
+        app: &axum::Router,
+        token: &str,
+        uri: &str,
+    ) -> Result<(StatusCode, Value), Box<dyn std::error::Error>> {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(UI_TOKEN_HEADER, token)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
+    /// Most people run no Ollama. That is an answer, not a failure of the
+    /// server: a 502 is written to the browser's console as an error each
+    /// time the page loads.
+    #[tokio::test]
+    async fn no_ollama_is_an_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let dist = tempfile::tempdir()?;
+        std::fs::write(dist.path().join("index.html"), "<html></html>")?;
+        // A port that was just free, so that nothing answers on it.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let mut state = AppState::build_with_state(
+            dir.path().to_path_buf(),
+            "cafebabe".repeat(8),
+            Some(dist.path().to_path_buf()),
+            dir.path().join("state"),
+        )?;
+        state.outbound = std::sync::Arc::new(nitpick_harness_out::OutboundHarnessService::new(
+            closed.to_string(),
+            1.0,
+            0,
+        ));
+        let token = state.ui_token.clone();
+        let app = build_router(state);
+        let (status, answer) = get_json(&app, &token, "/api/workbench/ollama").await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["reachable"], false);
+        assert_eq!(answer["models"], json!([]));
+        assert!(
+            answer["detail"]
+                .as_str()
+                .is_some_and(|why| why.contains("Ollama")),
+            "{answer}"
+        );
+        Ok(())
+    }
+
+    /// The file list has a limit. What it leaves out must be the deepest
+    /// files and those in hidden folders, and the list must say it is cut.
+    #[tokio::test]
+    async fn a_file_list_cut_short_says_so() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let write = |rel: &str| -> std::io::Result<()> {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap_or(dir.path()))?;
+            std::fs::write(path, "")
+        };
+        write("zz/last.npk")?;
+        write("src/main.npk")?;
+        write(".github/notes.md")?;
+        let (_, whole) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(
+            whole["files"],
+            json!([".github/notes.md", "src/main.npk", "zz/last.npk"])
+        );
+        assert_eq!(whole["truncated"], false);
+
+        for n in 0..transport::MAX_LISTED_FILES {
+            write(&format!("aa/deep/m{n}.npk"))?;
+            write(&format!(".cache/x/m{n}.md"))?;
+        }
+        let (_, cut) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(cut["truncated"], true);
+        let files: Vec<&str> = cut["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(files.len(), transport::MAX_LISTED_FILES);
+        assert!(files.contains(&"src/main.npk") && files.contains(&"zz/last.npk"));
+        assert!(!files.iter().any(|f| f.starts_with(".cache/")));
+        assert!(files.is_sorted());
+        Ok(())
+    }
+
+    /// What builds and package managers write is left out, and a folder of the
+    /// project that is only called `build` is not.
+    #[tokio::test]
+    async fn the_file_list_leaves_out_what_tools_write() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        for rel in [
+            "nitpick.toml",
+            "src/main.npk",
+            "src/build/steps.npk",
+            "pkg/nitpick.toml",
+            "pkg/lib.npk",
+            "build/out.npk",
+            "target/out.npk",
+            "pkg/dist/out.npk",
+            "src/node_modules/x/x.npk",
+            ".nitpick/x.npk",
+            ".git/x.md",
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap_or(dir.path()))?;
+            std::fs::write(path, "")?;
+        }
+        let (_, list) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(
+            list["files"],
+            json!([
+                "nitpick.toml",
+                "pkg/lib.npk",
+                "pkg/nitpick.toml",
+                "src/build/steps.npk",
+                "src/main.npk"
+            ])
+        );
+        Ok(())
+    }
+
+    /// Another daemon can take over the address of one that has stopped. A page
+    /// that has files of the first project must not write them into the second.
+    #[tokio::test]
+    async fn a_page_of_another_project_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let (first, _first_dist, first_app, first_token) = served_workbench()?;
+        let (second, _second_dist, app, token) = served_workbench()?;
+        let (_, list) = get_json(&first_app, &first_token, "/api/workbench/files").await?;
+        let page_of = list["workspace"].as_str().ok_or("no name")?.to_owned();
+        let (_, list) = get_json(&app, &token, "/api/workbench/files").await?;
+        let own = list["workspace"].as_str().ok_or("no name")?.to_owned();
+        assert_ne!(page_of, own);
+
+        let save = |app: axum::Router, token: String, page_of: Option<String>| async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/workbench/file")
+                .header("content-type", "application/json")
+                .header(UI_TOKEN_HEADER, token);
+            if let Some(page_of) = page_of {
+                request = request.header(transport::WORKSPACE_HEADER, page_of);
+            }
+            let body = json!({
+                "relPath": "a.npk", "content": "mod:a;\n", "saveToDisk": true,
+                "expectedBaseSha256": "",
+            });
+            let res = app
+                .oneshot(request.body(Body::from(body.to_string()))?)
+                .await?;
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+            let answer: Value = serde_json::from_slice(&bytes)?;
+            Ok::<_, Box<dyn std::error::Error>>((status, answer))
+        };
+        let (status, answer) = save(app.clone(), token.clone(), Some(page_of.clone())).await?;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{answer}");
+        assert_eq!(
+            answer["workspaceRoot"],
+            second.path().canonicalize()?.display().to_string()
+        );
+        assert!(!second.path().join("a.npk").exists());
+        // Without a right token it is not said what is served here.
+        let (status, answer) =
+            save(app.clone(), first_token.clone(), Some(page_of.clone())).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(answer.get("workspaceRoot").is_none(), "{answer}");
+
+        for (app, token, page_of) in [
+            (app.clone(), token.clone(), Some(own)),
+            (first_app, first_token, Some(page_of)),
+        ] {
+            let (status, answer) = save(app, token, page_of).await?;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        assert!(first.path().join("a.npk").exists() && second.path().join("a.npk").exists());
+        Ok(())
+    }
+
+    /// The workbench learns that another program wrote, or deleted, a file it
+    /// shows, and a refused save says what is there now.
+    #[tokio::test]
+    async fn a_file_changed_by_another_program_is_noticed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let path = dir.path().join("a.npk");
+        std::fs::write(&path, "mod:a;\n")?;
+        let watch = json!({"watch": ["a.npk", "gone.npk", "../out.npk"]}).to_string();
+        let on_disk = || async {
+            let (_, seen) = post_json(&app, &token, "/api/workbench/files", watch.clone()).await?;
+            assert_eq!(seen["files"][0], "a.npk", "{seen}");
+            Ok::<_, Box<dyn std::error::Error>>(seen["onDisk"].clone())
+        };
+        let hash = |text: &str| nitpick_wb_ipc::sha256_hex(text);
+        assert_eq!(
+            on_disk().await?,
+            json!({"a.npk": hash("mod:a;\n"), "gone.npk": null})
+        );
+        std::fs::write(&path, "mod:a;\n// by another program\n")?;
+        let now = hash("mod:a;\n// by another program\n");
+        assert_eq!(on_disk().await?["a.npk"], *now);
+
+        let save = |expected: &str| {
+            json!({"relPath": "a.npk", "content": "mine", "saveToDisk": true,
+                   "expectedBaseSha256": expected})
+            .to_string()
+        };
+        let stale = save(&hash("mod:a;\n"));
+        let (status, refused) =
+            post_json(&app, &token, "/api/workbench/file", stale.clone()).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["onDisk"], *now);
+        std::fs::remove_file(&path)?;
+        let (status, refused) = post_json(&app, &token, "/api/workbench/file", stale).await?;
+        assert_eq!(
+            (status, &refused["onDisk"]),
+            (StatusCode::CONFLICT, &json!(""))
+        );
+        let (status, _) = post_json(&app, &token, "/api/workbench/file", save("")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(on_disk().await?["a.npk"], *hash("mine"));
+        Ok(())
+    }
+
+    /// A file that is called gone becomes a draft in the page, so one that
+    /// only cannot be looked at must not be.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_out_of_reach_is_not_called_gone() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _dist, app, token) = served_workbench()?;
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut)?;
+        std::fs::write(shut.join("b.npk"), "mod:b;\n")?;
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        let watch = json!({"watch": ["shut/b.npk", "a.npk/was_a_folder.npk"]}).to_string();
+        let mode = |bits| std::fs::set_permissions(&shut, PermissionsExt::from_mode(bits));
+        mode(0o000)?;
+        let seen = post_json(&app, &token, "/api/workbench/files", watch).await;
+        mode(0o755)?;
+        let on_disk = seen?.1["onDisk"].clone();
+        // Someone who may read everything gets its hash.
+        assert_ne!(on_disk.get("shut/b.npk"), Some(&Value::Null), "{on_disk}");
+        let gone = on_disk.get("a.npk/was_a_folder.npk");
+        assert_eq!(gone, Some(&Value::Null), "{on_disk}");
+        Ok(())
+    }
+
+    /// The page asks for the chat again and again. What it has already is not
+    /// sent twice, and nothing new is held back.
+    #[tokio::test]
+    async fn an_unchanged_chat_is_not_sent_again() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+        let read = |thread: &'static str, revision: Value| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                let revision = revision.as_str().unwrap_or_default();
+                let query = format!("threadId={thread}&revision={revision}");
+                let chat = get_json(&app, &token, &format!("/api/workbench/chat?{query}")).await?;
+                Ok::<_, Box<dyn std::error::Error>>(chat.1)
+            }
+        };
+        let empty = read("default", Value::Null).await?;
+        assert_eq!(empty["messages"], json!([]));
+        let same = read("default", empty["revision"].clone()).await?;
+        assert_eq!(
+            same,
+            json!({"threadId": "default", "revision": empty["revision"], "unchanged": true})
+        );
+
+        // A message in any thread, for the list of threads can be new.
+        let body = json!({"threadId": "other", "markdown": "Hello"}).to_string();
+        post_json(&app, &token, "/api/workbench/chat", body).await?;
+        let more = read("default", empty["revision"].clone()).await?;
+        assert_eq!(more["threads"], json!(["default", "other"]));
+        assert_ne!(more["revision"], empty["revision"]);
+        let other = read("other", Value::Null).await?;
+        assert_eq!(other["messages"][0]["markdown"], "Hello");
         Ok(())
     }
 

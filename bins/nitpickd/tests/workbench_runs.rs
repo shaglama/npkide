@@ -148,6 +148,78 @@ fn trace_refuses_a_line_break_in_an_argument() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// An `npkc` that never finishes ends with the request that wanted it, and
+/// with the daemon. It used to run on until its own time limit, with its copy
+/// of the workspace, and the daemon could not end before it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_compile_ends_with_its_request_and_with_the_daemon() -> Result<(), Box<dyn Error>> {
+    let scratch = tempfile::tempdir()?;
+    let tools = scratch.path().join("tools");
+    std::fs::create_dir_all(&tools)?;
+    let note = tools.join("started");
+    let compiler = tools.join("npkc");
+    std::fs::write(
+        &compiler,
+        format!(
+            "#!/bin/sh\necho $$ \"$1\" > '{0}.part'\nmv '{0}.part' '{0}'\nexec sleep 60\n",
+            note.display()
+        ),
+    )?;
+    std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755))?;
+    let mut daemon = Daemon::start(scratch.path())?;
+    let ask = |daemon: &Daemon| -> Result<(TcpStream, [std::path::PathBuf; 2]), Box<dyn Error>> {
+        let body = json!({ "relPath": "main.npk", "content": PROGRAM }).to_string();
+        let mut request = TcpStream::connect(&daemon.address)?;
+        write!(
+            request,
+            "POST /api/workbench/analyze HTTP/1.1\r\nHost: {}\r\nx-nitpick-ui-token: {UI_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            daemon.address,
+            body.len(),
+        )?;
+        soon("the compiler starts", || note.exists())?;
+        let line = std::fs::read_to_string(&note)?;
+        std::fs::remove_file(&note)?;
+        let (pid, copy) = line.trim().split_once(' ').ok_or("no pid")?;
+        let traces = [format!("/proc/{pid}").into(), copy.into()];
+        assert!(traces.iter().all(|t: &std::path::PathBuf| t.exists()));
+        Ok((request, traces))
+    };
+    let (request, traces) = ask(&daemon)?;
+    drop(request);
+    soon("the compiler ends with its request", || {
+        traces.iter().all(|t| !t.exists())
+    })?;
+
+    let (_request, traces) = ask(&daemon)?;
+    let sent = Command::new("kill")
+        .arg(daemon.child.id().to_string())
+        .status()?;
+    assert!(sent.success());
+    let mut ended = false;
+    soon("the daemon ends", || {
+        ended = ended || matches!(daemon.child.try_wait(), Ok(Some(_)));
+        ended
+    })?;
+    assert!(
+        traces.iter().all(|t| !t.exists()),
+        "the daemon left {traces:?}"
+    );
+    Ok(())
+}
+
+/// Waits until `done`, for a few seconds at most.
+#[cfg(target_os = "linux")]
+fn soon(what: &str, mut done: impl FnMut() -> bool) -> Result<(), Box<dyn Error>> {
+    for _ in 0..800 {
+        if done() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(format!("waited 8 s until {what}").into())
+}
+
 /// The user's `extra_picky_no_wildx` setting reaches the compiler from Trace
 /// and from Compare, as it does from Analyze.
 #[test]

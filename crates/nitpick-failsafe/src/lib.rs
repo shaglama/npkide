@@ -40,11 +40,37 @@ fn float_literal_is_nonzero(literal: &str) -> bool {
         .is_ok_and(|v| v.is_finite() && v != 0.0)
 }
 
+/// Whether `text` names a floating-point type (`flt64`).
+fn is_float_type(text: &str) -> bool {
+    text.strip_prefix("flt")
+        .is_some_and(|bits| !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The parameters and locals of one function that are floating-point wherever
+/// the function declares them.
+fn float_names(function: &str) -> BTreeSet<String> {
+    let (tokens, _) = lex(function);
+    let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+    let (mut floats, mut others) = (BTreeSet::new(), BTreeSet::new());
+    for w in code.windows(3) {
+        if w[1].kind == SyntaxKind::Colon && w[2].kind == SyntaxKind::Ident {
+            let names = if is_float_type(w[0].text) {
+                &mut floats
+            } else {
+                &mut others
+            };
+            names.insert(w[2].text.to_owned());
+        }
+    }
+    floats.retain(|name| !others.contains(name));
+    floats
+}
+
 /// Whether a statement divides or takes a remainder by something that could be
 /// zero. Division by a nonzero integer or float literal (including negative or
-/// balanced-base literals) cannot trap, and `/` inside a string or comment is
-/// not a division.
-fn has_risky_division(statement: &str) -> bool {
+/// balanced-base literals) cannot trap, nor can the division of floats, and `/`
+/// inside a string or comment is not a division.
+fn has_risky_division(statement: &str, floats: &BTreeSet<String>) -> bool {
     let (tokens, _) = lex(statement);
     let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
     code.iter().enumerate().any(|(i, tok)| {
@@ -53,6 +79,23 @@ fn has_risky_division(statement: &str) -> bool {
             SyntaxKind::Slash | SyntaxKind::Percent | SyntaxKind::SlashEq | SyntaxKind::PercentEq
         );
         if !is_div_op || i == 0 {
+            return false;
+        }
+        // Both sides of an operator have one type, so one float is enough.
+        let is_float = |at: usize| {
+            let part_of = |kind, to: Option<usize>| {
+                to.and_then(|to| code.get(to))
+                    .is_some_and(|t| t.kind == kind)
+            };
+            code.get(at).is_some_and(|t| {
+                t.kind == SyntaxKind::FloatLit
+                    || (floats.contains(t.text)
+                        && !part_of(SyntaxKind::Dot, at.checked_sub(1))
+                        && !part_of(SyntaxKind::Dot, Some(at + 1))
+                        && !part_of(SyntaxKind::LParen, Some(at + 1)))
+            })
+        };
+        if is_float(i - 1) || is_float(i + 1) {
             return false;
         }
         let mut idx = i + 1;
@@ -111,17 +154,7 @@ fn has_risky_division(statement: &str) -> bool {
     })
 }
 
-fn has_trap_operator(statement: &str) -> bool {
-    lex(statement).0.iter().any(|t| {
-        matches!(
-            t.kind,
-            SyntaxKind::TrapUnwrap | SyntaxKind::TrapPanic | SyntaxKind::QuestionQuestionBang
-        )
-    })
-}
-
-/// Extracts error IDs referenced by explicit trap operators (`?!`, `??!`, `!!!`)
-/// in a statement so they can be surfaced in witness chains.
+/// The errors a statement names after `?!`, `??!` and `!!!`.
 fn trap_operator_error_ids(statement: &str) -> Vec<String> {
     let (tokens, _) = lex(statement);
     let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
@@ -129,10 +162,7 @@ fn trap_operator_error_ids(statement: &str) -> Vec<String> {
     let mut i = 0;
     while i < code.len() {
         match code[i].kind {
-            SyntaxKind::TrapPanic => {
-                ids.push("Unreachable".to_owned());
-            }
-            SyntaxKind::TrapUnwrap | SyntaxKind::QuestionQuestionBang => {
+            SyntaxKind::TrapPanic | SyntaxKind::TrapUnwrap | SyntaxKind::QuestionQuestionBang => {
                 let mut j = i + 1;
                 if code.get(j).is_some_and(|t| t.kind == SyntaxKind::LParen) {
                     j += 1;
@@ -228,12 +258,14 @@ pub struct FailsafeGraphAnalyzer {
 
 struct FailsafeInspection {
     has_failsafe: bool,
+    has_main: bool,
     failsafe_span: FileSpan,
     covered: BTreeMap<String, Option<u8>>,
     /// Byte offset of the arm that new arms are written in front of: the
     /// `(*)` arm, or the first arm when the pick has no `(*)`.
     insert_before: Option<usize>,
-    defer_hazards: Vec<DeferHazard>,
+    /// Each hazard, with the errors its statement can stop with.
+    defer_hazards: Vec<(DeferHazard, Vec<String>)>,
     witness_paths: Vec<WitnessChain>,
 }
 
@@ -241,8 +273,9 @@ struct FnWalkState<'a> {
     fn_name: &'a str,
     uri: &'a str,
     lines: &'a LineIndex<'a>,
+    floats: BTreeSet<String>,
     defer_stack: Vec<u32>,
-    defer_hazards: &'a mut Vec<DeferHazard>,
+    defer_hazards: &'a mut Vec<(DeferHazard, Vec<String>)>,
     direct_witnesses: Vec<(String, WitnessHop)>,
     call_sites: Vec<(String, u32, String)>,
 }
@@ -252,48 +285,37 @@ struct FnWalkState<'a> {
 /// call site.
 fn check_statement(st: &str, ln: u32, state: &mut FnWalkState<'_>) {
     let trimmed = st.trim().to_owned();
-    let divides = has_risky_division(st);
-    let traps = has_trap_operator(st);
-    if divides || traps {
-        if let Some(&dl) = state.defer_stack.last() {
-            if ln > dl {
-                state.defer_hazards.push(DeferHazard {
+    let mut errors = trap_operator_error_ids(st);
+    if has_risky_division(st, &state.floats) {
+        errors.insert(0, "DivByZero".to_owned());
+    }
+    for error_id in &errors {
+        state.direct_witnesses.push((
+            error_id.clone(),
+            WitnessHop {
+                fn_name: state.fn_name.to_owned(),
+                uri: state.uri.to_owned(),
+                line: ln,
+                expr: trimmed.clone(),
+                smt_discharged: None,
+            },
+        ));
+    }
+    if !errors.is_empty() {
+        if let Some(&defer_line) = state.defer_stack.last().filter(|&&dl| ln > dl) {
+            state.defer_hazards.push((
+                DeferHazard {
                     fn_name: state.fn_name.to_owned(),
                     uri: state.uri.to_owned(),
-                    defer_line: dl,
+                    defer_line,
                     trap_line: ln,
                     trap_expr: trimmed.clone(),
                     warning:
                         "defer block is bypassed if this expression traps straight to `failsafe`"
                             .to_owned(),
-                });
-            }
-        }
-        if divides {
-            state.direct_witnesses.push((
-                "DivByZero".to_owned(),
-                WitnessHop {
-                    fn_name: state.fn_name.to_owned(),
-                    uri: state.uri.to_owned(),
-                    line: ln,
-                    expr: trimmed.clone(),
-                    smt_discharged: None,
                 },
+                errors,
             ));
-        }
-        if traps {
-            for err_id in trap_operator_error_ids(st) {
-                state.direct_witnesses.push((
-                    err_id,
-                    WitnessHop {
-                        fn_name: state.fn_name.to_owned(),
-                        uri: state.uri.to_owned(),
-                        line: ln,
-                        expr: trimmed.clone(),
-                        smt_discharged: None,
-                    },
-                ));
-            }
         }
     }
     for callee in statement_callees(st) {
@@ -429,6 +451,7 @@ impl FailsafeGraphAnalyzer {
 
     fn inspect_failsafe_and_hazards(&self) -> FailsafeInspection {
         let mut has_failsafe = false;
+        let mut has_main = false;
         let mut failsafe_span = FileSpan {
             uri: self.source_uri.clone(),
             start_line: 1,
@@ -443,6 +466,7 @@ impl FailsafeGraphAnalyzer {
         if self.source_text.is_empty() {
             return FailsafeInspection {
                 has_failsafe,
+                has_main,
                 failsafe_span,
                 covered,
                 insert_before: None,
@@ -498,11 +522,13 @@ impl FailsafeGraphAnalyzer {
                 }
             } else {
                 let fn_name = declared.unwrap_or_else(|| "fn".to_owned());
+                has_main |= fn_name == "main";
                 known_fns.insert(fn_name.clone());
                 let mut walk = FnWalkState {
                     fn_name: &fn_name,
                     uri: &self.source_uri,
                     lines: &lines,
+                    floats: float_names(&text),
                     defer_stack: Vec::new(),
                     defer_hazards: &mut defer_hazards,
                     direct_witnesses: Vec::new(),
@@ -547,6 +573,7 @@ impl FailsafeGraphAnalyzer {
 
         FailsafeInspection {
             has_failsafe,
+            has_main,
             failsafe_span,
             covered,
             insert_before: wildcard_at.or(first_arm_at),
@@ -579,32 +606,14 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
         error_filter: Option<&str>,
     ) -> ProtoResult<FailsafeReachabilityDag> {
         let FailsafeInspection {
-            has_failsafe: _,
+            has_failsafe,
+            has_main,
             failsafe_span,
             covered,
             insert_before: _,
-            defer_hazards,
+            mut defer_hazards,
             mut witness_paths,
         } = self.inspect_failsafe_and_hazards();
-
-        // Correlate witness hops with `bundle.smt_rows` by line number so the UI
-        // can show whether the compiler already discharged an obligation.
-        if !bundle.smt_rows.is_empty() {
-            for chain in &mut witness_paths {
-                for hop in &mut chain.hops {
-                    let matching: Vec<_> = bundle
-                        .smt_rows
-                        .iter()
-                        .filter(|row| row.site_line == hop.line)
-                        .collect();
-                    if !matching.is_empty() {
-                        let all_checker_discharged =
-                            matching.iter().all(|row| !row.encoded && !row.unencoded);
-                        hop.smt_discharged = Some(all_checker_discharged);
-                    }
-                }
-            }
-        }
         if let Some(filter) = error_filter {
             witness_paths.retain(|w| w.error_id.contains(filter));
         }
@@ -627,6 +636,22 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
             });
         }
 
+        // The source alone cannot tell which failures are possible; the
+        // compiler can, and lists every error that can reach `failsafe`.
+        if !required_set.is_empty() {
+            let last = |id: &str| id.rsplit('.').next().map(str::to_owned);
+            let possible: BTreeSet<_> = required_set.iter().filter_map(|id| last(id)).collect();
+            let can_happen = |id: &String| last(id).is_some_and(|id| possible.contains(&id));
+            witness_paths.retain(|w| can_happen(&w.error_id));
+            defer_hazards.retain(|(_, errors)| errors.iter().any(can_happen));
+        }
+
+        // Only a program has a `failsafe`. A module without `main` leaves its
+        // errors to the programs that use it, and a second `failsafe` would be
+        // an error in each of them. In a program the compiler accepted, no arm
+        // is missing, wherever its arms come from.
+        let is_program = has_failsafe || has_main;
+        let accepted = is_program && bundle.clean_exit;
         let mut required_arms = Vec::new();
         let mut missing_arms = Vec::new();
 
@@ -643,8 +668,8 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
                 covered.get(err_id).or_else(|| covered.get(short_name))
             };
             let exit_code = arm.copied().flatten();
-            let is_covered = arm.is_some();
-            if !is_covered {
+            let is_covered = accepted || arm.is_some();
+            if is_program && !is_covered {
                 missing_arms.push(err_id.clone());
             }
             required_arms.push(ArmStatus {
@@ -673,7 +698,7 @@ impl FailsafeGraphPort for FailsafeGraphAnalyzer {
             missing_arms,
             dead_arms,
             witness_paths,
-            defer_hazards,
+            defer_hazards: defer_hazards.into_iter().map(|(h, _)| h).collect(),
         })
     }
 
@@ -790,7 +815,7 @@ mod tests {
         let bundle = NpkcAnalysisBundle {
             clean_exit: true,
             diagnostics: Vec::new(),
-            reach_arms: vec!["E9".to_owned()],
+            reach_arms: vec!["E9".to_owned(), "DivByZero".to_owned()],
             raw_escape_refs: String::new(),
             smt_rows: Vec::new(),
             emitted_ll_path: None,
@@ -989,6 +1014,109 @@ mod tests {
             )])))
             .await?;
         assert!(second.clean_exit, "{:?}", second.diagnostics);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_npkc_reach_of_a_module_and_of_floats() -> ProtoResult<()> {
+        if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
+            return Ok(());
+        }
+        let io = |e: std::io::Error| NitpickProtoError::StorageOrIo {
+            detail: e.to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(io)?;
+        let source = "mod:lib;\npub error:EBoom;\nfunc:note = NIL() never fails { pass NIL; };\npub func:mean = flt64(flt64:sum, flt64:n) {\n    defer { drop note(); }\n    if (n < 0.0f64) { !!! EBoom; }\n    pass sum / n;\n};\n";
+        fs::write(dir.path().join("lib.npk"), source).map_err(io)?;
+        let bundle = NpkcOracle::new("lib.npk")
+            .run_npkc_analysis(&ShadowWorkspaceSnapshot {
+                workspace_root: dir.path().display().to_string(),
+                unsaved_buffers: BTreeMap::new(),
+                extra_picky_no_wildx: false,
+            })
+            .await?;
+        assert!(bundle.clean_exit, "{:?}", bundle.diagnostics);
+        assert!(bundle.reach_arms.contains(&"lib.EBoom".to_owned()));
+        let dag = FailsafeGraphAnalyzer::with_source("file:///ws/lib.npk", source)
+            .compute_failsafe_dag(&bundle, None)?;
+        assert!(dag.missing_arms.is_empty(), "{:?}", dag.missing_arms);
+        assert_eq!(dag.required_arms.len(), bundle.reach_arms.len());
+        let ids: Vec<_> = dag.witness_paths.iter().map(|w| &w.error_id).collect();
+        assert_eq!(ids, ["EBoom"]);
+        assert_eq!(dag.defer_hazards.len(), 1);
+        Ok(())
+    }
+
+    /// What the compiler reports for a file, without its diagnostics.
+    fn compiled(clean_exit: bool, reach: &[&str]) -> NpkcAnalysisBundle {
+        NpkcAnalysisBundle {
+            clean_exit,
+            diagnostics: Vec::new(),
+            reach_arms: reach.iter().map(|&id| id.to_owned()).collect(),
+            raw_escape_refs: String::new(),
+            smt_rows: Vec::new(),
+            emitted_ll_path: None,
+        }
+    }
+
+    #[test]
+    fn a_file_without_main_or_failsafe_misses_no_arm() -> ProtoResult<()> {
+        // An importing program has the one `failsafe`. A second one here is
+        // an error in every program that uses this module (RESOLVE-013).
+        let library = "mod:lib;\nerror:EBoom;\npub func:half = int32(int32:a) { if (a == 1i32) { fail EBoom; } pass a / 2i32; };\n";
+        let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/lib.npk", library);
+        let reach = ["lib.EBoom", "HeapOom"];
+        for clean in [true, false] {
+            let dag = analyzer.compute_failsafe_dag(&compiled(clean, &reach), None)?;
+            assert!(dag.missing_arms.is_empty(), "{:?}", dag.missing_arms);
+            // What a program that uses the module has to name is still shown.
+            assert_eq!(dag.required_arms.len(), 2);
+            assert!(dag.required_arms.iter().all(|a| !a.covered_in_pick));
+            assert!(analyzer.synthesize_failsafe_arms(&dag, 65)?.is_empty());
+        }
+        // `main` without a `failsafe` (REACH-003) does need every arm.
+        let program = "mod:app;\nfunc:main = int32(cstring[]:argv) { exit 0i32; };\n";
+        let dag = FailsafeGraphAnalyzer::with_source("file:///ws/app.npk", program)
+            .compute_failsafe_dag(&compiled(false, &["HeapOom"]), None)?;
+        assert_eq!(dag.missing_arms, ["HeapOom"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_program_the_compiler_accepts_misses_no_arm() -> ProtoResult<()> {
+        // The arms come from a macro, so this file's text does not name them.
+        let source = "mod:app;\nfunc:main = int32(cstring[]:argv) { exit 0i32; };\nfunc:failsafe = int32(Error:e) { floor_arms!(e); };\n";
+        let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/app.npk", source);
+        let dag = analyzer.compute_failsafe_dag(&compiled(true, &["HeapOom"]), None)?;
+        assert!(dag.missing_arms.is_empty(), "{:?}", dag.missing_arms);
+        assert!(dag.required_arms.iter().all(|a| a.covered_in_pick));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_only_failures_that_can_happen() -> ProtoResult<()> {
+        let source = "mod:app;\nerror:EBoom;\nfunc:main = int32(cstring[]:argv) {\n    defer { drop println(\"bye\"); }\n    flt64:x = 1.0f64;\n    flt64:y = x / x;\n    flt64:z = y / 2i32 => flt64;\n    int64:n = 9i64 / argv.len;\n    if (n == 4i64) { !!! EBoom; }\n    exit 0i32;\n};\nfunc:failsafe = int32(Error:e) { pick (e) { (EBoom) { exit 4i32; }, (*) { exit 9i32; } } };\n";
+        let analyzer = FailsafeGraphAnalyzer::with_source("file:///ws/app.npk", source);
+        type Found = (Vec<(String, u32)>, Vec<u32>);
+        let found = |reach: &[&str]| -> ProtoResult<Found> {
+            let dag = analyzer.compute_failsafe_dag(&compiled(true, reach), None)?;
+            let paths = dag.witness_paths.iter();
+            Ok((
+                paths
+                    .map(|w| (w.error_id.clone(), w.hops[w.hops.len() - 1].line))
+                    .collect(),
+                dag.defer_hazards.iter().map(|h| h.trap_line).collect(),
+            ))
+        };
+        let boom = ("EBoom".to_owned(), 9);
+        // Dividing floats never stops a program; `!!! EBoom` names its error.
+        assert_eq!(
+            found(&["app.EBoom", "DivByZero"])?,
+            (vec![("DivByZero".to_owned(), 8), boom.clone()], vec![8, 9])
+        );
+        // The compiler says which errors can happen at all.
+        assert_eq!(found(&["app.EBoom"])?, (vec![boom], vec![9]));
         Ok(())
     }
 
@@ -1337,7 +1465,7 @@ mod tests {
                 &NpkcAnalysisBundle {
                     clean_exit: true,
                     diagnostics: Vec::new(),
-                    reach_arms: vec!["Unreachable".to_owned()],
+                    reach_arms: vec!["E9".to_owned()],
                     raw_escape_refs: String::new(),
                     smt_rows: Vec::new(),
                     emitted_ll_path: None,
@@ -1375,10 +1503,19 @@ mod tests {
         assert_eq!(failsafe_arm_for_exit(src, 0), None);
         assert_eq!(failsafe_arm_for_exit(src, 255).as_deref(), Some("E9"));
         // A hex divisor is read by value, not by its decimal prefix.
-        assert!(!has_risky_division("int32:q = b / 0FFhexu8;"));
-        assert!(has_risky_division("int32:q = b / 0hexu8;"));
-        assert!(has_risky_division("int32:q = b / 0i32;"));
-        assert!(!has_risky_division("int32:q = b / 10binu8;"));
+        assert!(!has_risky_division(
+            "int32:q = b / 0FFhexu8;",
+            &BTreeSet::new()
+        ));
+        assert!(has_risky_division(
+            "int32:q = b / 0hexu8;",
+            &BTreeSet::new()
+        ));
+        assert!(has_risky_division("int32:q = b / 0i32;", &BTreeSet::new()));
+        assert!(!has_risky_division(
+            "int32:q = b / 10binu8;",
+            &BTreeSet::new()
+        ));
     }
 
     #[test]

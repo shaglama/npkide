@@ -13,10 +13,14 @@ workspace = true
 
 [dependencies]
 nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../nitpick-syntax" }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 nitpick-testkit = { workspace = true }

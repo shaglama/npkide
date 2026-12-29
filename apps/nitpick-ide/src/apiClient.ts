@@ -6,8 +6,10 @@ import type {
   DualOptDiffResponse,
   FailsafePathsResponse,
   LimitInferenceResponse,
+  LineColRange,
   NitpickIdeConfigV1,
   PackageGraphResponse,
+  ProofProgress,
   ProofStatusResponse,
   TextEditHunk,
   TrapReport,
@@ -18,6 +20,7 @@ import type {
   UiChatMessage,
   UiDiffProposal,
 } from "@nitpick/ui-views";
+import type { Texts } from "./names.js";
 
 /**
  * Every `/api/workbench/*` call must present the daemon's per-start
@@ -29,11 +32,12 @@ import type {
 const UI_TOKEN_KEY = "nitpick-ui-token";
 
 /** Take the token from the address, keep it for this tab (a reload keeps
- *  working), and clear it from the address bar and the history entry. */
-export function adoptUiToken(): void {
+ *  working), and clear it from the address bar and the history entry.
+ *  Returns whether there was one. */
+export function adoptUiToken(): boolean {
   const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("token");
-  if (token === null) return;
+  if (token === null) return false;
   sessionStorage.setItem(UI_TOKEN_KEY, token);
   params.delete("token");
   const rest = params.toString();
@@ -42,6 +46,7 @@ export function adoptUiToken(): void {
     "",
     `${location.pathname}${location.search}${rest ? `#${rest}` : ""}`,
   );
+  return true;
 }
 
 function uiToken(): string {
@@ -64,6 +69,11 @@ export async function needsWorkbenchLink(): Promise<boolean> {
   }
 }
 
+/** The project this page is of, as its daemon names it. It goes with every
+ *  request once it is known: the daemon can stop and that of another project
+ *  take its address, and that one then refuses what is meant for the first. */
+let workspace: string | null = null;
+
 /** `fetch` with the workbench token and a deadline, so one hung request
  *  cannot wedge the toolbar until the next keystroke. */
 export async function apiFetch(
@@ -73,6 +83,7 @@ export async function apiFetch(
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("x-nitpick-ui-token", uiToken());
+  if (workspace !== null) headers.set("x-nitpick-workspace", workspace);
   return fetch(path, { ...init, headers, signal: AbortSignal.timeout(timeoutMs) });
 }
 
@@ -89,26 +100,41 @@ export interface AnalyzePayload {
   }[];
   readonly failsafe?: FailsafePathsResponse | null;
   readonly borrows?: BorrowRangesResponse | null;
-  readonly functions?: readonly string[];
+  readonly functions?: readonly FunctionLines[];
   readonly limits?: LimitInferenceResponse | null;
   readonly proofStatus?: ProofStatusResponse | null;
   readonly proofJobId?: string | null;
   readonly packageGraph?: PackageGraphResponse | null;
 }
 
+/** A function of the analyzed file and the lines it is declared on. */
+export interface FunctionLines {
+  readonly name: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+/** The borrows of one function, with what `analysis` says of the same text. */
 export async function fetchBorrows(
   relPath: string,
   content: string,
-  fnName?: string,
-): Promise<{ borrows: BorrowRangesResponse; functions: string[] } | null> {
+  fnName: string,
+  analysis: AnalyzePayload | null,
+): Promise<{ borrows: BorrowRangesResponse; functions: FunctionLines[] } | null> {
   try {
     const res = await apiFetch("/api/workbench/borrows", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, content, ...(fnName ? { fnName } : {}) }),
+      body: JSON.stringify({
+        relPath,
+        content,
+        fnName,
+        cleanExit: analysis?.cleanExit ?? false,
+        diagnostics: analysis?.diagnostics ?? [],
+      }),
     });
     if (!res.ok) return null;
-    return (await res.json()) as { borrows: BorrowRangesResponse; functions: string[] };
+    return (await res.json()) as { borrows: BorrowRangesResponse; functions: FunctionLines[] };
   } catch {
     return null;
   }
@@ -149,7 +175,7 @@ export async function fetchProofRepro(opts: {
   symbol?: string;
   kind?: string;
   line?: number;
-  relPath?: string;
+  relPath?: string | null;
   counterexample?: Readonly<Record<string, string>> | null;
 }): Promise<{ obligationId: string; code: string } | null> {
   try {
@@ -175,16 +201,36 @@ export async function fetchDoctor(): Promise<Record<string, DoctorEntry> | null>
   }
 }
 
-export async function fetchFiles(): Promise<{
-  workspaceRoot: string;
-  files: string[];
-} | null> {
+export interface FileList {
+  readonly workspaceRoot: string;
+  readonly workspace: string;
+  readonly files: string[];
+  /** The project has more files than the daemon lists. */
+  readonly truncated?: boolean;
+  /** The hash each watched file has on disk now; `null` for one that is gone. */
+  readonly onDisk?: Readonly<Record<string, string | null>>;
+}
+
+/** The project's files, and what became of the ones being watched. Or the
+ *  other project, by its folder, that is served at this address now. */
+export async function fetchFiles(
+  watch: readonly string[] = [],
+): Promise<FileList | { readonly otherProject: string } | "refused" | "unreachable"> {
   try {
-    const res = await apiFetch("/api/workbench/files");
-    if (!res.ok) return null;
-    return (await res.json()) as { workspaceRoot: string; files: string[] };
+    const res = await apiFetch("/api/workbench/files", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ watch }),
+    });
+    if (res.status === 401) return "refused";
+    if (res.status === 412)
+      return { otherProject: ((await res.json()) as FileList).workspaceRoot };
+    if (!res.ok) return "unreachable";
+    const list = (await res.json()) as FileList;
+    workspace ??= list.workspace;
+    return list;
   } catch {
-    return null;
+    return "unreachable";
   }
 }
 
@@ -215,17 +261,21 @@ async function refusal(res: Response, what: string): Promise<string> {
     : `${what} (HTTP ${res.status}).`;
 }
 
+/** Saves a text that started from the one with this hash (empty for a new
+ *  file). When another is on disk nothing is written, and `onDisk` is its
+ *  hash, or empty when the file is gone. */
 export async function saveFile(
   relPath: string,
   content: string,
   expectedBaseSha256: string,
-): Promise<{ sha256: string } | { error: string }> {
+): Promise<{ sha256: string } | { error: string; onDisk?: string }> {
   try {
     const res = await apiFetch("/api/workbench/file", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ relPath, content, saveToDisk: true, expectedBaseSha256 }),
     });
+    if (res.status === 409) return (await res.json()) as { error: string; onDisk?: string };
     if (!res.ok) return { error: await refusal(res, "Save failed") };
     return await res.json();
   } catch {
@@ -233,24 +283,40 @@ export async function saveFile(
   }
 }
 
-export async function formatCode(
-  content: string,
-): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
+async function askFormatter<T>(body: {
+  content: string;
+  range?: LineColRange;
+}): Promise<T | { error: string }> {
   try {
     const res = await apiFetch("/api/workbench/format", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) return { error: await refusal(res, "Format failed") };
-    return (await res.json()) as { formattedText: string; changed: boolean };
+    return (await res.json()) as T;
   } catch {
     return { error: "nitpickd backend unreachable" };
   }
 }
 
+export function formatCode(
+  content: string,
+): Promise<{ formattedText: string; changed: boolean } | { error: string }> {
+  return askFormatter({ content });
+}
+
+/** What formatting would change in the lines of `range`, and only there. */
+export function formatLines(
+  content: string,
+  range: LineColRange,
+): Promise<{ edits: readonly TextEditHunk[] } | { error: string }> {
+  return askFormatter({ content, range });
+}
+
 /** What the daemon has to say about the token at a place: an operator's
- *  reference row, a number in every base, or a keyword's section. */
+ *  reference row, a number in every base, how a name is declared, or what a
+ *  keyword does. */
 export interface HoverCard {
   readonly markdown: string;
   readonly range: {
@@ -259,13 +325,14 @@ export interface HoverCard {
     readonly endLine: number;
     readonly endCol: number;
   };
+  /** The section of the reference to read on in. */
   readonly sectionId?: number | null;
 }
 
-/** `null` when there is nothing to show (a comment, a string, a plain name)
- *  or the daemon cannot be asked. A hover that fails stays silent. */
+/** `null` when there is nothing to show (a comment, a string) or the daemon
+ *  cannot be asked. A hover that fails stays silent. */
 export async function fetchHover(
-  content: string,
+  texts: Texts,
   line: number,
   col: number,
 ): Promise<HoverCard | null> {
@@ -275,7 +342,7 @@ export async function fetchHover(
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content, line, col }),
+        body: JSON.stringify({ ...texts, line, col }),
       },
       5_000,
     );
@@ -287,9 +354,15 @@ export async function fetchHover(
   }
 }
 
-export async function proofProgress(job: string): Promise<ProofStatusResponse | { error: string }> {
+/** The rows of a proof job that changed after revision `since`. */
+export async function proofProgress(
+  job: string,
+  since: number,
+): Promise<ProofProgress | { error: string }> {
   try {
-    const response = await apiFetch(`/api/workbench/proof/${encodeURIComponent(job)}`);
+    const response = await apiFetch(
+      `/api/workbench/proof/${encodeURIComponent(job)}?since=${since}`,
+    );
     return await response.json();
   } catch {
     return { error: "Lost contact with the verifier" };
@@ -307,8 +380,9 @@ export async function cancelProof(job: string): Promise<boolean> {
 export async function analyzeCode(
   relPath: string,
   content: string,
-  runObligations = false,
-  fnName?: string,
+  runObligations: boolean,
+  /** The cursor's line: the borrows are those of the function around it. */
+  line: number,
   proofTier: 1 | 2 = 1,
   moduleDrafts: Readonly<Record<string, string>> = {},
 ): Promise<AnalyzePayload | { error: string }> {
@@ -325,7 +399,7 @@ export async function analyzeCode(
           moduleDrafts,
           ...(runObligations ? { proofTier } : {}),
           includeSemanticTokens: false,
-          ...(fnName ? { fnName } : {}),
+          line,
         }),
       },
       // Compiler runs cap at 120s server-side; Z3 batches add their own.
@@ -356,10 +430,12 @@ export async function searchDocs(query: string): Promise<{
   }
 }
 
-/** One section of the offline reference, whole; `null` when it cannot be read. */
-export async function fetchDocSection(id: number): Promise<DocSection | null> {
+/** One section of the offline reference, whole, or the one that a link in it
+ *  leads to; `null` when it cannot be read. */
+export async function fetchDocSection(id: number, link?: string): Promise<DocSection | null> {
   try {
-    const res = await apiFetch(`/api/workbench/docs/section?id=${encodeURIComponent(String(id))}`);
+    const followed = link === undefined ? "" : `&link=${encodeURIComponent(link)}`;
+    const res = await apiFetch(`/api/workbench/docs/section?id=${id}${followed}`);
     if (!res.ok) return null;
     return (await res.json()) as DocSection;
   } catch {
@@ -396,18 +472,27 @@ export const runDualOpt = (path: string, hash: string, args: readonly string[] =
 export const runTrap = (path: string, hash: string, args: readonly string[] = []) =>
   runSaved<TrapReport>("trap", path, hash, args);
 
-interface ChatSnapshot {
+export interface ChatSnapshot {
   threadId: string;
+  /** Of everything in the chat. Asked with it, the daemon sends only news. */
+  revision: string;
   threads: string[];
   messages: UiChatMessage[];
   proposals: UiDiffProposal[];
 }
 
-export async function fetchChat(threadId = "default"): Promise<ChatSnapshot | null> {
+/** A thread as it is now, or "unchanged" when that is `shown`. */
+export async function fetchChat(
+  threadId: string,
+  shown?: ChatSnapshot | null,
+): Promise<ChatSnapshot | "unchanged" | null> {
+  const query = new URLSearchParams({ threadId });
+  if (shown?.threadId === threadId) query.set("revision", shown.revision);
   try {
-    const res = await apiFetch(`/api/workbench/chat?threadId=${encodeURIComponent(threadId)}`);
+    const res = await apiFetch(`/api/workbench/chat?${query}`);
     if (!res.ok) return null;
-    return (await res.json()) as ChatSnapshot;
+    const answer = (await res.json()) as ChatSnapshot | { unchanged: true };
+    return "unchanged" in answer ? "unchanged" : answer;
   } catch {
     return null;
   }
@@ -454,42 +539,36 @@ export async function decideProposal(
   }
 }
 
-export async function fetchConfig(): Promise<NitpickIdeConfigV1 | null> {
+/** The settings in effect, or why there are none. */
+export type ConfigAnswer = { config: NitpickIdeConfigV1 } | { error: string };
+
+async function askConfig(init?: RequestInit): Promise<ConfigAnswer> {
   try {
-    const res = await apiFetch("/api/workbench/config");
-    if (!res.ok) return null;
-    return (await res.json()) as NitpickIdeConfigV1;
+    const res = await apiFetch("/api/workbench/config", init);
+    if (res.ok) return { config: (await res.json()) as NitpickIdeConfigV1 };
+    const detail = await res.json().catch(() => null);
+    return { error: detail?.error ?? `nitpickd answered with HTTP ${res.status}` };
   } catch {
-    return null;
+    return { error: "Could not reach nitpickd" };
   }
 }
 
-export async function patchConfig(
-  tomlPatch: string,
-): Promise<{ config: NitpickIdeConfigV1 } | { error: string }> {
-  try {
-    const res = await apiFetch("/api/workbench/config", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ toml_patch: tomlPatch }),
-    });
-    if (!res.ok) {
-      const detail = await res.json().catch(() => null);
-      return { error: detail?.error ?? `Config update failed (HTTP ${res.status})` };
-    }
-    return { config: (await res.json()) as NitpickIdeConfigV1 };
-  } catch {
-    return { error: "Could not reach nitpickd to update settings" };
-  }
-}
+export const fetchConfig = (): Promise<ConfigAnswer> => askConfig();
+
+export const patchConfig = (tomlPatch: string): Promise<ConfigAnswer> =>
+  askConfig({
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ toml_patch: tomlPatch }),
+  });
 
 /** Local Ollama models, or `null` when Ollama (or nitpickd) is unreachable. */
 export async function fetchOllamaModels(): Promise<string[] | null> {
   try {
     const res = await apiFetch("/api/workbench/ollama");
     if (!res.ok) return null;
-    const data = (await res.json()) as { models: string[] };
-    return data.models;
+    const data = (await res.json()) as { models: string[]; reachable: boolean };
+    return data.reachable ? data.models : null;
   } catch {
     return null;
   }

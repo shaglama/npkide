@@ -1,11 +1,10 @@
 //! Cards for the tokens that are not words: operators and number literals.
 //!
-//! A word under the pointer has always had something to show: its
-//! declaration, or the reference section about the keyword. The sigils that
-//! carry most of Nitpick's meaning (`?!`, `?|`, `_^`, `=>!`, `+%`, `$$m`) had
-//! nothing, because a full-text search cannot be asked about punctuation.
-//! Their rows already exist, in the Operator Reference's own tables, so this
-//! module reads those tables out of the bundle and answers with the row.
+//! A word under the pointer shows its declaration or what the keyword does
+//! (see `keywords`). The sigils carry as much of Nitpick's meaning (`?!`,
+//! `?|`, `_^`, `=>!`, `+%`, `$$m`), and each has a row in the Operator
+//! Reference's own tables, so this module reads those tables out of the
+//! bundle and answers with the row.
 //!
 //! A number literal's card is computed: its value in decimal and in each of
 //! the bases Nitpick has a literal for, written as a literal that could be
@@ -35,9 +34,11 @@ pub struct OperatorCard {
 /// What the editor shows for the token at one place in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenCard {
-    /// A card, in Markdown, for the token at these byte offsets.
+    /// A card, in Markdown, for the token at these byte offsets, and the
+    /// section it is from.
     Card {
         markdown: String,
+        section_id: Option<u32>,
         start: usize,
         end: usize,
     },
@@ -56,11 +57,11 @@ const OPERATOR_REFERENCE: &str = "OP_REFERENCE.md";
 
 /// The longest description shown on a card. The full row is one click away
 /// in the Docs pane; a hover is for the first two sentences.
-const DESCRIPTION_CHARS: usize = 480;
+pub(crate) const DESCRIPTION_CHARS: usize = 480;
 
 /// Splits a Markdown table row into its cells. A `\|` is a literal bar
 /// inside a cell, which is how the reference writes `?|` and `||`.
-fn table_cells(line: &str) -> Option<Vec<String>> {
+pub(crate) fn table_cells(line: &str) -> Option<Vec<String>> {
     let row = line.trim();
     let inner = row.strip_prefix('|')?;
     let inner = inner.strip_suffix('|').unwrap_or(inner);
@@ -82,7 +83,7 @@ fn table_cells(line: &str) -> Option<Vec<String>> {
 }
 
 /// The text of every `code span` in a cell, in order.
-fn code_spans(cell: &str) -> Vec<&str> {
+pub(crate) fn code_spans(cell: &str) -> Vec<&str> {
     cell.split('`')
         .skip(1)
         .step_by(2)
@@ -116,6 +117,11 @@ pub(crate) fn read_operator_cards<'a>(
                     let Some(spelling) = code_spans(operator).first().copied() else {
                         continue;
                     };
+                    // Other tables of the file have a row for each of some
+                    // types; a word is no operator.
+                    if spelling.chars().all(char::is_alphanumeric) {
+                        continue;
+                    }
                     cards.entry(spelling.to_owned()).or_insert(OperatorCard {
                         spelling: spelling.to_owned(),
                         name: plain(name),
@@ -152,12 +158,12 @@ pub(crate) fn read_operator_cards<'a>(
     cards
 }
 
-/// The first sentences of a description, up to the card's length.
-fn shortened(description: &str) -> String {
-    if description.chars().count() <= DESCRIPTION_CHARS {
-        return description.to_owned();
+/// The first sentences of a text, up to that many characters.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
     }
-    let head: String = description.chars().take(DESCRIPTION_CHARS).collect();
+    let head: String = text.chars().take(limit).collect();
     // Stop after a whole sentence where there is one, and never inside a
     // code span or an emphasis, which would swallow the rest of the card.
     let cut = head
@@ -183,7 +189,7 @@ impl OperatorCard {
         let mut out = format!("**`{}`** — {}", self.spelling, self.name);
         if !self.description.is_empty() {
             out.push_str("\n\n");
-            out.push_str(&shortened(&self.description));
+            out.push_str(&shortened(&self.description, DESCRIPTION_CHARS));
         }
         if !self.example.is_empty() {
             out.push_str(&format!("\n\nExample: `{}`", self.example));
@@ -374,7 +380,7 @@ pub fn number_card(text: &str) -> Option<String> {
 }
 
 /// Decides what the token at `offset` of `source` has to show. `operator`
-/// answers for an operator's spelling.
+/// answers for an operator's spelling: its card and the section it is from.
 ///
 /// Between two tokens the one that is not white space wins, so the pointer
 /// just after a name still means the name. Code inside a template
@@ -382,13 +388,14 @@ pub fn number_card(text: &str) -> Option<String> {
 pub(crate) fn token_card(
     source: &str,
     offset: usize,
-    operator: impl Fn(&str) -> Option<String>,
+    operator: impl Fn(&str) -> Option<(String, u32)>,
 ) -> TokenCard {
     let Some(token) = token_under_pointer(source, offset) else {
         return TokenCard::Nothing;
     };
-    let card = |markdown: String| TokenCard::Card {
+    let card = |markdown: String, section_id: Option<u32>| TokenCard::Card {
         markdown,
+        section_id,
         start: token.start,
         end: token.end,
     };
@@ -401,9 +408,13 @@ pub(crate) fn token_card(
             start: token.start,
             end: token.end,
         },
-        SyntaxKind::IntLit => number_card(token.text).map_or(TokenCard::Nothing, card),
+        SyntaxKind::IntLit => {
+            number_card(token.text).map_or(TokenCard::Nothing, |markdown| card(markdown, None))
+        }
         SyntaxKind::Whitespace | SyntaxKind::FloatLit => TokenCard::Nothing,
-        _ => operator(token.text).map_or(TokenCard::Nothing, card),
+        _ => operator(token.text).map_or(TokenCard::Nothing, |(markdown, section)| {
+            card(markdown, Some(section))
+        }),
     }
 }
 
@@ -588,7 +599,7 @@ mod tests {
             "First sentence with `code`. {}",
             "More words here. ".repeat(60)
         );
-        let short = shortened(&long);
+        let short = shortened(&long, DESCRIPTION_CHARS);
         assert!(
             short.chars().count() <= DESCRIPTION_CHARS + 2,
             "{}",
@@ -596,13 +607,13 @@ mod tests {
         );
         assert!(short.ends_with(". …"), "{short}");
         assert_eq!(short.matches('`').count() % 2, 0);
-        assert_eq!(shortened("Short."), "Short.");
+        assert_eq!(shortened("Short.", DESCRIPTION_CHARS), "Short.");
     }
 
     #[test]
     fn the_token_under_the_pointer_decides_what_is_shown() {
         let src = "int32:x = f() ?! E9; // a ?! in a comment\nstring:s = \"a ?! b\";\nint64:n = 0FFhex + `t ?! &{x}`;\n";
-        let operator = |spelling: &str| (spelling == "?!").then(|| "the card".to_owned());
+        let operator = |spelling: &str| (spelling == "?!").then(|| ("the card".to_owned(), 7));
         let at = |needle: &str, nth: usize| {
             let offset = src.match_indices(needle).nth(nth).map_or(0, |(i, _)| i);
             token_card(src, offset, operator)
@@ -614,6 +625,7 @@ mod tests {
                 token_card(src, offset, operator),
                 TokenCard::Card {
                     markdown: "the card".to_owned(),
+                    section_id: Some(7),
                     start: first,
                     end: first + 2
                 }
@@ -638,6 +650,7 @@ mod tests {
             token_card(spliced, in_code, operator),
             TokenCard::Card {
                 markdown: "the card".to_owned(),
+                section_id: Some(7),
                 start: in_code,
                 end: in_code + 2
             }
@@ -659,6 +672,7 @@ mod tests {
             token_card(src, src.find("f() ").unwrap_or(0) + 4, operator),
             TokenCard::Card {
                 markdown: "the card".to_owned(),
+                section_id: Some(7),
                 start: first,
                 end: first + 2
             }

@@ -18,4 +18,6 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+nitpick-diffopt = { path = "../../crates/nitpick-diffopt" }
+nitpick-testkit = { workspace = true }
 tempfile = { workspace = true }

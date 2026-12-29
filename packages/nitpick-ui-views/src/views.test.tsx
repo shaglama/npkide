@@ -9,8 +9,11 @@ import {
   MOCK_PACKAGE_GRAPH,
   MOCK_PROOF_STATUS,
 } from "@nitpick/ui-mocks";
+import type { ProofObligationRow } from "@nitpick/protocol";
 import { messageTime } from "./InvertedChatDock.js";
-import { literalRows } from "./DebugTrapPane.js";
+import { programArgs } from "./args.js";
+import { literalRows, trapError, trapPlace } from "./DebugTrapPane.js";
+import { firstDifferentLine } from "./DiffOptLocksPane.js";
 import { evalClause, parseSimpleLiteral, SubsumptionResult, type SubsumptionOutcome } from "./LimitStudioPane.js";
 import { literalIn, parseNitpickInt, parseSignedNitpickInt } from "./literals.js";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -20,6 +23,7 @@ import {
   DebugTrapPane,
   DiffOptLocksPane,
   FailsafePane,
+  FindPane,
   InvertedChatDock,
   LimitStudioPane,
   OfflineDocsPane,
@@ -103,6 +107,7 @@ describe("Optimization comparison", () => {
         diffOpt={{
           ...MOCK_DUAL_OPT_DIFF,
           identicalBehavior: false,
+          differsIn: ["exitCode", "stderr"],
           legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stderr: "trap: IntOverflow", exitCode: 93 },
         }}
       />,
@@ -111,6 +116,45 @@ describe("Optimization comparison", () => {
     expect(noisy).toContain("The two builds differ in exit code, stderr.");
     expect(noisy).toContain("trap: IntOverflow");
     expect(noisy).not.toContain("failsafe arm");
+  });
+
+  it("shows where two outputs part ways", () => {
+    expect(firstDifferentLine("a\nb\nc", "a\nb\nc")).toBeNull();
+    expect(firstDifferentLine("a\nb\nc", "a\nx\nc")).toEqual({ line: 2, a: "b", b: "x" });
+    expect(firstDifferentLine("a", "a\nmore")).toEqual({ line: 2, a: null, b: "more" });
+    const differing = (stdout: string) =>
+      renderToStaticMarkup(
+        <DiffOptLocksPane
+          diffOpt={{
+            ...MOCK_DUAL_OPT_DIFF,
+            identicalBehavior: false,
+            differsIn: ["stdout"],
+            legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stdout },
+          }}
+        />,
+      );
+    expect(differing("ok\nand more")).toContain("stdout first differs in line 2");
+    expect(differing("ok\nand more")).toContain("-O2 and more");
+    // The runs are compared whole; the pane has the first 256 KiB.
+    expect(differing(MOCK_DUAL_OPT_DIFF.legO0.stdout)).toContain("The outputs differ after them");
+  });
+
+  it("splits program arguments as a shell does", () => {
+    expect(programArgs("")).toEqual([]);
+    expect(programArgs("  one\ttwo ")).toEqual(["one", "two"]);
+    expect(programArgs(`"two words" 'and "more"' x"y z"`)).toEqual([
+      "two words",
+      'and "more"',
+      "xy z",
+    ]);
+    expect(programArgs(String.raw`a\ b "q\"\\\n" '\n' "" \\`)).toEqual([
+      "a b",
+      String.raw`q"\\n`,
+      String.raw`\n`,
+      "",
+      "\\",
+    ]);
+    expect(programArgs(`*  $HOME "open`)).toEqual(["*", "$HOME", "open"]);
   });
 
   it("names the failsafe arm a leg ended in", () => {
@@ -162,7 +206,9 @@ describe("Offline docs", () => {
         onCloseSection={() => undefined}
       />,
     );
-    expect(reader).toContain("Why `(*)` counts for nothing");
+    expect(reader).toContain('Why <code class="npk-code-inline">(*)</code> counts for nothing</h5>');
+    // Its title stands above the text once, not twice.
+    expect(reader.split(MOCK_DOC_SECTION.title)).toHaveLength(2);
     expect(reader).toContain("Back to results");
     expect(reader).not.toContain("Results (1)");
     const last = renderToStaticMarkup(
@@ -198,6 +244,21 @@ describe("Limit scratchpad", () => {
     expect(evalClause("0i32 < $", 1n)).toBe(true);
     expect(evalClause("10i32 >= $", 11n)).toBe(false);
     expect(evalClause("$ == 0Bnon", -2n)).toBe(true);
+  });
+
+  it("says whether a struct field may have a rule, and when it cannot tell", () => {
+    const badge = (includesVacantZero: boolean | null) =>
+      renderToStaticMarkup(
+        <LimitStudioPane
+          data={{
+            ...MOCK_LIMIT_INFERENCE,
+            rules: [{ ...MOCK_LIMIT_INFERENCE.rules[0]!, includesVacantZero }],
+          }}
+        />,
+      );
+    expect(badge(true)).toContain("VACANT-ZERO SAFE");
+    expect(badge(false)).toContain("NO STRUCT FIELD");
+    expect(badge(null)).toContain("VACANT-ZERO NOT CHECKED");
   });
 
   it("renders Rule Subsumption Check controls when two or more rules exist", () => {
@@ -365,6 +426,63 @@ describe("Proof and trap reports", () => {
     expect(openHtml).toContain(">Repro</button>");
   });
 
+  const proofRow = (over: Partial<ProofObligationRow>): ProofObligationRow => ({
+    id: "1_1",
+    symbol: "@main",
+    kind: "bounds",
+    state: "open",
+    tier: 1,
+    smtSha256: "a",
+    relPath: "src/main.npk",
+    line: 3,
+    rlimitUsed: null,
+    wallMs: null,
+    candidateCounterexample: null,
+    ...over,
+  });
+  const cockpit = (obligations: ProofObligationRow[]) =>
+    renderToStaticMarkup(
+      <Z3CockpitPane
+        data={{
+          obligations,
+          elisionSummary: { total: obligations.length, discharged: 0, open: 0, budget: 0 },
+        }}
+        onOpenSite={() => undefined}
+        onGenerateRepro={() => undefined}
+      />,
+    );
+
+  it("names each proof row's own file and links only files of the workspace", () => {
+    const html = cockpit([
+      proofRow({ symbol: '@"npk.lexer.Token:Show.text<int32>"', relPath: "src/lexer.npk", line: 41 }),
+      proofRow({ id: "1_2", relPath: "/opt/shared/log.npk", line: 7 }),
+      proofRow({ id: "1_3", symbol: '@"npk.prelude.assert"', relPath: null, line: 90 }),
+    ]);
+    expect(html).toContain("lexer.Token:Show.text&lt;int32&gt;</span>");
+    expect(html).toContain(">src/lexer.npk:41</button>");
+    expect(html).toContain('<span class="npk-mono">/opt/shared/log.npk:7</span>');
+    expect(html).toContain("prelude.assert</span>");
+    expect(html).not.toContain(":90");
+  });
+
+  it("puts unresolved rows first and draws a long table in parts", () => {
+    const settled = Array.from({ length: 450 }, (_, i) =>
+      proofRow({ id: `d${i}`, state: "discharged", line: 1000 + i }),
+    );
+    const html = cockpit([...settled, proofRow({ id: "last", line: 77 })]);
+    expect(html.indexOf("src/main.npk:77")).toBeGreaterThan(0);
+    expect(html.indexOf("src/main.npk:77")).toBeLessThan(html.indexOf("src/main.npk:1000"));
+    expect(html).toContain("Showing 200 of 451");
+    expect(html.match(/<tr>/g)).toHaveLength(201);
+    expect(cockpit(settled.slice(0, 200))).not.toContain("Show more");
+  });
+
+  it("explains an unproven recursion, which has no inputs to reproduce", () => {
+    const html = cockpit([proofRow({ kind: "stack-depth" })]);
+    expect(html).toContain("decreases");
+    expect(html).not.toContain(">Repro</button>");
+  });
+
   it("only links frames with a known declaration in the entry file, plus sibling module links", () => {
     const html = renderToStaticMarkup(
       <DebugTrapPane onJumpToLine={() => undefined} report={{
@@ -389,7 +507,7 @@ describe("Proof and trap reports", () => {
     );
     expect(deep).toContain("… 39,858 more frames …");
     expect(deep).toContain("#39859</span><span>main</span>");
-    expect(html).toContain("Links point to function declarations");
+    expect(html).toContain("links point to function declarations");
 
     const crossFile = renderToStaticMarkup(
       <DebugTrapPane
@@ -412,7 +530,68 @@ describe("Proof and trap reports", () => {
       />,
     );
     expect(crossFile).toContain("lib.helper (lib.npk:4)</button>");
+    expect(crossFile).toContain("The runtime names no source line for it.");
     expect(crossFile).toContain("Balanced nonary");
+  });
+
+  it("shows the error, the line that raised it and the lines that passed it on", () => {
+    const report = {
+      trapped: true,
+      errorName: "app.EStart",
+      errorCode: 812,
+      errorPath: [
+        { module: "input", file: "lib/input.npk", line: 7, source: "fail EEmpty;" },
+        { module: "vendor", file: "/opt/vendor.npk", line: 3, source: null },
+        { module: "prelude", file: null, line: 2308, source: null },
+        { module: "app", file: "src/app.npk", line: 13, source: "int32:v = load(n) ?! EStart;" },
+      ],
+      exitStatus: null,
+      frames: [],
+    };
+    const html = renderToStaticMarkup(
+      <DebugTrapPane report={report} onJumpToFile={() => undefined} />,
+    );
+    expect(html).toContain('Trapped with <code class="npk-code">app.EStart</code>.');
+    expect(html).toContain("lib/input.npk:7</button>");
+    expect(html).toContain("fail EEmpty;");
+    // Only a file of the project can be opened.
+    expect(html).toContain("<span>/opt/vendor.npk:3</span>");
+    expect(html).toContain("<span>prelude:2308</span>");
+    expect(trapPlace(report)).toBe("src/app.npk:13");
+    expect(trapPlace({ ...report, omittedSteps: 2 })).toBe("");
+    expect(trapPlace({ trapped: true, exitStatus: null, frames: [] })).toBe("");
+    expect(trapError({ ...report, errorName: null })).toBe("error number 812");
+    const fault = renderToStaticMarkup(
+      <DebugTrapPane
+        report={{
+          trapped: true,
+          errorName: "MachineFault",
+          signal: "SIGSEGV: address not mapped to object (fault address=0x0)",
+          exitStatus: null,
+          frames: [],
+        }}
+      />,
+    );
+    expect(fault).toContain("(SIGSEGV: address not mapped to object (fault address=0x0))");
+  });
+
+  it("asks a module without main for no arms", () => {
+    const module = renderToStaticMarkup(
+      <FailsafePane
+        data={{
+          ...MOCK_FAILSAFE_PATHS,
+          requiredArms: [
+            { errorId: "HeapOom", category: "unconditional_system", coveredInPick: false },
+            { errorId: "lib.EBoom", category: "user_error", coveredInPick: false },
+          ],
+          missingArms: [],
+        }}
+      />,
+    );
+    expect(module).toContain("A program that uses it must name these errors");
+    expect(module).not.toContain("MISSING");
+    const program = renderToStaticMarkup(<FailsafePane data={MOCK_FAILSAFE_PATHS} />);
+    expect(program).not.toContain("A program that uses it");
   });
 
   it("renders dead failsafe arms, standalone package graph, and interactive settings controls", () => {
@@ -442,5 +621,44 @@ describe("Proof and trap reports", () => {
     expect(settingsHtml).toContain("/tmp/demo-ws");
     expect(settingsHtml).toContain("Re-run Doctor");
     expect(settingsHtml).toContain(">Apply</button>");
+  });
+});
+
+describe("FindPane", () => {
+  const row = (relPath: string, label: string, mark?: readonly [number, number]) => ({
+    relPath,
+    line: 3,
+    col: 5,
+    label,
+    detail: "line 3",
+    ...(mark ? { mark } : {}),
+  });
+  const show = (groups: Parameters<typeof FindPane>[0]["groups"]) =>
+    renderToStaticMarkup(
+      <FindPane query="" onQuery={() => {}} summary="2 places" groups={groups} onOpen={() => {}} />,
+    );
+
+  it("marks the name in its line, without the indentation", () => {
+    const html = show([{ title: "a.npk", rows: [row("a.npk", "    pass two;", [9, 12])] }]);
+    expect(html).toContain("pass <mark>two</mark>;");
+    expect(html).toContain('aria-label="a.npk"');
+    expect(html).not.toContain("disabled");
+  });
+
+  it("does not offer to open a file outside the workspace", () => {
+    const html = show([{ title: "/lib/x.npk", rows: [row("/lib/x.npk", "func:x", [5, 6])] }]);
+    expect(html).toContain('disabled="" title="Outside the workspace"');
+  });
+
+  it("shows a thousand rows at most and says so", () => {
+    const rows = Array.from({ length: 900 }, () => row("a.npk", "x"));
+    const html = show([
+      { title: "a.npk", rows },
+      { title: "b.npk", rows },
+      { title: "c.npk", rows },
+    ]);
+    expect(html.match(/npk-find-row/g)).toHaveLength(1000);
+    expect(html).toContain("The first 1000 are shown.");
+    expect(html).not.toContain("c.npk");
   });
 });

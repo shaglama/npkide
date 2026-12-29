@@ -233,16 +233,28 @@ export function LimitStudioPane({
         ) : (
           data.rules.map((r) => {
             const passed = evaluate(r.clauses, sampleVal, rulesByName, r.ruleName);
-            const localZero = evaluate(r.clauses, 0n, rulesByName, r.ruleName);
-            const zero = localZero !== null ? localZero : r.includesVacantZero;
+            const zero = r.includesVacantZero;
             return (
               <div key={r.ruleName} className="npk-card">
                 <div className="npk-card-title-row">
                   <span className="npk-mono">
                     Rules&lt;{r.targetType}&gt;:{r.ruleName}
                   </span>
-                  <span className={`npk-badge ${zero ? "npk-badge-ok" : "npk-badge-warn"}`}>
-                    {zero ? "VACANT-ZERO SAFE" : "EXCLUDES 0 (NO STRUCT FIELD)"}
+                  <span
+                    className={`npk-badge ${
+                      zero === null ? "npk-badge-muted" : zero ? "npk-badge-ok" : "npk-badge-warn"
+                    }`}
+                    title={
+                      zero === null
+                        ? "This pane cannot read one of the clauses. The compiler checks each struct field with this rule."
+                        : "A struct field starts as zero, so the compiler refuses a rule on it that zero breaks"
+                    }
+                  >
+                    {zero === null
+                      ? "VACANT-ZERO NOT CHECKED"
+                      : zero
+                        ? "VACANT-ZERO SAFE"
+                        : "NO STRUCT FIELD"}
                   </span>
                 </div>
                 <div className="npk-mono npk-sub">

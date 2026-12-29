@@ -1,67 +1,25 @@
 // Run against the production assets and the real local daemon.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile, rm, copyFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { chromium } from "playwright-core";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { agent, openBrowser, parts, project, serve, skipped } from "./workbench.mjs";
 
-const target = resolve("target");
-await mkdir(target, { recursive: true });
-const root = await mkdtemp(join(target, "anvil-browser-"));
-const runtimeDir = await mkdtemp(join(tmpdir(), "npk-rt-"));
+const work = await project();
+const { root } = work;
 const hello = join(root, "hello.npk");
 await copyFile("fixtures/npk/01_hello.npk", hello);
 await copyFile("fixtures/npk/12_divz_literal.npk", join(root, "divz_literal.npk"));
 await copyFile("packaging/onboarding/trapdemo.npk", join(root, "trapdemo.npk"));
 await writeFile(join(root, "note.md"), "# Notes\n");
-const daemon = spawn(
-  process.env.NITPICKD_BIN ?? "target/debug/nitpickd",
-  [
-    "--serve-ui",
-    "--workspace",
-    root,
-    "--port",
-    "0",
-    "--ui-dist",
-    process.env.ANVIL_DIST ?? "apps/nitpick-ide/dist",
-  ],
-  { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir, XDG_CONFIG_HOME: root, XDG_STATE_HOME: runtimeDir } },
-);
-let browser, page;
+let daemon, browser, page;
 try {
-  // The workbench token comes only in the fragment of the address nitpickd
-  // prints; the page served at / holds none.
-  const link = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("No Open Anvil link")), 15000);
-    createInterface({ input: daemon.stdout }).on("line", (line) => {
-      const found = line.match(/Open Anvil\s*:\s*(http:\/\/127\.0\.0\.1:\d+\/#token=[0-9a-f]{64})$/);
-      if (found) {
-        clearTimeout(timer);
-        resolve(found[1]);
-      }
-    });
-  });
-  const url = new URL(link).origin;
-  const token = new URL(link).hash.slice("#token=".length);
-  browser = await chromium.launch({
-    executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome",
-  });
-  page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.setDefaultTimeout(12000);
-  const errors = [];
-  // One intentional stale save below logs a 409; allow it only during that
-  // step so an unexpected conflict anywhere else still fails the run.
-  let expectConflict = false;
-  page.on("pageerror", (error) => {
-    errors.push(error.message);
-    console.error(error);
-  });
-  page.on("console", (msg) => {
-    if (msg.type() === "error" && !(expectConflict && msg.text().includes("409 (Conflict)")))
-      errors.push(msg.text());
-  });
+  daemon = await serve(work);
+  const { link, url, token } = daemon;
+  const opened = await openBrowser();
+  ({ browser, page } = opened);
+  // One intentional stale save below logs a 409; it is allowed only during
+  // that step, so an unexpected conflict anywhere else still fails the run.
+  const { errors, allowed } = opened;
   // Opened without the link, the page asks for it and shows no workbench.
   const bare = await browser.newPage();
   await bare.goto(url);
@@ -73,21 +31,9 @@ try {
   await page.goto(link);
   await page.waitForFunction(() => location.hash === "");
   assert.equal(await page.evaluate(() => sessionStorage.getItem("nitpick-ui-token")), token);
-  const file = page.getByLabel("Workspace file");
-  const button = (name) => page.getByRole("button", { name, exact: true });
-  const status = page.getByRole("status").filter({ visible: true });
-  const tab = (title) => page.locator(".dv-tab").getByText(title, { exact: true });
-  const text = () => page.locator(".monaco-editor .view-lines").innerText();
-  const waitForText = async (value) =>
-    page.waitForFunction(
-      (v) => document.querySelector(".monaco-editor .view-lines")?.textContent?.includes(v),
-      value,
-    );
+  const { file, button, status, tab, text, waitForText, filesListed } = parts(page);
   // Choose the file explicitly; which one opens first is not under test.
-  await page.waitForFunction(
-    () =>
-      (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
-  );
+  await filesListed();
   await file.selectOption("divz_literal.npk");
   await waitForText("divz_literal");
   assert.equal(await file.inputValue(), "divz_literal.npk");
@@ -126,7 +72,8 @@ try {
   await assert.rejects(readFile(join(root, "scratch.npk")), { code: "ENOENT" });
 
   // A declined trace does not start a native run. With LLDB installed,
-  // confirm the first trap and jump to the caller's declaration.
+  // confirm the first trap, go to the line that raised its error and from
+  // there to the caller's declaration.
   page.once("dialog", (d) => d.dismiss());
   await button("Trace first trap").click();
   assert.ok(await button("Trace first trap").isEnabled());
@@ -138,9 +85,12 @@ try {
     page.once("dialog", (d) => d.accept());
     await button("Trace first trap").click();
     await button("trapdemo.third:3").waitFor({ timeout: 30000 });
+    await page.getByText("Trapped with DivByZero", { exact: false }).waitFor();
+    await button("trapdemo.npk:4").click();
+    await page.getByText("Ln 4, Col 1", { exact: true }).waitFor();
     await button("trapdemo.second:7").click();
     await page.getByText("Ln 7, Col 1", { exact: true }).waitFor();
-  } else console.log("SKIP: trace requires LLDB, LLVM and npkrt.o");
+  } else skipped("the trace of a trap (no LLDB, LLVM or npkrt.o)");
   await file.selectOption("hello.npk");
   await waitForText("mod:hello");
   assert.equal(await page.getByText("Discharged: 19").count(), 0);
@@ -174,29 +124,43 @@ try {
   await waitForText("retained");
   await page.getByText("Offline Docs & Specs (SQLite FTS5)").waitFor();
   await page.getByLabel("Theme", { exact: true }).selectOption("anvil-high-contrast");
-  await page.getByPlaceholder("Search NITPICK-", { exact: false }).fill("D-179");
+  await page.getByLabel("Search offline documentation").fill("D-179");
   await button("Search").click();
   await page.getByText("D-179", { exact: true }).first().waitFor();
   await button("Read whole section").first().click();
   await button("Back to results").waitFor();
-  await page.locator(".npk-doc-section").filter({ hasText: "D-179 —" }).waitFor();
+  const cards = page.locator(".npk-card");
+  const reading = (title) => cards.locator("strong").getByText(title).first().waitFor();
+  await reading("D-179 —");
   await button("Next section").click();
-  await page.locator(".npk-doc-section").filter({ hasText: "D-180 —" }).waitFor();
+  await reading("D-180 —");
   await button("Previous section").click();
-  await page.locator(".npk-doc-section").filter({ hasText: "D-179 —" }).waitFor();
+  await reading("D-179 —");
   await button("Back to results").click();
   await page.getByText(/^Results \(\d+\)$/).waitFor();
+  // A link from one page to another is followed to the heading it names.
+  await page.getByLabel("Search offline documentation").fill("declarations and modules");
+  await button("Search").click();
+  await cards
+    .filter({ hasText: "02_CHEAT_SHEET.md" })
+    .filter({ has: page.locator("strong", { hasText: "Declarations and modules" }) })
+    .getByRole("button", { name: "Read whole section" })
+    .click();
+  await cards.getByRole("button", { name: "sealed and hidden fields" }).click();
+  await reading("Sealed and hidden fields");
+  await cards.getByText("10_MODULES.md").waitFor();
+  assert.ok((await cards.locator("pre code").count()) > 0, "code stands apart from the text");
   await page.keyboard.press("Control+s");
   await status.filter({ hasText: "Saved hello.npk" }).waitFor();
   assert.match(await readFile(hello, "utf8"), /^\/\/ retained draft/);
   await button("Format").click();
   await status.filter({ hasText: /Formatted|Already formatted/ }).waitFor();
   await writeFile(hello, "mod:external;\n");
-  expectConflict = true;
+  allowed.text = "409 (Conflict)";
   await button("Save").click();
   await status.filter({ hasText: "changed on disk" }).waitFor();
   await page.waitForTimeout(300);
-  expectConflict = false;
+  allowed.text = null;
   assert.equal(await readFile(hello, "utf8"), "mod:external;\n");
   assert.match(await text(), /retained/);
   await button("Save as").click();
@@ -212,24 +176,8 @@ try {
   await page.getByText("browser test", { exact: true }).waitFor();
 
   // Exercise a real MCP client's stream and persistent question in a separate
-  // thread. Keep the MCP bearer in this Node process, out of the page.
-  const session = JSON.parse(await readFile(join(root, ".nitpick", "mcp-endpoint.json"), "utf8"));
-  const bearer = (await readFile(session.bearerTokenFile, "utf8")).trim();
-  let requestId = 0;
-  async function agentTool(name, args) {
-    const response = await fetch(`${url}/mcp`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
-      body: JSON.stringify({
-        jsonrpc: "2.0", id: ++requestId, method: "tools/call",
-        params: { name, arguments: args },
-      }),
-    });
-    assert.equal(response.status, 200);
-    const body = await response.json();
-    assert.ok(body.result, JSON.stringify(body.error));
-    return body.result.structuredContent;
-  }
+  // thread.
+  const agentTool = await agent(work, daemon);
   const chatTool = (name, args) => agentTool(`ide.chat.${name}`, args);
   const draft = page.getByLabel("Message connected agents");
   const thread = page.getByLabel("Chat thread");
@@ -276,6 +224,8 @@ try {
 
   await tab("Settings").click();
   await button("Re-run Doctor").click();
+  // Its message must not come between a later step and what that one says.
+  await status.filter({ hasText: "Refreshed toolchain doctor" }).waitFor();
   await button("formal-strict").click();
   await page.getByText("profile: formal-strict", { exact: true }).waitFor();
   await button("New").click();
@@ -300,31 +250,27 @@ try {
   // A jump to another file keeps the analysis on screen. Its fixes are for
   // the file that was analyzed and must leave the other one alone.
   const point = (relPath) => agentTool("ide.workbench.open_location", { relPath, line: 1, col: 1 });
-  const opened = (relPath) => page.waitForFunction(
+  const shows = (relPath) => page.waitForFunction(
     (want) => document.querySelector('select[aria-label="Workspace file"]')?.value === want, relPath,
   );
   await point("divz_literal.npk");
-  await opened("divz_literal.npk");
-  const editorText = () => page.locator(".monaco-editor .view-lines").innerText();
-  const untouched = await editorText();
+  await shows("divz_literal.npk");
+  const untouched = await text();
   await page.locator(".quickfix").first().click();
   await status.filter({ hasText: "These edits are for src/new_mod.npk" }).waitFor();
-  assert.equal(await editorText(), untouched);
+  assert.equal(await text(), untouched);
   await point("src/new_mod.npk");
-  await opened("src/new_mod.npk");
+  await shows("src/new_mod.npk");
   await waitForText("0xFF");
   await page.locator(".quickfix").first().click();
-  await waitForText("0FFhexu8");
+  await waitForText("int32:bad = 0FFhex;");
   await page.keyboard.press("Control+z");
   await waitForText("0xFF");
   await page.setViewportSize({ width: 960, height: 720 });
   assert.ok(await page.locator("header").evaluate((el) => el.scrollWidth <= el.clientWidth));
   assert.deepEqual(errors, []);
   await page.reload();
-  await page.waitForFunction(
-    () =>
-      (document.querySelector('select[aria-label="Workspace file"]')?.options.length ?? 0) > 1,
-  );
+  await filesListed();
   await file.selectOption("backup.npk");
   await waitForText("retained");
   assert.equal(await file.inputValue(), "backup.npk");
@@ -332,16 +278,20 @@ try {
   assert.equal(await page.getByLabel("Theme", { exact: true }).inputValue(), "anvil-high-contrast");
   assert.equal(await page.locator("body").getAttribute("data-theme"), "anvil-high-contrast");
   assert.deepEqual(errors, []);
+  // A settings file that cannot be used says why, in place of the settings.
+  await writeFile(join(root, ".nitpick/ide.toml"), "[mcp]\nenabled = false\n");
+  allowed.text = "500 (Internal Server Error)";
+  await page.reload();
+  await filesListed();
+  await tab("Settings").click();
+  await page.getByText(".nitpick/ide.toml: unknown setting mcp").waitFor();
+  assert.deepEqual(errors, []);
   console.log("Browser checks passed");
 } catch (error) {
-  if (page) {
-    console.error((await page.locator("body").innerText()).slice(0, 1800));
-    await page.screenshot({ path: join(target, "browser-error.png") });
-  }
+  if (page) await parts(page).report("browser");
   throw error;
 } finally {
   await browser?.close();
-  daemon.kill();
-  await rm(root, { recursive: true, force: true });
-  await rm(runtimeDir, { recursive: true, force: true });
+  await daemon?.stop();
+  await work.remove();
 }

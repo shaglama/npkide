@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod functions;
+pub mod highlight;
 pub mod keywords;
 pub mod lexer;
 pub mod line_index;
@@ -13,9 +15,12 @@ use nitpick_proto::domain::{
 use nitpick_proto::ports::SyntaxEnginePort;
 use sha2::{Digest, Sha256};
 
+pub use crate::functions::{functions, Function};
+pub use crate::highlight::{highlights, Highlight};
 pub use crate::keywords::{is_keyword, keyword_category, KeywordCategory, KEYWORDS};
 pub use crate::lexer::{
-    int_literal, lex, token_holding, token_under_pointer, IntLiteral, LexToken, NumBase, TokenAt,
+    in_prose, int_literal, lex, string_value, token_under_pointer, tokens_with_code, unfinished,
+    Half, IntLiteral, LexToken, NumBase, TokenAt, Unfinished,
 };
 pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;
@@ -53,50 +58,33 @@ fn sha256_hex(source: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn byte_to_line_col(source: &str, byte_offset: usize) -> (u32, u32) {
-    LineIndex::new(source).line_col(byte_offset)
-}
-
+/// `0FFhex` for `0xFF`. A type that was written stays; where none was, what
+/// stands around the literal decides, and a guess here would often be refused.
 fn convert_prefixed_literal(text: &str) -> Option<String> {
-    let (base, suffix, min_width) = match text.as_bytes().get(1)? {
-        b'x' | b'X' => (16, "hex", 8),
-        b'b' | b'B' => (2, "bin", 8),
-        b'o' | b'O' => (8, "oct", 16),
+    let (base, suffix) = match text.as_bytes().get(1)? {
+        b'x' | b'X' => (16, "hex"),
+        b'b' | b'B' => (2, "bin"),
+        b'o' | b'O' => (8, "oct"),
         _ => return None,
     };
     let rest = text.get(2..)?;
-    let mut explicit_type = None;
-    let mut digit_part = rest;
-    for ty in [
+    let (digits, width) = [
         "i4096", "i2048", "i1024", "i512", "i256", "i128", "i64", "i32", "i16", "i8", "u4096",
         "u2048", "u1024", "u512", "u256", "u128", "u64", "u32", "u16", "u8",
-    ] {
-        if let Some(stem) = rest.strip_suffix(ty) {
-            if !stem.is_empty() {
-                explicit_type = Some(ty);
-                digit_part = stem;
-                break;
-            }
-        }
+    ]
+    .iter()
+    .find_map(|ty| Some((rest.strip_suffix(ty).filter(|d| !d.is_empty())?, *ty)))
+    .unwrap_or((rest, ""));
+    let digits = digits.replace('_', "").to_ascii_uppercase();
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(base)) {
+        return None;
     }
-    let digits = digit_part.replace('_', "");
-    let value = u128::from_str_radix(&digits, base).ok()?;
     let prefix = if digits.starts_with(|c: char| c.is_ascii_digit()) {
         ""
     } else {
         "0"
     };
-    let width_suffix = match explicit_type {
-        Some(ty) => ty.to_owned(),
-        None => {
-            let bits = (128 - value.leading_zeros()).max(min_width);
-            format!("u{}", bits.next_power_of_two())
-        }
-    };
-    let converted = format!(
-        "{prefix}{}{suffix}{width_suffix}",
-        digits.to_ascii_uppercase(),
-    );
+    let converted = format!("{prefix}{digits}{suffix}{width}");
     // A value past the compiler's 64-bit envelope has no literal to offer.
     int_literal(&converted).is_some().then_some(converted)
 }
@@ -150,9 +138,9 @@ fn matching_open(
     None
 }
 
-fn range_of(source: &str, start_byte: usize, end_byte: usize) -> LineColRange {
-    let (start_line, start_col) = byte_to_line_col(source, start_byte);
-    let (end_line, end_col) = byte_to_line_col(source, end_byte);
+fn range_of(lines: &LineIndex<'_>, start_byte: usize, end_byte: usize) -> LineColRange {
+    let (start_line, start_col) = lines.line_col(start_byte);
+    let (end_line, end_col) = lines.line_col(end_byte);
     LineColRange {
         start_line,
         start_col,
@@ -191,8 +179,11 @@ fn has_receiver_field(
     })
 }
 
-fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix> {
-    let code = code_tokens(tokens);
+fn detect_taint_quickfixes(
+    source: &str,
+    lines: &LineIndex<'_>,
+    code: &[&LexToken<'_>],
+) -> Vec<CodeFix> {
     let mut fixes = Vec::new();
     for i in 0..code.len() {
         let if_tok = code[i];
@@ -210,10 +201,16 @@ fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix
             continue;
         }
         let Some(rparen_idx) =
-            matching_bracket(&code, i + 1, SyntaxKind::LParen, SyntaxKind::RParen)
+            matching_bracket(code, i + 1, SyntaxKind::LParen, SyntaxKind::RParen)
         else {
             continue;
         };
+        // Refuse `||`: `!r.is_error && r.value > 0 || force` also runs the
+        // body after an error, and the nested form would not.
+        let condition = &code[i + 2..rparen_idx];
+        if condition.iter().any(|t| t.kind == SyntaxKind::PipePipe) {
+            continue;
+        }
         // First `&&` at the condition's own nesting level.
         let mut amp_idx = None;
         let mut depth = 0usize;
@@ -228,10 +225,10 @@ fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix
             }
         }
         let Some(amp_idx) = amp_idx else { continue };
-        let Some(receiver) = negated_is_error_receiver(&code, i + 2, amp_idx) else {
+        let Some(receiver) = negated_is_error_receiver(code, i + 2, amp_idx) else {
             continue;
         };
-        if !has_receiver_field(&code, amp_idx + 1, rparen_idx, receiver, "value") {
+        if !has_receiver_field(code, amp_idx + 1, rparen_idx, receiver, "value") {
             continue;
         }
         let Some(lbrace_idx) = (rparen_idx + 1 < code.len()
@@ -250,7 +247,7 @@ fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix
             continue;
         }
         let Some(rbrace_idx) =
-            matching_bracket(&code, lbrace_idx, SyntaxKind::LBrace, SyntaxKind::RBrace)
+            matching_bracket(code, lbrace_idx, SyntaxKind::LBrace, SyntaxKind::RBrace)
         else {
             continue;
         };
@@ -302,7 +299,7 @@ fn detect_taint_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix
             code: "NITPICK-TAINT-001".to_owned(),
             title: "Split compound Result guard into taint-safe nested `if`".to_owned(),
             edits: vec![TextEditHunk {
-                range: range_of(source, line_start, rbrace.end as usize),
+                range: range_of(lines, line_start, rbrace.end as usize),
                 new_text: format!(
                     "{indent}if ({guard}) {{\n{indent}    if ({cond}) {{{indented_body}{indent}    }}\n{indent}}}"
                 ),
@@ -377,8 +374,7 @@ fn postfix_operand_start(code: &[&LexToken<'_>], end: usize) -> Option<usize> {
     Some(start)
 }
 
-fn detect_precedence_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<CodeFix> {
-    let code = code_tokens(tokens);
+fn detect_precedence_quickfixes(lines: &LineIndex<'_>, code: &[&LexToken<'_>]) -> Vec<CodeFix> {
     let mut fixes = Vec::new();
     for i in 0..code.len() {
         if code[i].kind != SyntaxKind::TrapUnwrap {
@@ -415,9 +411,13 @@ fn detect_precedence_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<Co
         }) {
             continue;
         }
-        let Some(operand_start) = postfix_operand_start(&code, i) else {
+        let Some(mut operand_start) = postfix_operand_start(code, i) else {
             continue;
         };
+        // `await` binds tighter than `?!`, and takes a call and nothing else.
+        if operand_start > 0 && code[operand_start - 1].text == "await" {
+            operand_start -= 1;
+        }
         let open_at = code[operand_start].start as usize;
         let close_at = code[err_end].end as usize;
         fixes.push(CodeFix {
@@ -425,93 +425,14 @@ fn detect_precedence_quickfixes(source: &str, tokens: &[LexToken<'_>]) -> Vec<Co
             title: "Parenthesize `?!` before arithmetic operator".to_owned(),
             edits: vec![
                 TextEditHunk {
-                    range: range_of(source, open_at, open_at),
+                    range: range_of(lines, open_at, open_at),
                     new_text: "(".to_owned(),
                 },
                 TextEditHunk {
-                    range: range_of(source, close_at, close_at),
+                    range: range_of(lines, close_at, close_at),
                     new_text: ")".to_owned(),
                 },
             ],
-        });
-    }
-    fixes
-}
-
-/// Statement heads and void memory builtins that need no `discard(...)`.
-/// Compared as whole names: `exit_handler();` is an ordinary call.
-const NON_BARE_CALLS: &[&str] = &[
-    "discard",
-    "drop",
-    "exit",
-    "pass",
-    "fail",
-    "relay",
-    "return",
-    "dalloc",
-    "wildx_seal",
-    "wildx_write",
-    "wildx_free",
-    "assert_static",
-    "prove",
-];
-
-fn detect_bare_call_quickfixes(source: &str, root: &SyntaxNode) -> Vec<CodeFix> {
-    let mut fixes = Vec::new();
-    for node in root.descendants() {
-        if node.kind() != SyntaxKind::Stmt {
-            continue;
-        }
-        let text = node.text().to_string();
-        let (stmt_tokens, _) = lex(&text);
-        let code = code_tokens(&stmt_tokens);
-        // The whole statement must be one call: `path(args);`
-        let Some(first) = code.first() else { continue };
-        if first.kind != SyntaxKind::Ident {
-            continue;
-        }
-        let mut callee_end = 0usize;
-        while code
-            .get(callee_end + 1)
-            .is_some_and(|t| t.kind == SyntaxKind::Dot)
-            && code
-                .get(callee_end + 2)
-                .is_some_and(|t| t.kind == SyntaxKind::Ident)
-        {
-            callee_end += 2;
-        }
-        if NON_BARE_CALLS.contains(&code[callee_end].text) && callee_end == 0 {
-            continue;
-        }
-        let Some(lparen_idx) = (callee_end + 1 < code.len()
-            && code[callee_end + 1].kind == SyntaxKind::LParen)
-            .then_some(callee_end + 1)
-        else {
-            continue;
-        };
-        let Some(rparen_idx) =
-            matching_bracket(&code, lparen_idx, SyntaxKind::LParen, SyntaxKind::RParen)
-        else {
-            continue;
-        };
-        // Only `;` may follow the call's closing paren.
-        if !(code.len() == rparen_idx + 2 && code[rparen_idx + 1].kind == SyntaxKind::Semi) {
-            continue;
-        }
-        let trimmed = text.trim();
-        let Some(body) = trimmed.strip_suffix(';') else {
-            continue;
-        };
-        let leading_ws = text.len().saturating_sub(text.trim_start().len());
-        let start_byte = usize::from(node.text_range().start()).saturating_add(leading_ws);
-        let end_byte = usize::from(node.text_range().end());
-        fixes.push(CodeFix {
-            code: "NITPICK-TYPE-039".to_owned(),
-            title: format!("Discard unused call result: `discard({body});`"),
-            edits: vec![TextEditHunk {
-                range: range_of(source, start_byte, end_byte),
-                new_text: format!("discard({body});"),
-            }],
         });
     }
     fixes
@@ -557,97 +478,23 @@ impl SyntaxEnginePort for SyntaxEngine {
     }
 
     fn semantic_tokens(&self, cst: &LosslessCstHandle) -> Vec<SemanticTokenRow> {
-        let (tokens, _) = lex(&cst.lossless_text);
-        let mut out = Vec::new();
-        let mut prev_kind: Option<SyntaxKind> = None;
-        let mut decl_fixed = false;
-        let mut decl_limit = false;
-
-        for tok in &tokens {
-            if tok.kind.is_trivia() {
-                continue;
-            }
-            // Columns are UTF-16 code units (see the lexer), so lengths are too;
-            // counting chars would shorten astral-plane tokens by one per char.
-            let len =
-                u32::try_from(tok.text.chars().map(char::len_utf16).sum::<usize>()).unwrap_or(0);
-            let line_zero = tok.line.saturating_sub(1);
-            let col_zero = tok.col.saturating_sub(1);
-            let mut modifiers: Vec<String> = Vec::new();
-            let token_type = match tok.kind {
-                SyntaxKind::Keyword => {
-                    match tok.text {
-                        "wild" | "wildx" => modifiers.push("nitpick.wildMemory".to_owned()),
-                        "fixed" => {
-                            decl_fixed = true;
-                            modifiers.push("nitpick.fixedBinding".to_owned());
-                        }
-                        "limit" => {
-                            decl_limit = true;
-                            modifiers.push("nitpick.limitGuarded".to_owned());
-                        }
-                        "never" | "raw" => modifiers.push("nitpick.neverFails".to_owned()),
-                        _ => {}
-                    }
-                    "keyword"
+        let text = &cst.lossless_text;
+        let lines = LineIndex::new(text);
+        // Columns are UTF-16 code units, so lengths are too.
+        let units = |t: &str| t.chars().map(char::len_utf16).sum::<usize>();
+        highlights(text)
+            .into_iter()
+            .map(|h| {
+                let (line, start_col) = lines.position_utf16(h.span.start);
+                SemanticTokenRow {
+                    line,
+                    start_col,
+                    length: u32::try_from(units(&text[h.span])).unwrap_or(0),
+                    token_type: h.token_type.to_owned(),
+                    modifiers: h.modifiers.into_iter().map(str::to_owned).collect(),
                 }
-                SyntaxKind::TrapUnwrap
-                | SyntaxKind::TrapPanic
-                | SyntaxKind::QuestionQuestionBang => {
-                    modifiers.push("nitpick.trappingSite".to_owned());
-                    "operator"
-                }
-                SyntaxKind::RawOp => {
-                    modifiers.push("nitpick.neverFails".to_owned());
-                    "operator"
-                }
-                SyntaxKind::BorrowMut | SyntaxKind::BorrowImm => "operator",
-                SyntaxKind::IntLit | SyntaxKind::FloatLit => "number",
-                SyntaxKind::InvalidPrefixNum => "invalid",
-                SyntaxKind::StringLit
-                | SyntaxKind::RawStringLit
-                | SyntaxKind::BlockStringLit
-                | SyntaxKind::TemplateString
-                | SyntaxKind::CharLit => "string",
-                SyntaxKind::Ident => {
-                    if prev_kind == Some(SyntaxKind::Colon) {
-                        if decl_fixed {
-                            modifiers.push("nitpick.fixedBinding".to_owned());
-                            decl_fixed = false;
-                        }
-                        if decl_limit {
-                            modifiers.push("nitpick.limitGuarded".to_owned());
-                            decl_limit = false;
-                        }
-                    }
-                    "variable"
-                }
-                SyntaxKind::Semi
-                | SyntaxKind::Eq
-                | SyntaxKind::LBrace
-                | SyntaxKind::RBrace
-                | SyntaxKind::Comma
-                | SyntaxKind::RParen => {
-                    decl_fixed = false;
-                    decl_limit = false;
-                    prev_kind = Some(tok.kind);
-                    continue;
-                }
-                _ => {
-                    prev_kind = Some(tok.kind);
-                    continue;
-                }
-            };
-            prev_kind = Some(tok.kind);
-            out.push(SemanticTokenRow {
-                line: line_zero,
-                start_col: col_zero,
-                length: len,
-                token_type: token_type.to_owned(),
-                modifiers,
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     fn syntax_quickfixes(&self, cst: &LosslessCstHandle) -> Vec<CodeFix> {
@@ -678,11 +525,10 @@ impl SyntaxEnginePort for SyntaxEngine {
             }
         }
 
-        fixes.extend(detect_taint_quickfixes(source, &tokens));
-        fixes.extend(detect_precedence_quickfixes(source, &tokens));
-
-        let root = SyntaxNode::new_root(parse_to_green_node(&tokens));
-        fixes.extend(detect_bare_call_quickfixes(source, &root));
+        let lines = LineIndex::new(source);
+        let code = code_tokens(&tokens);
+        fixes.extend(detect_taint_quickfixes(source, &lines, &code));
+        fixes.extend(detect_precedence_quickfixes(&lines, &code));
         fixes
     }
 }
@@ -769,8 +615,10 @@ mod tests {
     fn a_prefixed_literal_fix_is_offered_only_when_the_lexer_accepts_it() {
         let engine = SyntaxEngine::new();
         for (literal, want) in [
-            ("0x7FFFFFFFFFFFFFFF", Some("7FFFFFFFFFFFFFFFhexu64")),
-            ("0xFFFF_FFFF", Some("0FFFFFFFFhexu32")),
+            // What stands around it says how wide it is, as with `0xFF`.
+            ("0x7FFFFFFFFFFFFFFF", Some("7FFFFFFFFFFFFFFFhex")),
+            ("0xFFFF_FFFF", Some("0FFFFFFFFhex")),
+            ("0x1fu8", Some("1Fhexu8")),
             // Past the 64-bit envelope, whatever the type.
             ("0x8000000000000000", None),
             ("0xFFFFFFFFFFFFFFFF", None),
@@ -792,16 +640,16 @@ mod tests {
     }
 
     #[test]
-    fn all_four_quickfixes_fire_on_fixtures() {
+    fn every_quickfix_fires() {
         let engine = SyntaxEngine::new();
 
         let lex_src = "int32:bad = 0xFF;\nint32:b = 0b1010;\nint32:o = 0o755;";
         let lex_fixes = engine.syntax_quickfixes(&engine.parse_cst(lex_src));
         assert!(lex_fixes
             .iter()
-            .any(|f| f.code == "NITPICK-LEX-003" && f.edits[0].new_text == "0FFhexu8"));
-        assert!(lex_fixes.iter().any(|f| f.edits[0].new_text == "1010binu8"));
-        assert!(lex_fixes.iter().any(|f| f.edits[0].new_text == "755octu16"));
+            .any(|f| f.code == "NITPICK-LEX-003" && f.edits[0].new_text == "0FFhex"));
+        assert!(lex_fixes.iter().any(|f| f.edits[0].new_text == "1010bin"));
+        assert!(lex_fixes.iter().any(|f| f.edits[0].new_text == "755oct"));
 
         let taint_src = "if (!r.is_error && r.value > 0i32) {\n    exit 0i32;\n}";
         let taint_fixes = engine.syntax_quickfixes(&engine.parse_cst(taint_src));
@@ -810,10 +658,6 @@ mod tests {
         let prec_src = "int32:v = read_val(5i32) ?! E9 + 1i32;";
         let prec_fixes = engine.syntax_quickfixes(&engine.parse_cst(prec_src));
         assert!(prec_fixes.iter().any(|f| f.code == "NITPICK-PREC-001"));
-
-        let bare_src = "func:main = int32() {\n    helper();\n};";
-        let bare_fixes = engine.syntax_quickfixes(&engine.parse_cst(bare_src));
-        assert!(bare_fixes.iter().any(|f| f.code == "NITPICK-TYPE-039"));
     }
 
     /// Applies a fix's edits the way an editor would (last edit first), so a
@@ -873,10 +717,13 @@ mod tests {
             apply_fix(src, &fix),
             "if (!r.is_error) {\n    if (r.value > 0i32) {\n        exit 0i32;\n    }\n}"
         );
-        // Same-line bodies and `else` are refused, never mangled.
+        // Same-line bodies and `else` are refused, never mangled. So is `||`:
+        // what stands behind it also counts after an error.
         for refused in [
             "if (!r.is_error && r.value > 0i32) { exit 0i32; }",
             "if (!r.is_error && r.value > 0i32) {\n    exit 0i32;\n} else {\n    exit 1i32;\n}",
+            "if (!r.is_error && r.value > 0i32 || force) {\n    exit 0i32;\n}",
+            "if ((!r.is_error || force) && r.value > 0i32) {\n    exit 0i32;\n}",
         ] {
             let fixes = engine.syntax_quickfixes(&engine.parse_cst(refused));
             assert!(
@@ -899,6 +746,13 @@ mod tests {
         let src = "pass read_val(5i32) ?! E9 + 1i32;";
         let fix = only_fix(&engine, src, "NITPICK-PREC-001");
         assert_eq!(apply_fix(src, &fix), "pass (read_val(5i32) ?! E9) + 1i32;");
+        // `await` takes the call alone, so it goes inside.
+        let src = "int64:v = 1i64 + await f(1i64) ?! E9 + 1i64;";
+        let fix = only_fix(&engine, src, "NITPICK-PREC-001");
+        assert_eq!(
+            apply_fix(src, &fix),
+            "int64:v = 1i64 + (await f(1i64) ?! E9) + 1i64;"
+        );
         // Already parenthesized, and `?!` inside a string: no fix at all.
         for quiet in [
             "int32:v = (read_val(5i32) ?! E9) + 1i32;",
@@ -913,26 +767,22 @@ mod tests {
         }
     }
 
+    /// An editor asks for the fixes after every change of the text.
     #[test]
-    fn bare_call_fix_uses_whole_callee_names() {
+    fn many_fixes_in_a_long_file_take_no_longer_than_reading_it() {
         let engine = SyntaxEngine::new();
-        let src = "func:main = int32() {\n    exit_handler();\n    helper();\n};";
-        let fixes = engine.syntax_quickfixes(&engine.parse_cst(src));
-        let bare: Vec<&CodeFix> = fixes
-            .iter()
-            .filter(|f| f.code == "NITPICK-TYPE-039")
-            .collect();
-        assert_eq!(bare.len(), 2, "both plain calls get a fix: {fixes:?}");
-        assert_eq!(
-            apply_fix(src, bare[0]),
-            "func:main = int32() {\n    discard(exit_handler());\n    helper();\n};"
-        );
-        // Statements that already dispose of their result get nothing.
-        let src = "func:main = int32() {\n    drop(take());\n    discard(helper());\n    return Result{value: 0i32};\n};";
-        let fixes = engine.syntax_quickfixes(&engine.parse_cst(src));
+        let line = "    int32:v = read_val(5i32) ?! E9 + 0xFF;\n";
+        let cst = engine.parse_cst(&line.repeat(2_000));
+        let start = std::time::Instant::now();
+        let read = lex(&cst.lossless_text).0.len();
+        let reading = start.elapsed();
+        let start = std::time::Instant::now();
+        let fixes = engine.syntax_quickfixes(&cst);
+        assert!(read > 0 && fixes.len() == 4_000);
+        let took = start.elapsed();
         assert!(
-            fixes.iter().all(|f| f.code != "NITPICK-TYPE-039"),
-            "no bare-call fix expected: {fixes:?}"
+            took < reading * 20,
+            "{took:?} for the fixes, {reading:?} for the text"
         );
     }
 

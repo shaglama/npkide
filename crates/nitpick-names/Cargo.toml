@@ -1,0 +1,24 @@
+[package]
+name = "nitpick-names"
+description = "What each name in a Nitpick program refers to: outlines, definitions, references, renames, completion and call signatures, in one file and across its imports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nitpick-hir = { path = "../nitpick-hir" }
+nitpick-proto = { workspace = true }
+nitpick-syntax = { path = "../nitpick-syntax" }
+serde = { workspace = true }
+
+[dev-dependencies]
+nitpick-oracle = { path = "../nitpick-oracle" }
+nitpick-testkit = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

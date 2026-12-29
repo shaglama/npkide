@@ -1,0 +1,4 @@
+# Written by scripts/check_tree_sitter.py --write.
+grammars/tree-sitter-nitpick/src/parser.c linguist-generated
+grammars/tree-sitter-nitpick/src/*.json linguist-generated
+grammars/tree-sitter-nitpick/src/tree_sitter/* linguist-generated

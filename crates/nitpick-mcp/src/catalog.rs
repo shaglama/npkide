@@ -50,7 +50,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             "Post a Markdown message to the person in the Anvil chat dock. This only speaks; it changes no file.",
             object(
                 json!({
-                    "markdown": text("The message, in Markdown."),
+                    "markdown": text("The message, in Markdown. A link such as [parse](src/parse.npk#L12) opens that line in Anvil. HTML shows as text and pictures are not loaded."),
                     "agentBadge": text(BADGE),
                     "threadId": text(THREAD),
                     "role": { "type": "string", "enum": ["assistant", "auditor", "system"], "description": "Who is speaking. Defaults to `assistant`." },
@@ -146,7 +146,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             "The data behind one Anvil pane as of its last run. A pane that has not run yet returns `status: empty`.",
             object(
                 json!({
-                    "pane": { "type": "string", "enum": ["diagnostics", "failsafe", "borrows", "limits", "z3", "diffopt"], "description": "Which pane. Defaults to `failsafe`. `diffopt` holds the last O0/O2 comparison the person ran." },
+                    "pane": { "type": "string", "enum": ["diagnostics", "failsafe", "borrows", "limits", "z3", "diffopt", "trap"], "description": "Which pane. Defaults to `failsafe`. `diffopt` holds the last O0/O2 comparison the person ran, and `trap` the last program they traced to its first trap: the error, the lines it went through and the call chain." },
                 }),
                 &[],
             ),
@@ -183,7 +183,7 @@ pub fn tool_spec(name: &str) -> Option<(&'static str, Value)> {
             object(json!({ "entryRelPath": text(ENTRY) }), &[]),
         ),
         "nitpick.docs.lookup" => (
-            "Search the offline Nitpick reference, or fetch the page for one diagnostic code. Each result is the start of a section and carries its `sectionId`; pass that id back to read the section whole, with its subsections. Works with no network.",
+            "Search the offline Nitpick reference, or fetch the page for one diagnostic code. A search returns its best matches in `results`. Each is the start of a section and carries its `sectionId`; pass that id back to read the section whole, with its subsections. Works with no network.",
             object(
                 json!({
                     "query": text("Words to search for, such as `failsafe` or `limit rules`."),

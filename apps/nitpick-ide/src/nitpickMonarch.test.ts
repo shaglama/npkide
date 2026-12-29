@@ -135,8 +135,13 @@ describe("Nitpick Monarch grammar", () => {
       resolve(repoRoot, "grammars/tree-sitter-nitpick/grammar.js"),
       "utf8",
     );
+    // This grammar has the words where the syntax has them. Two are only
+    // reserved, and `derive` is the name of an attribute.
+    const withoutSyntax = new Set(["cfg", "defaults", "derive"]);
     for (const kw of ALL_170_KEYWORDS) {
-      expect(tsGrammar.includes(`"${kw}"`), `Tree-sitter grammar missing keyword ${kw}`).toBe(true);
+      expect(tsGrammar.includes(`"${kw}"`), `${kw} in the Tree-sitter grammar`).toBe(
+        !withoutSyntax.has(kw),
+      );
     }
   });
 });

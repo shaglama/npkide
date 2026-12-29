@@ -3,16 +3,26 @@ export { BorrowSwimlanePane, type BorrowSwimlanePaneProps } from "./BorrowSwimla
 export { LimitStudioPane, SubsumptionResult, type LimitStudioPaneProps, type SubsumptionOutcome } from "./LimitStudioPane.js";
 export { Z3CockpitPane, type Z3CockpitPaneProps } from "./Z3CockpitPane.js";
 export { DiffOptLocksPane, type DiffOptLocksPaneProps } from "./DiffOptLocksPane.js";
-export { DebugTrapPane, type DebugTrapPaneProps } from "./DebugTrapPane.js";
+export {
+  DebugTrapPane,
+  trapError,
+  trapPlace,
+  type DebugTrapPaneProps,
+} from "./DebugTrapPane.js";
 export {
   OfflineDocsPane,
   type OfflineDocsExample,
   type OfflineDocsPaneProps,
 } from "./OfflineDocsPane.js";
+export { Markdown, type MarkdownProps } from "./Markdown.js";
+export { FindPane, type FindGroup, type FindPaneProps, type FindRow } from "./FindPane.js";
 export { SettingsPane, type DoctorEntry, type SettingsPaneProps } from "./SettingsPane.js";
 export {
   InvertedChatDock,
+  linkedPlace,
+  noUnsentTexts,
   type InvertedChatDockProps,
+  type UnsentTexts,
   type UiChatMessage,
   type UiDiffProposal,
 } from "./InvertedChatDock.js";

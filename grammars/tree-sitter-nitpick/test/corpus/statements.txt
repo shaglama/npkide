@@ -1,0 +1,332 @@
+============================
+Declarations and assignments
+============================
+
+func:f = NIL() {
+    wild int8->:p = alloc(8i64);
+    limit<Small> int32[3]:_~a = [1i32, 2i32, 3i32];
+    Point:q = Point{ x: 1i32, y: 2i32 };
+    a[0] = 4i32;
+    q.x +%= 1i32;
+};
+
+---
+
+(source_file
+  (func_decl
+    (identifier)
+    (type_expr
+      (identifier))
+    (param_list)
+    (block
+      (var_decl
+        (memory_qualifier)
+        (type_expr
+          (builtin_type))
+        (identifier)
+        (expr
+          (call_expr
+            (expr
+              (identifier))
+            (expr
+              (number_literal)))))
+      (var_decl
+        (limit_attr
+          (identifier))
+        (type_expr
+          (builtin_type)
+          (expr
+            (number_literal)))
+        (identifier)
+        (expr
+          (array_literal
+            (expr
+              (number_literal))
+            (expr
+              (number_literal))
+            (expr
+              (number_literal)))))
+      (var_decl
+        (type_expr
+          (identifier))
+        (identifier)
+        (expr
+          (struct_literal
+            (identifier)
+            (field_init
+              (identifier)
+              (expr
+                (number_literal)))
+            (field_init
+              (identifier)
+              (expr
+                (number_literal))))))
+      (assign_stmt
+        (expr
+          (index_expr
+            (expr
+              (identifier))
+            (expr
+              (number_literal))))
+        (expr
+          (number_literal)))
+      (assign_stmt
+        (expr
+          (member_expr
+            (expr
+              (identifier))
+            (identifier)))
+        (compound_assign)
+        (expr
+          (number_literal))))))
+
+================================
+Loops, labels and their promises
+================================
+
+func:f = NIL() {
+    outer: while (i < n) decreases n - i invariant i >= 0i32, n < 9i32 {
+        for (int32:k in 0i32..n) { if (k == 2i32) { continue outer; } else { break; } }
+    }
+    till (10i32, 1i32) { discard($); }
+    loop (0i32, 5i32, 1i32) unbounded { }
+    when (ok) { } then { } end { }
+};
+
+---
+
+(source_file
+  (func_decl
+    (identifier)
+    (type_expr
+      (identifier))
+    (param_list)
+    (block
+      (label
+        (identifier))
+      (while_stmt
+        (expr
+          (binary_expr
+            (expr
+              (identifier))
+            (expr
+              (identifier))))
+        (loop_contract
+          (expr
+            (binary_expr
+              (expr
+                (identifier))
+              (expr
+                (identifier)))))
+        (loop_contract
+          (expr
+            (binary_expr
+              (expr
+                (identifier))
+              (expr
+                (number_literal))))
+          (expr
+            (binary_expr
+              (expr
+                (identifier))
+              (expr
+                (number_literal)))))
+        (block
+          (for_stmt
+            (type_expr
+              (builtin_type))
+            (identifier)
+            (expr
+              (binary_expr
+                (expr
+                  (number_literal))
+                (expr
+                  (identifier))))
+            (block
+              (if_stmt
+                (expr
+                  (binary_expr
+                    (expr
+                      (identifier))
+                    (expr
+                      (number_literal))))
+                (block
+                  (continue_stmt
+                    (identifier)))
+                (block
+                  (break_stmt)))))))
+      (till_stmt
+        (expr
+          (number_literal))
+        (expr
+          (number_literal))
+        (block
+          (expr_stmt
+            (expr
+              (unary_result_expr
+                (expr
+                  (expr
+                    (checked_value))))))))
+      (loop_stmt
+        (expr
+          (number_literal))
+        (expr
+          (number_literal))
+        (expr
+          (number_literal))
+        (loop_contract)
+        (block))
+      (when_stmt
+        (expr
+          (identifier))
+        (block)
+        (block)
+        (block)))))
+
+==================
+The arms of a pick
+==================
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (DivByZero, files.ENoFile) { exit 2i32; },
+        last: (Point{ x, y }) where (x > y) { fall done; },
+        done: (*) { exit 9i32; }
+        ERR: { exit 1i32; }
+    }
+    int32:v = pick (n) { (1i32) { give 2i32; } (*) { give 3i32; } };
+};
+
+---
+
+(source_file
+  (func_decl
+    (identifier)
+    (type_expr
+      (builtin_type))
+    (param_list
+      (param
+        (type_expr
+          (identifier))
+        (identifier)))
+    (block
+      (pick_stmt
+        (expr
+          (identifier))
+        (pick_arm
+          (expr
+            (identifier))
+          (expr
+            (member_expr
+              (expr
+                (identifier))
+              (identifier)))
+          (block
+            (exit_stmt
+              (expr
+                (number_literal)))))
+        (pick_arm
+          (label
+            (identifier))
+          (struct_pattern
+            (identifier)
+            (identifier)
+            (identifier))
+          (expr
+            (binary_expr
+              (expr
+                (identifier))
+              (expr
+                (identifier))))
+          (block
+            (fall_stmt
+              (identifier))))
+        (pick_arm
+          (label
+            (identifier))
+          (block
+            (exit_stmt
+              (expr
+                (number_literal)))))
+        (pick_arm
+          (block
+            (exit_stmt
+              (expr
+                (number_literal))))))
+      (var_decl
+        (type_expr
+          (builtin_type))
+        (identifier)
+        (expr
+          (pick_expr
+            (expr
+              (identifier))
+            (pick_arm
+              (expr
+                (number_literal))
+              (block
+                (give_stmt
+                  (expr
+                    (number_literal)))))
+            (pick_arm
+              (block
+                (give_stmt
+                  (expr
+                    (number_literal)))))))))))
+
+========================================
+What ends a function or proves something
+========================================
+
+func:f = int32() {
+    defer { drop close(); }
+    prove(a > b);
+    assert_static(true);
+    if (bad) { fail EBad; }
+    !!! EWorse;
+    return;
+    pass;
+};
+
+---
+
+(source_file
+  (func_decl
+    (identifier)
+    (type_expr
+      (builtin_type))
+    (param_list)
+    (block
+      (defer_stmt
+        (block
+          (expr_stmt
+            (expr
+              (unary_result_expr
+                (expr
+                  (call_expr
+                    (expr
+                      (identifier)))))))))
+      (prove_stmt
+        (expr
+          (binary_expr
+            (expr
+              (identifier))
+            (expr
+              (identifier)))))
+      (prove_stmt
+        (expr
+          (boolean_literal)))
+      (if_stmt
+        (expr
+          (identifier))
+        (block
+          (fail_stmt
+            (expr
+              (identifier)))))
+      (expr_stmt
+        (expr
+          (unary_result_expr
+            (expr
+              (identifier)))))
+      (return_stmt)
+      (pass_stmt))))

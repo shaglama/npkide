@@ -7,17 +7,24 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nitpick_proto::domain::{
-    CompilerDiagnostic, LineColRange, NpkcAnalysisBundle, ShadowWorkspaceSnapshot,
+    CompilerDiagnostic, LineColRange, NpkcAnalysisBundle, ProofScripts, ShadowWorkspaceSnapshot,
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::CompilerOraclePort;
 
+mod process;
 mod sidecars;
+mod stage;
+pub use process::ProcessTree;
 pub use sidecars::{parse_obligations_dir, parse_reach_file};
+use stage::Stage;
+pub use stage::{names_from, program_files, SourceFile};
 
 /// How long one compiler run may take: `NITPICK_NPKC_TIMEOUT_SECS`, else two minutes.
 fn compiler_deadline() -> Duration {
@@ -29,18 +36,30 @@ fn compiler_deadline() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Kills the child's whole process group. The child leads its own group
-/// (see below), so its pid is the group id. Goes through `/bin/kill` because
-/// the workspace forbids `unsafe`, which a direct `killpg` would need.
-#[cfg(unix)]
-fn kill_process_group(child: &mut std::process::Child) {
-    let pgid = child.id();
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Asks a run that is under way to stop. Every clone is the same request.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Raises the flag when it goes out of scope. A request that is dropped
+/// halfway, because the client went away or the daemon is ending, takes its
+/// compiler with it.
+struct StopOnDrop(StopFlag);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 /// Runs a command to completion or kills it at the deadline. `None` means it
@@ -50,6 +69,15 @@ fn kill_process_group(child: &mut std::process::Child) {
 pub fn run_with_deadline(
     command: &mut Command,
     deadline: Duration,
+) -> std::io::Result<Option<Output>> {
+    run_until(command, deadline, &StopFlag::default())
+}
+
+/// `run_with_deadline`, ended early in the same way when `stop` is raised.
+pub fn run_until(
+    command: &mut Command,
+    deadline: Duration,
+    stop: &StopFlag,
 ) -> std::io::Result<Option<Output>> {
     #[cfg(unix)]
     {
@@ -96,9 +124,8 @@ pub fn run_with_deadline(
             }
         }
         let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            #[cfg(unix)]
-            kill_process_group(&mut child);
+        if remaining.is_zero() || stop.is_stopped() {
+            ProcessTree::new(Some(child.id())).kill();
             let _ = child.kill();
             let _ = child.wait();
             return Ok(None);
@@ -113,61 +140,25 @@ pub fn run_with_deadline(
     }))
 }
 
-/// The workspace-relative path of a file the compiler named. `npkc` names
-/// files relative to the entry file's folder (`main.npk`, `lib/util.npk`), so a
-/// diagnostic for `src/main.npk` has to be put back under `src/` before the
-/// editor can match it to an open file.
-fn workspace_rel_path(shadow_root: &Path, entry_rel_path: &str, reported: &str) -> String {
-    let reported_path = Path::new(reported);
-    let from_root = match reported_path.strip_prefix(shadow_root) {
-        Ok(rel) => rel.to_path_buf(),
-        Err(_) if reported_path.is_absolute() => return reported.to_owned(),
-        Err(_) => Path::new(entry_rel_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(reported_path),
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for comp in from_root.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // An import that climbs out of the workspace keeps the compiler's name.
-                if parts.pop().is_none() {
-                    return reported.to_owned();
-                }
-            }
-            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
-        }
-    }
-    parts.join("/")
-}
-
-/// npkc reports one-based byte columns. Monaco, the language server and the
-/// syntax pass all use UTF-16. Use the exact compiled text, including drafts,
-/// and read each affected file at most once.
-fn map_diagnostics(
-    shadow_root: &Path,
-    entry_rel_path: &str,
-    diagnostics: &mut [CompilerDiagnostic],
-) {
-    let mut by_file: BTreeMap<&str, Vec<&mut LineColRange>> = BTreeMap::new();
+/// Puts each diagnostic at the place the editor knows it by.
+///
+/// The compiler names a file by its path from the package folder, and counts
+/// columns in bytes. The editors use workspace paths and UTF-16 columns. The
+/// text read here is the text that was compiled, drafts included.
+fn map_diagnostics(stage: &Stage, entry_rel_path: &str, diagnostics: &mut [CompilerDiagnostic]) {
+    let mut by_file: BTreeMap<PathBuf, Vec<&mut LineColRange>> = BTreeMap::new();
     for diag in diagnostics {
         if diag.rel_path.is_empty() {
             // No place in any file: shown at the top of the entry file.
             entry_rel_path.clone_into(&mut diag.rel_path);
             continue;
         }
-        diag.rel_path = workspace_rel_path(shadow_root, entry_rel_path, &diag.rel_path);
-        if validate_safe_rel_path(&diag.rel_path).is_ok() {
-            by_file
-                .entry(&diag.rel_path)
-                .or_default()
-                .push(&mut diag.range);
-        }
+        let opened = stage.opened(&diag.rel_path);
+        diag.rel_path = stage.editor_name(&opened);
+        by_file.entry(opened).or_default().push(&mut diag.range);
     }
-    for (path, ranges) in by_file {
-        let Ok(source) = fs::read_to_string(shadow_root.join(path)) else {
+    for (opened, ranges) in by_file {
+        let Ok(source) = fs::read_to_string(opened) else {
             continue;
         };
         if source.is_ascii() {
@@ -335,68 +326,6 @@ pub fn parse_stderr_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
     diags
 }
 
-const MAX_COPY_DEPTH: usize = 24;
-const MAX_COPY_FILES: usize = 4_000;
-
-fn copy_npk_tree(
-    src: &Path,
-    dst: &Path,
-    shadow: &Path,
-    overlays: &BTreeMap<String, String>,
-    depth: usize,
-    copied: &mut usize,
-) -> ProtoResult<()> {
-    if depth > MAX_COPY_DEPTH || *copied >= MAX_COPY_FILES || !src.is_dir() || src == shadow {
-        return Ok(());
-    }
-    fs::create_dir_all(dst).map_err(|e| NitpickProtoError::StorageOrIo {
-        detail: format!("failed to create shadow dir {}: {e}", dst.display()),
-    })?;
-    let entries = fs::read_dir(src).map_err(|e| NitpickProtoError::StorageOrIo {
-        detail: format!("failed to read {}: {e}", src.display()),
-    })?;
-    for entry in entries {
-        if *copied >= MAX_COPY_FILES {
-            break;
-        }
-        let entry = entry.map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: e.to_string(),
-        })?;
-        let path = entry.path();
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git" | "target" | "build" | "node_modules" | ".nitpick"
-        ) {
-            continue;
-        }
-        let target = dst.join(name);
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            copy_npk_tree(&path, &target, shadow, overlays, depth + 1, copied)?;
-        } else if kind.is_file() && path.extension().and_then(|s| s.to_str()) == Some("npk") {
-            if target
-                .strip_prefix(shadow)
-                .ok()
-                .and_then(Path::to_str)
-                .is_some_and(|rel| overlays.contains_key(rel))
-            {
-                continue;
-            }
-            fs::copy(&path, &target).map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("failed to stage {}: {e}", path.display()),
-            })?;
-            *copied += 1;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 pub struct NpkcOracle {
     npkc_path: Option<PathBuf>,
@@ -423,23 +352,43 @@ impl NpkcOracle {
         self
     }
 
-    /// Runs `npkc` inside a private temporary shadow directory (never mutating user files).
+    /// Runs `npkc` on a private copy of the program (never mutating user files).
     pub fn run_sync(
         &self,
         snapshot: &ShadowWorkspaceSnapshot,
         with_obligations: bool,
     ) -> ProtoResult<NpkcAnalysisBundle> {
-        self.run_with_scripts(snapshot, with_obligations)
+        self.run_with_scripts(snapshot, with_obligations, &StopFlag::default())
             .map(|(bundle, _)| bundle)
     }
 
-    // Keep compiler input and output in the shadow directory. Only return SMT text
-    // when requested, since the temporary directory goes away before Z3 starts.
+    /// The analysis and its proof scripts, from a blocking thread. Dropping
+    /// the future stops the compiler and removes its files.
+    pub async fn run(
+        &self,
+        snapshot: ShadowWorkspaceSnapshot,
+        with_obligations: bool,
+    ) -> ProtoResult<(NpkcAnalysisBundle, ProofScripts)> {
+        let this = self.clone();
+        let stop = StopFlag::default();
+        let _guard = StopOnDrop(stop.clone());
+        tokio::task::spawn_blocking(move || {
+            this.run_with_scripts(&snapshot, with_obligations, &stop)
+        })
+        .await
+        .map_err(|e| NitpickProtoError::OracleExecFailed {
+            detail: format!("oracle task panicked: {e}"),
+        })?
+    }
+
+    /// Compiles one program and waits for it. The copy is removed when this
+    /// returns, so the proof scripts come back as text.
     pub fn run_with_scripts(
         &self,
         snapshot: &ShadowWorkspaceSnapshot,
         with_obligations: bool,
-    ) -> ProtoResult<(NpkcAnalysisBundle, BTreeMap<String, String>)> {
+        stop: &StopFlag,
+    ) -> ProtoResult<(NpkcAnalysisBundle, ProofScripts)> {
         let npkc = self
             .npkc_path
             .as_deref()
@@ -449,50 +398,29 @@ impl NpkcOracle {
             })?;
 
         validate_safe_rel_path(&self.entry_rel_path)?;
-        for rel in snapshot.unsaved_buffers.keys() {
+        // A draft is only ever written into the private copy, so one from
+        // outside the workspace is as harmless as any other.
+        let drafts = snapshot.unsaved_buffers.keys();
+        for rel in drafts.filter(|path| !Path::new(path).is_absolute()) {
             validate_safe_rel_path(rel)?;
         }
 
-        let tmp = tempfile::tempdir().map_err(|e| NitpickProtoError::StorageOrIo {
-            detail: format!("failed to create shadow dir: {e}"),
-        })?;
-        let ws_root = Path::new(&snapshot.workspace_root);
-        let mut copied = 0usize;
-        copy_npk_tree(
-            ws_root,
-            tmp.path(),
-            tmp.path(),
+        let stage = Stage::new(
+            Path::new(&snapshot.workspace_root),
+            &self.entry_rel_path,
             &snapshot.unsaved_buffers,
-            0,
-            &mut copied,
         )?;
-
-        for (rel, content) in &snapshot.unsaved_buffers {
-            let dst = tmp.path().join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(|e| NitpickProtoError::StorageOrIo {
-                    detail: e.to_string(),
-                })?;
-            }
-            fs::write(&dst, content).map_err(|e| NitpickProtoError::StorageOrIo {
-                detail: format!("failed to overlay buffer {rel}: {e}"),
-            })?;
-        }
-
-        let entry_path = tmp.path().join(&self.entry_rel_path);
-        let ll_path = tmp.path().join("out.ll");
-        let reach_path = tmp.path().join("reach.txt");
-        let refs_path = tmp.path().join("refs.txt");
-        let smt_dir = tmp.path().join("smt");
+        let out = stage.output_dir();
+        let smt_dir = out.join("smt");
 
         let mut cmd = Command::new(npkc);
-        cmd.arg(&entry_path)
+        cmd.arg(&stage.entry)
             .arg("-o")
-            .arg(&ll_path)
+            .arg(out.join("out.ll"))
             .arg("--reach")
-            .arg(&reach_path)
+            .arg(out.join("reach.txt"))
             .arg("--dump-refs")
-            .arg(&refs_path);
+            .arg(out.join("refs.txt"));
         if with_obligations {
             fs::create_dir_all(&smt_dir).map_err(|e| NitpickProtoError::StorageOrIo {
                 detail: e.to_string(),
@@ -504,19 +432,23 @@ impl NpkcOracle {
         }
 
         let deadline = compiler_deadline();
-        let output = run_with_deadline(&mut cmd, deadline)
+        let output = run_until(&mut cmd, deadline, stop)
             .map_err(|e| NitpickProtoError::OracleExecFailed {
                 detail: format!("failed to spawn {}: {e}", npkc.display()),
             })?
             .ok_or_else(|| NitpickProtoError::OracleExecFailed {
-                detail: format!(
-                    "npkc did not finish within {}s and was stopped (set NITPICK_NPKC_TIMEOUT_SECS to allow longer)",
-                    deadline.as_secs()
-                ),
+                detail: if stop.is_stopped() {
+                    "the compile was stopped before it finished".to_owned()
+                } else {
+                    format!(
+                        "npkc did not finish within {}s and was stopped (set NITPICK_NPKC_TIMEOUT_SECS to allow longer)",
+                        deadline.as_secs()
+                    )
+                },
             })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let mut diagnostics = parse_stderr_diagnostics(&stderr);
-        map_diagnostics(tmp.path(), &self.entry_rel_path, &mut diagnostics);
+        map_diagnostics(&stage, &self.entry_rel_path, &mut diagnostics);
         if !output.status.success() && diagnostics.is_empty() {
             return Err(NitpickProtoError::OracleExecFailed {
                 detail: format!("npkc exited with {}: {}", output.status, stderr.trim()),
@@ -527,13 +459,23 @@ impl NpkcOracle {
         {
             diagnostics.insert(0, stopped);
         }
-        let (reach_arms, raw_escape_refs) = sidecars::read_analysis(tmp.path(), clean_exit)?;
+        let (reach_arms, raw_escape_refs) = sidecars::read_analysis(out, clean_exit)?;
         // A failed compile may have produced only part of a proof batch.
-        let (smt_rows, scripts) = if with_obligations && clean_exit {
+        let (mut smt_rows, scripts) = if with_obligations && clean_exit {
             sidecars::read_obligations(&smt_dir)?
         } else {
             Default::default()
         };
+        // Rows of one function follow each other, so each name is looked up once.
+        let mut last: Option<(String, String)> = None;
+        for row in &mut smt_rows {
+            let file = match last.take() {
+                Some((symbol, file)) if symbol == row.symbol => file,
+                _ => stage.file_of(&row.symbol).unwrap_or_default(),
+            };
+            row.rel_path.clone_from(&file);
+            last = Some((row.symbol.clone(), file));
+        }
         Ok((
             NpkcAnalysisBundle {
                 clean_exit,
@@ -554,13 +496,9 @@ impl CompilerOraclePort for NpkcOracle {
         &self,
         snapshot: &ShadowWorkspaceSnapshot,
     ) -> ProtoResult<NpkcAnalysisBundle> {
-        let this = self.clone();
-        let snap = snapshot.clone();
-        tokio::task::spawn_blocking(move || this.run_sync(&snap, this.include_obligations))
+        self.run(snapshot.clone(), self.include_obligations)
             .await
-            .map_err(|e| NitpickProtoError::OracleExecFailed {
-                detail: format!("oracle task panicked: {e}"),
-            })?
+            .map(|(bundle, _)| bundle)
     }
 }
 
@@ -610,38 +548,23 @@ mod tests {
     }
 
     #[test]
-    fn puts_compiler_file_names_back_under_the_entry_folder() {
-        let shadow = Path::new("/tmp/shadow");
-        let at = |entry, reported| workspace_rel_path(shadow, entry, reported);
-        assert_eq!(at("main.npk", "main.npk"), "main.npk");
-        assert_eq!(at("src/main.npk", "main.npk"), "src/main.npk");
-        assert_eq!(at("src/main.npk", "lib/util.npk"), "src/lib/util.npk");
-        assert_eq!(
-            at("src/app/main.npk", "../lib/util.npk"),
-            "src/lib/util.npk"
-        );
-        assert_eq!(at("src/main.npk", "./main.npk"), "src/main.npk");
-        assert_eq!(
-            at("src/main.npk", "/tmp/shadow/src/main.npk"),
-            "src/main.npk"
-        );
-        // Outside the workspace: left as the compiler wrote it.
-        assert_eq!(at("main.npk", "../shared/x.npk"), "../shared/x.npk");
-        assert_eq!(at("main.npk", "/opt/npk/std.npk"), "/opt/npk/std.npk");
-    }
-
-    #[test]
     fn compiler_diagnostics_use_utf16_columns_in_imported_files() -> std::io::Result<()> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("src"))?;
         fs::write(
+            root.path().join("src/main.npk"),
+            "mod:main;\r\nuse \"./helper.npk\".*;\r\n",
+        )?;
+        fs::write(
             root.path().join("src/helper.npk"),
             "mod:helper;\r\nÉ🌎ñ x\r\n",
         )?;
+        let stage = Stage::new(root.path(), "src/main.npk", &BTreeMap::new())
+            .map_err(std::io::Error::other)?;
         let mut diags = parse_stderr_diagnostics(
             "NITPICK-LEX-001 helper.npk:2:3: invalid token\nNITPICK-LEX-001 helper.npk:2:10: another token\n",
         );
-        map_diagnostics(root.path(), "src/main.npk", &mut diags);
+        map_diagnostics(&stage, "src/main.npk", &mut diags);
         assert_eq!(diags[0].rel_path, "src/helper.npk");
         let columns = |d: &CompilerDiagnostic| (d.range.start_col, d.range.end_col);
         assert_eq!(columns(&diags[0]), (2, 4));
@@ -718,6 +641,116 @@ mod tests {
     }
 
     #[test]
+    fn real_npkc_finds_imports_the_file_list_leaves_out() -> Result<(), Box<dyn std::error::Error>>
+    {
+        if discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let ws = root.path().join("ws");
+        for folder in ["ws/src", "ws/.nitpick/lib", "ws/target", "shared"] {
+            fs::create_dir_all(root.path().join(folder))?;
+        }
+        let one = |name: &str| {
+            format!("mod:{name};\npub func:{name} = int32() never fails {{ pass 0i32; }};\n")
+        };
+        fs::write(ws.join(".nitpick/lib/dep.npk"), one("dep"))?;
+        fs::write(ws.join("target/made.npk"), one("made"))?;
+        fs::write(root.path().join("shared/outside.npk"), one("outside"))?;
+        fs::write(
+            ws.join("src/main.npk"),
+            r#"mod:main;
+use "../.nitpick/lib/dep.npk".*;
+use "../target/made.npk".*;
+use "../../shared/outside.npk".*;
+
+func:main = int32(cstring[]:_~argv) {
+    discard(raw dep());
+    discard(raw made());
+    exit raw outside();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (Unreachable) { exit 90i32; },
+        (HeapOom) { exit 91i32; },
+        (HeapBadRequest) { exit 92i32; },
+        (WildLeak) { exit 93i32; },
+        (StackExhausted) { exit 94i32; },
+        (MachineFault) { exit 95i32; },
+        (*) { exit 99i32; }
+    }
+    exit 99i32;
+};
+"#,
+        )?;
+        let snapshot = ShadowWorkspaceSnapshot {
+            workspace_root: ws.display().to_string(),
+            unsaved_buffers: BTreeMap::new(),
+            extra_picky_no_wildx: false,
+        };
+        let bundle = NpkcOracle::new("src/main.npk").run_sync(&snapshot, false)?;
+        assert!(bundle.clean_exit, "{:?}", bundle.diagnostics);
+        // A mistake in the file outside is shown at that file.
+        let outside = root.path().join("shared/outside.npk");
+        fs::write(&outside, one("outside").replace("0i32", "nowhere"))?;
+        let bundle = NpkcOracle::new("src/main.npk").run_sync(&snapshot, false)?;
+        let places: Vec<_> = bundle
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), PathBuf::from(&d.rel_path)))
+            .collect();
+        assert_eq!(places, [("NITPICK-RESOLVE-002", outside)]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_a_run_stops_the_compiler_and_removes_its_files(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("main.npk"), "mod:main;\n")?;
+        let note = root.path().join("started");
+        let slow = root.path().join("npkc");
+        // Writes its own pid and the entry it was given, then hangs.
+        nitpick_testkit::write_script(
+            &slow,
+            &format!(
+                "#!/bin/sh\necho $$ \"$1\" > '{0}.part'\nmv '{0}.part' '{0}'\nexec sleep 60\n",
+                note.display()
+            ),
+        )?;
+        let oracle = NpkcOracle::new("main.npk").with_npkc_path(&slow);
+        let snapshot = ShadowWorkspaceSnapshot {
+            workspace_root: root.path().display().to_string(),
+            unsaved_buffers: BTreeMap::new(),
+            extra_picky_no_wildx: false,
+        };
+        let run = tokio::spawn(async move { oracle.run(snapshot, false).await.map(drop) });
+        let wait = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
+            for _ in 0..500 {
+                if done() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(what)
+        };
+        let started = note.clone();
+        wait("the compiler to start", Box::new(move || started.exists())).await?;
+        let line = fs::read_to_string(&note)?;
+        let (pid, entry) = line.trim().split_once(' ').ok_or("no pid")?;
+        let (process, entry) = (PathBuf::from(format!("/proc/{pid}")), PathBuf::from(entry));
+        assert!(entry.exists());
+        run.abort();
+        let gone = process.clone();
+        wait("the compiler to stop", Box::new(move || !gone.exists())).await?;
+        wait("its files to go", Box::new(move || !entry.exists())).await?;
+        Ok(())
+    }
+
+    #[test]
     fn parses_real_stderr_and_reach_samples() -> ProtoResult<()> {
         let stderr =
             "NITPICK-REACH-002 reach_err2.npk:10:5: `failsafe` does not name `reach_err2.EBoom`\n";
@@ -735,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn warnings_notes_and_placeless_diagnostics_are_kept() {
+    fn warnings_notes_and_placeless_diagnostics_are_kept() -> ProtoResult<()> {
         // The first two lines are what npkc prints, word for word, when an
         // import exports a name the file also declares.
         let stderr = "\
@@ -773,11 +806,13 @@ some other line the linker printed
         assert_eq!(diags[2].message, "an error: with a colon in it");
         assert_eq!(diags[3].message, "further diagnostics suppressed");
         // A diagnostic with no place is shown at the top of the entry file.
-        map_diagnostics(Path::new("/tmp/shadow"), "src/main.npk", &mut diags);
+        let stage = Stage::new(Path::new("/ws"), "src/main.npk", &BTreeMap::new())?;
+        map_diagnostics(&stage, "src/main.npk", &mut diags);
         assert_eq!(diags[0].rel_path, "src/main.npk");
         assert_eq!(diags[2].rel_path, "src/lib/a.npk");
         assert_eq!(diags[3].rel_path, "src/main.npk");
         assert_eq!(diags[4].rel_path, "src/main.npk");
+        Ok(())
     }
 
     #[test]

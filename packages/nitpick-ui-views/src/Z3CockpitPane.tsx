@@ -1,13 +1,69 @@
 import type { ProofObligationRow, ProofState, ProofStatusResponse } from "@nitpick/protocol";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 export interface Z3CockpitPaneProps {
   readonly data: ProofStatusResponse;
   readonly onRunObligations?: () => void;
   readonly onCancel?: () => void;
   readonly onRunTier2?: () => void;
-  readonly onJumpToLine?: (line: number) => void;
+  /** Opens the place a row is about. Not offered for code outside the workspace. */
+  readonly onOpenSite?: (relPath: string, line: number) => void;
   readonly onGenerateRepro?: (row: ProofObligationRow) => void;
+}
+
+/** What needs the reader's attention comes first; what is settled, last. */
+const RANK: Readonly<Record<ProofState, number>> = {
+  open: 0,
+  budget: 1,
+  stale: 2,
+  unencoded: 3,
+  verifying: 4,
+  queued: 5,
+  discharged: 6,
+  checker: 7,
+};
+
+/** Rows drawn at first, and added by each "Show more". A program can have
+ * thousands, and drawing them all makes every progress update slow. */
+const PAGE = 200;
+
+/** `@"npk.lexer.next<int32>"` is the function `lexer.next<int32>`. */
+export function functionName(symbol: string): string {
+  if (symbol === "@npk_failsafe") return "failsafe";
+  return symbol.replace(/^@"?(npk\.)?/, "").replace(/"$/, "");
+}
+
+function Site({ row, onOpen }: { row: ProofObligationRow; onOpen?: Z3CockpitPaneProps["onOpenSite"] }) {
+  const { relPath, line } = row;
+  const name = functionName(row.symbol);
+  if (!relPath) {
+    return <span title="Not in a file of this program">{name}</span>;
+  }
+  const place = `${relPath}:${line}`;
+  return (
+    <>
+      <span title={row.symbol}>{name}</span>{" "}
+      {onOpen && !relPath.startsWith("/") ? (
+        <button type="button" className="npk-link-btn" onClick={() => onOpen(relPath, line)}>
+          {place}
+        </button>
+      ) : (
+        <span className="npk-mono">{place}</span>
+      )}
+    </>
+  );
+}
+
+function witness(row: ProofObligationRow): string {
+  if (row.candidateCounterexample) {
+    return Object.entries(row.candidateCounterexample)
+      .map(([name, value]) => `${name}=${value}`)
+      .join(", ");
+  }
+  if (row.kind === "stack-depth" && row.state === "open") {
+    return "The recursion states no decreases measure, or one of its calls is not proven to make it smaller.";
+  }
+  return "-";
 }
 
 function badgeClass(state: ProofState): string {
@@ -30,12 +86,22 @@ export function Z3CockpitPane({
   onRunObligations,
   onRunTier2,
   onCancel,
-  onJumpToLine,
+  onOpenSite,
   onGenerateRepro,
 }: Z3CockpitPaneProps) {
   const [kindFilter, setKindFilter] = useState("all");
+  const [shown, setShown] = useState(PAGE);
   const { total, discharged, open, budget } = data.elisionSummary;
-  const count = (state: ProofState) => data.obligations.filter((o) => o.state === state).length;
+  const counts = useMemo(() => {
+    const byState = new Map<ProofState, number>();
+    for (const { state } of data.obligations) byState.set(state, (byState.get(state) ?? 0) + 1);
+    return byState;
+  }, [data.obligations]);
+  const count = (state: ProofState) => counts.get(state) ?? 0;
+  const kinds = useMemo(
+    () => [...new Set(data.obligations.map((o) => o.kind))].sort(),
+    [data.obligations],
+  );
   const checkerCount = count("checker");
   const remaining = count("verifying") + count("queued");
   const resolved = discharged + checkerCount;
@@ -44,13 +110,19 @@ export function Z3CockpitPane({
   const allCleared =
     total > 0 && open === 0 && budget === 0 && remaining === 0 && pct === 100;
   const [stateFilter, setStateFilter] = useState("all");
-  const filtered = data.obligations.filter(
-    (o) =>
-      (kindFilter === "all" || o.kind === kindFilter) &&
-      (stateFilter === "all" ||
-        (stateFilter === "unresolved"
-          ? o.state !== "discharged" && o.state !== "checker"
-          : o.state === stateFilter)),
+  const filtered = useMemo(
+    () =>
+      data.obligations
+        .filter(
+          (o) =>
+            (kindFilter === "all" || o.kind === kindFilter) &&
+            (stateFilter === "all" ||
+              (stateFilter === "unresolved"
+                ? o.state !== "discharged" && o.state !== "checker"
+                : o.state === stateFilter)),
+        )
+        .sort((a, b) => RANK[a.state] - RANK[b.state]),
+    [data.obligations, kindFilter, stateFilter],
   );
 
   return (
@@ -123,13 +195,11 @@ export function Z3CockpitPane({
           onChange={(e) => setKindFilter(e.target.value)}
         >
           <option value="all">all kinds ({total})</option>
-          {Array.from(new Set(data.obligations.map((o) => o.kind)))
-            .sort()
-            .map((kind) => (
-              <option key={kind} value={kind}>
-                {kind}
-              </option>
-            ))}
+          {kinds.map((kind) => (
+            <option key={kind} value={kind}>
+              {kind}
+            </option>
+          ))}
         </select>
         <label className="npk-section-label" htmlFor="z3-state-filter">
           State
@@ -185,16 +255,10 @@ export function Z3CockpitPane({
               </td>
             </tr>
           ) : (
-            filtered.map((ob) => (
+            filtered.slice(0, shown).map((ob) => (
               <tr key={ob.id}>
                 <td>
-                  <button
-                    type="button"
-                    className="npk-link-btn"
-                    onClick={() => onJumpToLine?.(ob.line)}
-                  >
-                    {ob.symbol}:{ob.line}
-                  </button>
+                  <Site row={ob} {...(onOpenSite ? { onOpen: onOpenSite } : {})} />
                 </td>
                 <td className="npk-mono">{ob.kind}</td>
                 <td>
@@ -206,14 +270,8 @@ export function Z3CockpitPane({
                 </td>
                 <td className="npk-mono">
                   <div className="npk-inline-row" style={{ flexWrap: "wrap" }}>
-                    <span>
-                      {ob.candidateCounterexample
-                        ? Object.entries(ob.candidateCounterexample)
-                            .map(([k, v]) => `${k}=${v}`)
-                            .join(", ")
-                        : "-"}
-                    </span>
-                    {ob.state === "open" && onGenerateRepro ? (
+                    <span>{witness(ob)}</span>
+                    {ob.state === "open" && ob.kind !== "stack-depth" && onGenerateRepro ? (
                       <button
                         type="button"
                         className="npk-btn"
@@ -229,6 +287,16 @@ export function Z3CockpitPane({
           )}
         </tbody>
       </table>
+      {filtered.length > shown ? (
+        <div className="npk-inline-row">
+          <span>
+            Showing {shown} of {filtered.length}
+          </span>
+          <button type="button" className="npk-btn" onClick={() => setShown((n) => n + PAGE)}>
+            Show more
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

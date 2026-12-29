@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Build assets/docs-bundle/docs_bundle.json from nitpick-docs and nitpick/meta/specs.
+"""Build assets/docs-bundle from checkouts of nitpick-docs and nitpick.
 
-Each heading of level 1 to 3 starts a section. Sections are stored whole, with
-their heading level, so the workbench can show a section together with the
-subsections under it. Lines inside fenced code blocks are never headings.
+docs_bundle.json holds the documentation. Each heading of level 1 to 3 starts a
+section. Sections are stored whole, with their heading level, so the workbench can
+show a section together with the subsections under it. Lines inside fenced code
+blocks are never headings.
+
+prelude.npk declares what a Nitpick program can use without an import: the
+compiler's built-in functions, from their reference, and its prelude.
 """
 from __future__ import annotations
 
@@ -12,13 +16,15 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import textwrap
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REPO_ROOT / "fixtures" / "npk"
 OUT_FILE = REPO_ROOT / "assets" / "docs-bundle" / "docs_bundle.json"
+PRELUDE_NAME = "prelude.npk"
 
 DECISION_RE = re.compile(r"\bD-\d{1,4}\b")
-ERROR_CODE_RE = re.compile(r"\bNITPICK-(?:[A-Z]+-)*\d{3}\b")
+ERROR_CODE_RE = re.compile(r"\bNITPICK-([A-Z]+)-\d{3}\b")
 HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -30,8 +36,17 @@ def section(title: str, level: int, body: str) -> dict[str, object]:
         "level": level,
         "markdown": body,
         "decisions": sorted(set(DECISION_RE.findall(body))),
-        "error_codes": sorted(set(ERROR_CODE_RE.findall(body))),
+        "error_codes": sorted({code.group() for code in ERROR_CODE_RE.finditer(body)}),
     }
+
+
+def add_short_codes(entries: list[dict[str, object]]) -> None:
+    """Lists `NITPICK-REACH-004` for a section that writes it as REACH-004."""
+    texts = [str(entry["markdown"]) for entry in entries]
+    families = sorted({code.group(1) for text in texts for code in ERROR_CODE_RE.finditer(text)})
+    short = re.compile(rf"(?<![\w-])(?:{'|'.join(families)})-\d{{3}}\b")
+    for entry, text in zip(entries, texts):
+        entry["error_codes"] = sorted({*entry["error_codes"], *(f"NITPICK-{c}" for c in short.findall(text))})
 
 
 def split_sections(markdown: str, default_title: str) -> list[dict[str, object]]:
@@ -88,6 +103,81 @@ def head_commit(checkout: Path) -> str | None:
     return out.stdout.strip() or None
 
 
+BUILTIN_TABLE_RE = re.compile(r"<!-- builtins:begin -->(.*?)<!-- builtins:end -->", re.S)
+CELL = r"((?:\\\||[^|])*)\|"
+BUILTIN_ROW_RE = re.compile(r"^\|\s*`(\w+)`\s*\|\s*`([^`]+)`\s*\|" + CELL + CELL)
+# `(D-150, 1.5.2e)` and `(0.10.0)`: references into the compiler's own records.
+RECORD_RE = re.compile(r"\s*\((?:[^()]*\b)?(?:(?:D|DEF|B|S|TYPE)-\d|\d+\.\d+\.\d|v\d §)[^()]*\)")
+INTERNAL_RE = re.compile(r"\*\*SPECIAL\*\*\s*—\s*(?:typed by a bespoke [^.]*\.?)?")
+MAX_NOTE = 320
+
+
+def builtin_note(cell: str) -> str:
+    """The first sentences of a built-in function's notes, without its records."""
+    text = INTERNAL_RE.sub("", cell.split("**ABI:**", 1)[0])
+    text = RECORD_RE.sub("", text).replace("**", "").replace("\\|", "|")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text[:1].upper() + text[1:]
+    kept = ""
+    for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(`#])", text):
+        if kept and len(kept) + len(sentence) >= MAX_NOTE:
+            break
+        kept = f"{kept} {sentence}".strip()
+    return kept
+
+
+def builtin_declarations(reference: str) -> list[str]:
+    """The compiler's built-in functions as declarations without a body."""
+    out: list[str] = []
+    for line in "\n".join(BUILTIN_TABLE_RE.findall(reference)).splitlines():
+        row = BUILTIN_ROW_RE.match(line)
+        if not row or "**Prelude-only**" in row.group(3):
+            continue
+        name, signature, notes, fails = row.groups()
+        params, arrow, result = (part.strip() for part in signature.partition("→"))
+        if not arrow or not result:
+            raise SystemExit(f"BUILTIN_REFERENCE.md: cannot read the signature of `{name}`")
+        if not params.startswith("("):
+            params = f"({params})"
+        never = " never fails" if "never fails" in fails else ""
+        wrapped = re.fullmatch(r"Result<(.*)>", result)
+        note = builtin_note(notes)
+        if note:
+            out.extend(
+                textwrap.wrap(
+                    note,
+                    90,
+                    initial_indent="// ",
+                    subsequent_indent="// ",
+                    break_on_hyphens=False,
+                    break_long_words=False,
+                )
+            )
+        out.append(f"pub func:{name} = {wrapped.group(1) if wrapped else result}{params}{never};")
+        out.append("")
+    return out
+
+
+def prelude_text(nitpick: Path, commit: str | None) -> str:
+    reference = (nitpick / "meta" / "specs" / "BUILTIN_REFERENCE.md").read_text(encoding="utf-8")
+    prelude = (nitpick / "src" / "prelude" / "prelude.npk").read_text(encoding="utf-8")
+    header = "mod:prelude;"
+    _, found, body = prelude.partition(f"\n{header}\n")
+    builtins = builtin_declarations(reference)
+    if not found or not builtins:
+        raise SystemExit(f"Expected `{header}` in the prelude and built-in functions in their reference")
+    return "\n".join(
+        [
+            "// What a Nitpick program can use without an import: the compiler's built-in",
+            "// functions, then its prelude. Written by scripts/build_docs_bundle.py from",
+            f"// nitpick commit {commit or 'unknown'}; do not edit.",
+            header,
+            "",
+            *builtins,
+        ]
+    ) + body
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -140,6 +230,8 @@ def main() -> None:
                 }
             )
 
+    add_short_codes(entries)
+
     examples: list[dict[str, str]] = []
     example_sources = [
         ("01_hello", "Hello World (Result & failsafe)", docs_dir / "examples" / "01_hello" / "hello.npk"),
@@ -174,6 +266,9 @@ def main() -> None:
     }
     args.out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Wrote {args.out} ({len(entries)} sections, {len(examples)} examples)")
+    prelude = args.out.with_name(PRELUDE_NAME)
+    prelude.write_text(prelude_text(args.nitpick.resolve(), head_commit(args.nitpick)), encoding="utf-8")
+    print(f"Wrote {prelude}")
 
 
 if __name__ == "__main__":

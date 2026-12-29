@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { InvertedChatDock, type UiChatMessage } from "./InvertedChatDock.js";
+import { InvertedChatDock, noUnsentTexts, type UiChatMessage } from "./InvertedChatDock.js";
 
 function render(messages: readonly UiChatMessage[]) {
   return renderToStaticMarkup(
@@ -36,6 +36,38 @@ describe("Chat questions and streams", () => {
     };
     expect(render([{ ...message, stream: { chunkIndex: 0, final: false } }])).toContain("Streaming");
     expect(render([{ ...message, stream: { chunkIndex: 1, final: true } }])).not.toContain("Streaming");
+  });
+
+  it("reads an agent's message as Markdown and a person's as it was typed", () => {
+    const markdown = "Use `relay` *here*:\n- one";
+    const agent: UiChatMessage = { seq: 1, msgId: "a", role: "assistant", agentBadge: "Agent", markdown };
+    expect(render([agent])).toContain('Use <code class="npk-code-inline">relay</code> <em>here</em>:');
+    expect(render([agent])).toContain("<li>one</li>");
+    const person: UiChatMessage = { ...agent, role: "user", agentBadge: "User" };
+    expect(render([person])).toContain(`<div class="npk-chat-body">${markdown}</div>`);
+  });
+
+  it("lists a thread that has nothing but an unsent message", () => {
+    const unsent = noUnsentTexts();
+    const listed = () => {
+      const html = renderToStaticMarkup(
+        <InvertedChatDock
+          messages={[]}
+          proposals={[]}
+          ollamaModels={null}
+          threadId="default"
+          threads={["default", "audit"]}
+          unsent={unsent}
+          onThreadChange={() => undefined}
+        />,
+      );
+      return [...html.matchAll(/<option value="([^"]*)"/g)].map(([, id]) => id);
+    };
+    expect(listed()).toEqual(["default", "audit"]);
+    unsent.messages.set("audit", "half a").set("new", "a thread nobody wrote in yet");
+    expect(listed()).toEqual(["default", "audit", "new"]);
+    unsent.messages.delete("new");
+    expect(listed()).toEqual(["default", "audit"]);
   });
 
   it("renders + New thread control and pending proposal error / rejection controls", () => {

@@ -14,21 +14,28 @@ import "monaco-editor/editor/contrib/clipboard/browser/clipboard.js";
 import "monaco-editor/editor/contrib/tokenization/browser/tokenization.js";
 import "monaco-editor/editor/contrib/format/browser/formatActions.js";
 import "monaco-editor/editor/contrib/codeAction/browser/codeActionContributions.js";
+import "monaco-editor/editor/contrib/comment/browser/comment.js";
+import "monaco-editor/editor/contrib/cursorUndo/browser/cursorUndo.js";
+import "monaco-editor/editor/contrib/gotoSymbol/browser/goToCommands.js";
+import "monaco-editor/editor/contrib/gotoSymbol/browser/link/goToDefinitionAtPosition.js";
+import "monaco-editor/editor/contrib/multicursor/browser/multicursor.js";
+import "monaco-editor/editor/contrib/parameterHints/browser/parameterHints.js";
+import "monaco-editor/editor/contrib/rename/browser/rename.js";
+import "monaco-editor/editor/contrib/semanticTokens/browser/documentSemanticTokens.js";
+import "monaco-editor/editor/contrib/smartSelect/browser/smartSelect.js";
+import "monaco-editor/editor/contrib/toggleTabFocusMode/browser/toggleTabFocusMode.js";
+import "monaco-editor/editor/contrib/wordHighlighter/browser/wordHighlighter.js";
+import "monaco-editor/editor/standalone/browser/quickAccess/standaloneCommandsQuickAccess.js";
+import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoLineQuickAccess.js";
+import "monaco-editor/editor/standalone/browser/quickAccess/standaloneGotoSymbolQuickAccess.js";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
-import {
-  CONDITIONAL_TRAP_ERRORS,
-  UNCONDITIONAL_FLOOR_ERRORS,
-  type TextEditHunk,
-} from "@nitpick/protocol";
-import { fetchHover, formatCode, type AnalyzePayload } from "./apiClient.js";
-import { ALL_170_KEYWORDS, NITPICK_MONARCH } from "./nitpickMonarch.js";
+import type { TextEditHunk } from "@nitpick/protocol";
+import { fetchHover, formatCode, formatLines, type AnalyzePayload } from "./apiClient.js";
+import { rangeOf, readOn, registerNameFeatures, tell, textEdit, textsOf } from "./nameFeatures.js";
+import type { NameKind } from "./names.js";
+import { NITPICK_MONARCH } from "./nitpickMonarch.js";
 
 type Quickfix = AnalyzePayload["quickfixes"][number];
-
-const SYSTEM_ERRORS: readonly string[] = [
-  ...UNCONDITIONAL_FLOOR_ERRORS,
-  ...CONDITIONAL_TRAP_ERRORS,
-];
 
 let publishedFixes: {
   model: monaco.editor.ITextModel;
@@ -45,136 +52,30 @@ export function publishQuickfixes(
   publishedFixes = model ? { model, fixes, armEdits } : null;
 }
 
-interface LocalDecl {
-  name: string;
-  kind: monaco.languages.SymbolKind;
-  line: number;
-  column: number;
-  signature: string;
+/** The colours of names, by what they name; everything else keeps the text's
+ *  own colour. A theme rule goes by the kind, as `names.ts` lists them. */
+function nameRules(colour: {
+  callable: string;
+  type: string;
+  variant: string;
+  field: string;
+  constant: string;
+}): monaco.editor.ITokenThemeRule[] {
+  const kinds: [string, readonly NameKind[]][] = [
+    [colour.callable, ["function", "method", "macro"]],
+    [colour.type, ["struct", "enum", "trait", "impl", "type", "typeParameter", "rules", "unit"]],
+    [colour.variant, ["variant", "error"]],
+    [colour.field, ["field"]],
+    [colour.constant, ["constant"]],
+  ];
+  return [
+    ...kinds.flatMap(([foreground, names]) => names.map((token) => ({ token, foreground }))),
+    { token: "parameter", fontStyle: "italic" },
+  ];
 }
 
-const ITEM_DECL_RE =
-  /^\s*(?:pub\s+|async\s+|inline\s+|noinline\s+|pure\s+|fixed\s+|comptime\s+|thread\s+|sealed\s+|opaque\s+|nodrop\s+)*(func|struct|enum|error|trait|impl|unit|macro|mod)\s*:\s*([A-Za-z_]\w*)/;
-const RULES_DECL_RE = /^\s*(?:pub\s+)?Rules\s*<[^>]+>\s*:\s*([A-Za-z_]\w*)/;
-const LOCAL_DECL_RE =
-  /^\s*(?:fixed\s+|wild\s+|wildx\s+|nodrop\s+|stack\s+|limit<[^>]+>\s+)*[A-Za-z_][\w<>\[\]?-]*\s*:\s*(?:_~)?([A-Za-z_]\w*)\s*(?:=|;)/;
-
-function collectLocalDecls(model: monaco.editor.ITextModel): LocalDecl[] {
-  const decls: LocalDecl[] = [];
-  const count = model.getLineCount();
-  for (let line = 1; line <= count; line++) {
-    const raw = model.getLineContent(line);
-    const m = ITEM_DECL_RE.exec(raw);
-    if (m?.[1] && m[2]) {
-      const col = raw.indexOf(m[2]) + 1;
-      const kind =
-        m[1] === "func"
-          ? monaco.languages.SymbolKind.Function
-          : m[1] === "struct"
-            ? monaco.languages.SymbolKind.Struct
-            : m[1] === "enum"
-              ? monaco.languages.SymbolKind.Enum
-              : m[1] === "trait"
-                ? monaco.languages.SymbolKind.Interface
-                : m[1] === "mod"
-                  ? monaco.languages.SymbolKind.Module
-                  : monaco.languages.SymbolKind.Constant;
-      decls.push({ name: m[2], kind, line, column: col, signature: raw.trim() });
-      continue;
-    }
-    const rm = RULES_DECL_RE.exec(raw);
-    if (rm?.[1]) {
-      const col = raw.indexOf(rm[1]) + 1;
-      decls.push({
-        name: rm[1],
-        kind: monaco.languages.SymbolKind.Constant,
-        line,
-        column: col,
-        signature: raw.trim(),
-      });
-      continue;
-    }
-    const lm = LOCAL_DECL_RE.exec(raw);
-    if (lm?.[1]) {
-      const col = raw.indexOf(lm[1]) + 1;
-      decls.push({
-        name: lm[1],
-        kind: monaco.languages.SymbolKind.Variable,
-        line,
-        column: col,
-        signature: raw.trim(),
-      });
-    }
-  }
-  return decls;
-}
-
-const SIGILS = [
-  "$$m",
-  "$$i",
-  "??!",
-  "=>!",
-  "!!!",
-  "?!",
-  "?|",
-  "??",
-  "?.",
-  "=>",
-  "<-",
-  "->",
-  "_?",
-  "_!",
-  "_~",
-  "_^",
-];
-
-function tokenAtPosition(
-  model: monaco.editor.ITextModel,
-  position: monaco.Position,
-): { token: string; range: monaco.IRange } | null {
-  const line = model.getLineContent(position.lineNumber);
-  const idx = position.column - 1;
-  // Check Nitpick sigils overlapping the cursor.
-  for (const sig of SIGILS) {
-    const startMin = Math.max(0, idx - sig.length + 1);
-    for (let s = startMin; s <= Math.min(idx, line.length - sig.length); s++) {
-      if (line.slice(s, s + sig.length) === sig) {
-        return {
-          token: sig,
-          range: new monaco.Range(
-            position.lineNumber,
-            s + 1,
-            position.lineNumber,
-            s + sig.length + 1,
-          ),
-        };
-      }
-    }
-  }
-  // Check hyphenated code (NITPICK-*, D-179) or plain identifier.
-  let s = idx;
-  while (s > 0 && /[A-Za-z0-9_-]/.test(line[s - 1] ?? "")) s--;
-  let e = idx;
-  while (e < line.length && /[A-Za-z0-9_-]/.test(line[e] ?? "")) e++;
-  const raw = line.slice(s, e);
-  if (/^(?:NITPICK-[A-Z0-9-]+|D-\d+)$/.test(raw)) {
-    return {
-      token: raw,
-      range: new monaco.Range(position.lineNumber, s + 1, position.lineNumber, e + 1),
-    };
-  }
-  const word = model.getWordAtPosition(position);
-  if (!word) return null;
-  return {
-    token: word.word,
-    range: new monaco.Range(
-      position.lineNumber,
-      word.startColumn,
-      position.lineNumber,
-      word.endColumn,
-    ),
-  };
-}
+/** The command behind a hover's link to a section of the reference. */
+const READ_ON = "nitpick.readOn";
 
 let registered = false;
 
@@ -185,90 +86,7 @@ export function ensureNitpickMonacoRegistered(): void {
   globalThis.MonacoEnvironment = { getWorker: () => new EditorWorker() };
 
   monaco.languages.register({ id: "nitpick", extensions: [".npk"] });
-  monaco.languages.registerCompletionItemProvider("nitpick", {
-    triggerCharacters: [":", ".", "$", "_"],
-    provideCompletionItems(model, position) {
-      const word = model.getWordUntilPosition(position);
-      const range = new monaco.Range(
-        position.lineNumber,
-        word.startColumn,
-        position.lineNumber,
-        word.endColumn,
-      );
-      const seen = new Set<string>();
-      const suggestions: monaco.languages.CompletionItem[] = [];
-      for (const label of ALL_170_KEYWORDS) {
-        seen.add(label);
-        suggestions.push({
-          label,
-          insertText: label,
-          kind: monaco.languages.CompletionItemKind.Keyword,
-          range,
-        });
-      }
-      for (const err of SYSTEM_ERRORS) {
-        if (seen.has(err)) continue;
-        seen.add(err);
-        suggestions.push({
-          label: err,
-          insertText: err,
-          detail: "System failsafe error",
-          kind: monaco.languages.CompletionItemKind.EnumMember,
-          range,
-        });
-      }
-      for (const decl of collectLocalDecls(model)) {
-        if (seen.has(decl.name)) continue;
-        seen.add(decl.name);
-        suggestions.push({
-          label: decl.name,
-          insertText: decl.name,
-          detail: decl.signature,
-          kind:
-            decl.kind === monaco.languages.SymbolKind.Function
-              ? monaco.languages.CompletionItemKind.Function
-              : decl.kind === monaco.languages.SymbolKind.Struct
-                ? monaco.languages.CompletionItemKind.Struct
-                : monaco.languages.CompletionItemKind.Variable,
-          range,
-        });
-      }
-      return { suggestions };
-    },
-  });
-
-  monaco.languages.registerDefinitionProvider("nitpick", {
-    provideDefinition(model, position) {
-      const word = model.getWordAtPosition(position);
-      if (!word) return null;
-      const hits = collectLocalDecls(model).filter((d) => d.name === word.word);
-      if (!hits.length) return null;
-      return hits.map((d) => ({
-        uri: model.uri,
-        range: new monaco.Range(d.line, d.column, d.line, d.column + d.name.length),
-      }));
-    },
-  });
-
-  monaco.languages.registerDocumentSymbolProvider("nitpick", {
-    provideDocumentSymbols(model) {
-      return collectLocalDecls(model)
-        .filter((d) => d.kind !== monaco.languages.SymbolKind.Variable)
-        .map((d) => {
-          const lineLen = model.getLineMaxColumn(d.line);
-          const range = new monaco.Range(d.line, 1, d.line, lineLen);
-          const selectionRange = new monaco.Range(d.line, d.column, d.line, d.column + d.name.length);
-          return {
-            name: d.name,
-            detail: d.signature,
-            kind: d.kind,
-            tags: [],
-            range,
-            selectionRange,
-          };
-        });
-    },
-  });
+  registerNameFeatures();
 
   monaco.languages.setLanguageConfiguration("nitpick", {
     comments: { lineComment: "//", blockComment: ["/*", "*/"] },
@@ -295,18 +113,28 @@ export function ensureNitpickMonacoRegistered(): void {
   );
 
   // Resting the pointer on an operator shows its row of the Operator
-  // Reference, on an integer literal its value in every base, and on a
-  // keyword the start of its reference section. The daemon decides from the
-  // token, so a `?!` inside a comment or a string shows nothing.
+  // Reference, on an integer literal its value in every base, on a name how
+  // it is declared, and on a keyword what it does. The daemon decides from
+  // the token, so a `?!` inside a comment or a string shows nothing.
+  monaco.editor.registerCommand(READ_ON, (_accessor, sectionId: number) => {
+    // The hover would stay open over the text while the section is read.
+    for (const editor of monaco.editor.getEditors())
+      editor.trigger(READ_ON, "editor.action.hideHover", null);
+    readOn(sectionId);
+  });
   monaco.languages.registerHoverProvider("nitpick", {
     async provideHover(model, position) {
-      const card = await fetchHover(model.getValue(), position.lineNumber, position.column);
+      const texts = textsOf(model);
+      const card = texts && (await fetchHover(texts, position.lineNumber, position.column));
       if (!card) return null;
-      const { startLine, startCol, endLine, endCol } = card.range;
-      return {
-        range: new monaco.Range(startLine, startCol, endLine, endCol),
-        contents: [{ value: card.markdown }],
-      };
+      const contents: monaco.IMarkdownString[] = [{ value: card.markdown }];
+      if (typeof card.sectionId === "number")
+        contents.push({
+          value: `[Read on in the Docs pane](command:${READ_ON}?${card.sectionId})`,
+          // Only this link can run something: a card can quote a comment.
+          isTrusted: { enabledCommands: [READ_ON] },
+        });
+      return { range: rangeOf(card.range), contents };
     },
   });
 
@@ -314,9 +142,37 @@ export function ensureNitpickMonacoRegistered(): void {
   monaco.languages.registerDocumentFormattingEditProvider("nitpick", {
     async provideDocumentFormattingEdits(model) {
       const result = await formatCode(model.getValue());
-      if ("error" in result || !result.changed) return [];
-      return [{ range: model.getFullModelRange(), text: result.formattedText }];
+      if ("error" in result) tell(`Format refused · ${result.error}`);
+      else if (result.changed)
+        return [{ range: model.getFullModelRange(), text: result.formattedText }];
+      else tell("Already formatted");
+      return [];
     },
+  });
+  // Format Selection (Ctrl/Cmd+K Ctrl/Cmd+F) leaves every other line alone.
+  monaco.languages.registerDocumentRangeFormattingEditProvider("nitpick", {
+    async provideDocumentRangeFormattingEdits(model, range, _options, token) {
+      const result = await formatLines(model.getValue(), {
+        startLine: range.startLineNumber,
+        startCol: range.startColumn,
+        endLine: range.endLineNumber,
+        endCol: range.endColumn,
+      });
+      // Someone typed on in the meantime: the editor drops the answer.
+      if (token.isCancellationRequested) return [];
+      if ("error" in result) {
+        tell(`Format refused · ${result.error}`);
+        return [];
+      }
+      tell(result.edits.length > 0 ? "Formatted the selection" : "Already formatted");
+      return result.edits.map(textEdit);
+    },
+  });
+  // On Linux, Monaco has only the key that opens a browser's developer tools.
+  monaco.editor.addKeybindingRule({
+    keybinding: monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF,
+    command: "editor.action.formatDocument",
+    when: "editorTextFocus",
   });
 
   // Quick fixes (Ctrl+.) from the latest analysis of this exact model.
@@ -327,61 +183,33 @@ export function ensureNitpickMonacoRegistered(): void {
         if (!publishedFixes || publishedFixes.model !== model) {
           return { actions: [], dispose() {} };
         }
+        const action = (
+          title: string,
+          edits: readonly TextEditHunk[],
+        ): monaco.languages.CodeAction => ({
+          title,
+          kind: "quickfix",
+          isPreferred: false,
+          edit: {
+            edits: edits.map((e) => ({
+              resource: model.uri,
+              versionId: model.getVersionId(),
+              textEdit: textEdit(e),
+            })),
+          },
+        });
         const actions: monaco.languages.CodeAction[] = publishedFixes.fixes
-          .filter((fix) =>
-            fix.edits.some((e) =>
-              monaco.Range.areIntersectingOrTouching(
-                range,
-                new monaco.Range(
-                  e.range.startLine,
-                  e.range.startCol,
-                  e.range.endLine,
-                  e.range.endCol,
-                ),
-              ),
-            ),
-          )
-          .map((fix) => ({
-            title: fix.title,
-            kind: "quickfix",
-            isPreferred: false,
-            edit: {
-              edits: fix.edits.map((e) => ({
-                resource: model.uri,
-                versionId: model.getVersionId(),
-                textEdit: {
-                  range: new monaco.Range(
-                    e.range.startLine,
-                    e.range.startCol,
-                    e.range.endLine,
-                    e.range.endCol,
-                  ),
-                  text: e.newText,
-                },
-              })),
-            },
-          }));
+          .filter((fix) => {
+            // A fix may change something in front of an expression and
+            // something behind it, and is about all of it.
+            const about = fix.edits
+              .map((e) => rangeOf(e.range))
+              .reduce((whole, part) => monaco.Range.plusRange(whole, part));
+            return monaco.Range.areIntersectingOrTouching(range, about);
+          })
+          .map((fix) => action(fix.title, fix.edits));
         if (publishedFixes.armEdits.length > 0) {
-          actions.push({
-            title: "Add missing failsafe arm(s)",
-            kind: "quickfix",
-            isPreferred: false,
-            edit: {
-              edits: publishedFixes.armEdits.map((e) => ({
-                resource: model.uri,
-                versionId: model.getVersionId(),
-                textEdit: {
-                  range: new monaco.Range(
-                    e.range.startLine,
-                    e.range.startCol,
-                    e.range.endLine,
-                    e.range.endCol,
-                  ),
-                  text: e.newText,
-                },
-              })),
-            },
-          });
+          actions.push(action("Add missing failsafe arm(s)", publishedFixes.armEdits));
         }
         return { actions, dispose() {} };
       },
@@ -401,6 +229,13 @@ export function ensureNitpickMonacoRegistered(): void {
       { token: "number.ternary", foreground: "34D399" },
       { token: "number.nonary", foreground: "34D399" },
       { token: "invalid", foreground: "FFFFFF", background: "DC2626" },
+      ...nameRules({
+        callable: "C4B5FD",
+        type: "F9A8D4",
+        variant: "FDBA74",
+        field: "BAE6FD",
+        constant: "FDE68A",
+      }),
     ],
     colors: {
       "editor.background": "#10141B",
@@ -422,6 +257,13 @@ export function ensureNitpickMonacoRegistered(): void {
       { token: "number.ternary", foreground: "047857" },
       { token: "number.nonary", foreground: "047857" },
       { token: "invalid", foreground: "FFFFFF", background: "DC2626" },
+      ...nameRules({
+        callable: "6D28D9",
+        type: "BE185D",
+        variant: "9A3412",
+        field: "075985",
+        constant: "854D0E",
+      }),
     ],
     colors: {
       "editor.background": "#F8FAFC",
@@ -441,6 +283,13 @@ export function ensureNitpickMonacoRegistered(): void {
       { token: "number.ternary", foreground: "4ADE80" },
       { token: "number.nonary", foreground: "4ADE80" },
       { token: "invalid", foreground: "FFFFFF", background: "DC2626" },
+      ...nameRules({
+        callable: "DDD6FE",
+        type: "FBCFE8",
+        variant: "FED7AA",
+        field: "BAE6FD",
+        constant: "FEF08A",
+      }),
     ],
     colors: {
       "editor.background": "#000000",

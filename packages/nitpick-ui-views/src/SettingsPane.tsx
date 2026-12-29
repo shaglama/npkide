@@ -149,7 +149,7 @@ export function SettingsPane({
               <td>Manual · Verify Z3</td>
             </tr>
             <tr>
-              <th scope="row">Tier 1 · Z3 limit / timeout per batch</th>
+              <th scope="row">Tier 1 · Z3 limit / time per check</th>
               <td className="npk-mono">
                 {onPatchConfig ? (
                   <span className="npk-inline-row" style={{ flexWrap: "wrap" }}>
@@ -196,7 +196,7 @@ export function SettingsPane({
               </td>
             </tr>
             <tr>
-              <th scope="row">Tier 2 · Z3 limit / timeout per batch</th>
+              <th scope="row">Tier 2 · Z3 limit / time per check</th>
               <td className="npk-mono">
                 {onPatchConfig ? (
                   <span className="npk-inline-row" style={{ flexWrap: "wrap" }}>

@@ -1,5 +1,11 @@
-import type { DualOptDiffResponse, OptLegOutcome, PackageGraphResponse } from "@nitpick/protocol";
+import type {
+  BehaviorDifference,
+  DualOptDiffResponse,
+  OptLegOutcome,
+  PackageGraphResponse,
+} from "@nitpick/protocol";
 import { useState } from "react";
+import { ARGS_PLACEHOLDER, programArgs } from "./args.js";
 
 /** Characters of the IR diff shown in the pane. */
 const IR_PREVIEW_CHARS = 2400;
@@ -13,11 +19,53 @@ export function failsafeArmText(leg: OptLegOutcome): string | null {
     : `Exit ${leg.exitCode} is the failsafe arm for ${arm}.`;
 }
 
-function splitArgs(raw: string): string[] {
-  return raw
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+const DIFFERENCE_NAMES: Record<BehaviorDifference, string> = {
+  exitCode: "exit code",
+  stdout: "stdout",
+  stderr: "stderr",
+};
+
+/** The first line two texts do not share, counted from one. */
+export function firstDifferentLine(
+  a: string,
+  b: string,
+): { readonly line: number; readonly a: string | null; readonly b: string | null } | null {
+  const [left, right] = [a.split("\n"), b.split("\n")];
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    if (left[i] !== right[i]) return { line: i + 1, a: left[i] ?? null, b: right[i] ?? null };
+  }
+  return null;
+}
+
+/** Where the outputs part ways, for each stream in which they do. */
+function outputDifferences(diffOpt: DualOptDiffResponse) {
+  return diffOpt.differsIn
+    .filter((part): part is "stdout" | "stderr" => part !== "exitCode")
+    .map((stream) => {
+      const at = firstDifferentLine(diffOpt.legO0[stream], diffOpt.legO2[stream]);
+      if (!at)
+        return (
+          <div className="npk-sub" key={stream}>
+            {stream}: the parts shown are the same. The outputs differ after them, or in bytes that
+            are not text.
+          </div>
+        );
+      return (
+        <div key={stream}>
+          <div className="npk-section-label">
+            {stream} first differs in line {at.line.toLocaleString("en-US")}
+          </div>
+          <pre className="npk-pre">
+            <span className="npk-diff-del" style={{ display: "block" }}>
+              -O0 {at.a === null ? "(ended)" : at.a.slice(0, 400)}
+            </span>
+            <span className="npk-diff-add" style={{ display: "block" }}>
+              -O2 {at.b === null ? "(ended)" : at.b.slice(0, 400)}
+            </span>
+          </pre>
+        </div>
+      );
+    });
 }
 
 function renderColorizedDiff(text: string) {
@@ -52,13 +100,7 @@ export function DiffOptLocksPane({
 }: DiffOptLocksPaneProps) {
   const [wholeIr, setWholeIr] = useState(false);
   const [argsInput, setArgsInput] = useState("");
-  const differing = diffOpt
-    ? [
-        diffOpt.legO0.exitCode !== diffOpt.legO2.exitCode ? "exit code" : null,
-        diffOpt.legO0.stdout !== diffOpt.legO2.stdout ? "stdout" : null,
-        diffOpt.legO0.stderr !== diffOpt.legO2.stderr ? "stderr" : null,
-      ].filter((part): part is string => part !== null)
-    : [];
+  const differing = (diffOpt?.differsIn ?? []).map((part) => DIFFERENCE_NAMES[part]);
   const showStderr = !!diffOpt?.legO0.stderr || !!diffOpt?.legO2.stderr;
 
   return (
@@ -79,7 +121,7 @@ export function DiffOptLocksPane({
             type="button"
             className="npk-btn npk-btn-primary"
             disabled={busy}
-            onClick={() => onRunDualOpt(splitArgs(argsInput))}
+            onClick={() => onRunDualOpt(programArgs(argsInput))}
           >
             Run -O0 vs -O2
           </button>
@@ -94,14 +136,15 @@ export function DiffOptLocksPane({
             aria-label="Program arguments for -O0/-O2"
             value={argsInput}
             onChange={(e) => setArgsInput(e.target.value)}
-            placeholder="Optional program arguments (space-separated)"
+            placeholder={ARGS_PLACEHOLDER}
           />
         </div>
       ) : null}
 
       {!diffOpt ? (
         <div className="npk-empty">
-          Compare stdout, stderr and exit codes for the saved file at -O0 vs -O2.
+          Compare stdout, stderr and exit codes for the saved file at -O0 vs -O2. Each run starts in
+          an empty folder of its own, with nothing to read on stdin.
         </div>
       ) : (
         <>
@@ -110,6 +153,7 @@ export function DiffOptLocksPane({
               The two builds differ in {differing.join(", ")}.
             </div>
           ) : null}
+          {outputDifferences(diffOpt)}
 
           <div className="npk-split-2">
             {[diffOpt.legO0, diffOpt.legO2].map((leg) => (

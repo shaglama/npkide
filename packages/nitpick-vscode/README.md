@@ -1,6 +1,6 @@
 # Nitpick for VS Code
 
-Open a `.npk` file for syntax highlighting, semantic tokens, diagnostics, quick fixes, completion, navigation, references, folding, failsafe syncing, and formatting with the Anvil language server.
+Open a `.npk` file for syntax highlighting, semantic tokens, diagnostics, quick fixes, completion, navigation, references, rename, folding, failsafe syncing, and formatting with the Anvil language server.
 
 ## Setup
 
@@ -9,34 +9,36 @@ Open a `.npk` file for syntax highlighting, semantic tokens, diagnostics, quick 
 3. Put the extracted `bin` directory on the editor's `PATH` or set `nitpick.serverPath` in user settings to the absolute path of `bin/nitpickd`. A local build of `nitpickd` also works.
 4. Open a project folder, then open a `.npk` file. The status bar shows `Nitpick` server health and can be clicked to restart `nitpickd`. Changing `nitpick.serverPath` or `nitpick.compilerDiagnostics` restarts the server automatically.
 
-The extension starts `nitpickd --lsp` over stdio. If startup fails, the message offers a shortcut to the server path setting.
+The extension starts `nitpickd --lsp` over stdio. If startup fails, the message offers a shortcut to the server path setting; correcting it starts the server.
 
 ## Find and edit code
 
-- Press **F12** to go to a declaration, or **Shift+F12** to find workspace references. Hover a name to see its signature, a keyword to see its reference section, an operator such as `?!` or `+%` to see its row of the Operator Reference and its precedence, or an integer literal to see its value in every base (balanced ternary and nonary included).
-- Press **Ctrl+T** (**Cmd+T** on macOS) to search for workspace symbols by part of a name. These include functions, modules, types, errors and rule sets, including unsaved changes in open files. Narrow a broad query to see beyond the first 250 results.
-- Use **Ctrl+Shift+O** (**Cmd+Shift+O** on macOS) for the current file's outline, and code folding on braced blocks and block comments.
-- Completion offers all 170 Nitpick keywords, all 22 `SystemFailsafeError` names, and declarations across open and indexed workspace files.
-- Use **Quick Fix** (`Ctrl+.`) to apply suggested edits, including replacing `0x`/`0b`/`0o` prefixes with Nitpick base suffixes and inserting missing `func:failsafe` arms.
+- Press **F12** to go to a declaration, or **Shift+F12** to list every use of a name in the project. Placing the cursor on a name marks its uses in the file. Hover a name to see its declaration, where that is and the comment above it, a keyword to see what it does and which section tells more, an operator such as `?!` or `+%` to see its row of the Operator Reference and its precedence, or an integer literal to see its value in every base (balanced ternary and nonary included).
+- Press **F2** to rename. The change covers every file of the open folders. It is tried out first, and refused with the reason when a name would then mean something else, when it cannot be told whether a use belongs to the name, or when a file that has to change lies outside the open folders.
+- Press **Ctrl+T** (**Cmd+T** on macOS) to search for workspace symbols by part of a name or by the letters its words begin with (`twr` finds `TextWriter`). These include functions, methods, modules, types, variants, errors, constants and rule sets, including unsaved changes in open files. Narrow a broad query to see beyond the first 250 results.
+- Use **Ctrl+Shift+O** (**Cmd+Shift+O** on macOS) for the current file's outline, with fields, variants and methods below their type, and code folding on braced blocks and block comments.
+- Completion offers what fits the place: the members of a value after a dot, the remaining fields of a struct literal, the variants or errors of a `pick`, labels after `break`, and otherwise every name in reach, the prelude and built-in functions, and the keywords. A name of another file is offered from its third letter and brings its `use` line with it. In a `use "./…"` path, the files and folders there are offered.
+- Inside the brackets of a call, the signature shows with the current parameter marked.
+- Use **Quick Fix** (`Ctrl+.`) to apply suggested edits, including replacing `0x`/`0b`/`0o` prefixes with Nitpick base suffixes, writing a call whose result is left over the way its function needs, and inserting missing `func:failsafe` arms.
 - **Nitpick: Format with npkfmt** (and selection range formatting) uses the project's formatter settings.
-- Semantic tokens highlight `nitpick.wildMemory`, `nitpick.fixedBinding`, `nitpick.limitGuarded`, `nitpick.neverFails`, and `nitpick.trappingSite` modifiers.
+- Semantic tokens colour each name by what it is, and mark `wildMemory`, `fixedBinding`, `limitGuarded`, `neverFails` and `trappingSite` as modifiers that a theme can style.
 
-Navigation matches names by spelling. The first project folder supplies the on-disk index. Files above 1 MiB, symbolic links and build folders are skipped. The server scans up to 4,000 entries, 24 directory levels and 32 MiB of source.
+Names are followed through imports, scopes and types, as the compiler does. All open folders are searched together, and a file outside them with the project it is in: the nearest folder with a `nitpick.toml`, or its own. Symbolic links, hidden folders, `node_modules`, and the folders `target`, `build` and `dist` at the top of a project are skipped, and at most 20,000 source files are read. The file system root and the home folder are never searched; the server says so when one is opened.
 
 ## Compiler diagnostics and inspection commands
 
-With a folder open and `npkc` available, the language server runs the compiler when you open or save a Nitpick file, including unsaved text from other open files. Errors in imported modules appear on those modules' files. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
+With `npkc` available, the language server runs the compiler when you open or save a Nitpick file, including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. They go when you edit such a file, and when you save it, the open programs that import it and had problems are compiled again. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
 
 The compiler reads the current workspace profile and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and save the source again to check a new setting. Lexical diagnostics update as you type.
 
-Available commands (when editing a `.npk` file):
+Available commands (when editing a `.npk` file). The reports open in the Nitpick output channel, with the places in the code as links:
 
 - **Nitpick: Format with npkfmt** (`nitpick.format`)
-- **Nitpick: Inspect Failsafe Source** (`nitpick.showFailsafe`) — shows reachable errors, missing/dead arms, defer hazards, and witness paths in the Nitpick output channel.
+- **Nitpick: Inspect Failsafe Source** (`nitpick.showFailsafe`) — shows the reachable errors and what `failsafe` does with each, missing/dead arms, defer hazards, and witness paths.
 - **Nitpick: Sync Missing Failsafe Arms** (`nitpick.syncFailsafe`) — inserts missing `pick (e)` arms with distinct unused exit codes (or scaffolds `func:failsafe` if absent).
-- **Nitpick: Inspect Borrows at Cursor** (`nitpick.showBorrows`) — shows borrow swimlanes, moves, and `wild`/`wildx` findings for the enclosing function.
-- **Nitpick: Inspect Limit Rules** (`nitpick.showLimits`) — shows `Rules<T>` intervals, vacant-zero warnings, and limit diagnostics.
-- **Nitpick: Lookup Bundled Docs at Cursor** (`nitpick.lookupDocs`) — shows the offline reference card for the token under the cursor.
+- **Nitpick: Inspect Borrows at Cursor** (`nitpick.showBorrows`) — shows the borrows and how long they last, moves, and `wild`/`wildx` findings of the enclosing function.
+- **Nitpick: Inspect Limit Rules** (`nitpick.showLimits`) — shows each `Rules<T>` with its interval, whether it allows zero as a struct field needs, and limit diagnostics.
+- **Nitpick: Lookup Bundled Docs at Cursor** (`nitpick.lookupDocs`) — shows the section of the bundled reference about the keyword, operator or word under the cursor.
 - **Nitpick: Restart Language Server** (`nitpick.restartServer`)
 
 For Z3 verification and build comparison, open the project in [Anvil](https://github.com/shaglama/npkide#quick-start-on-linux).

@@ -25,6 +25,20 @@ def frame(message: dict) -> bytes:
     return f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
 
 
+def edited(text, edits):
+    """`text` as an editor makes it with `edits`, whose columns are UTF-16 code units."""
+    lines = text.split("\n")
+
+    def offset(at):
+        before = lines[at["line"]].encode("utf-16-le")[: 2 * at["character"]]
+        return sum(len(line) + 1 for line in lines[: at["line"]]) + len(before.decode("utf-16-le"))
+
+    for edit in reversed(edits):
+        start, end = (offset(edit["range"][side]) for side in ("start", "end"))
+        text = text[:start] + edit["newText"] + text[end:]
+    return text
+
+
 def lsp() -> None:
     uri = "file:///example.npk"
     doc = {"uri": uri}
@@ -79,10 +93,13 @@ def lsp() -> None:
     assert len(replies) == 11
     assert diagnostics[0][0]["code"] == "NITPICK-LEX-003" and diagnostics[1:] == [[], []]
     edit = replies[2][0]["edit"]["changes"][uri][0]
-    assert edit["newText"] == "0FFhexu8" and edit["range"] == diagnostics[0][0]["range"]
+    assert edit["newText"] == "0FFhex" and edit["range"] == diagnostics[0][0]["range"]
     assert replies[3][0]["name"] == "main" and replies[3][0]["selectionRange"]["start"]["line"] == 1
-    assert replies[4][0]["range"]["end"] == {"line": 4, "character": 2}
-    assert isinstance(replies[10], list) and replies[10]
+    tidy_line = "    /* 🌍 */ int32:x = 0xFF;"
+    lines = text.split("\n")
+    assert edited(text, replies[4]) == "\n".join(
+        [*lines[:2], tidy_line, "    exit 0i32;", "};", ""])
+    assert edited(text, replies[10]) == "\n".join([*lines[:2], tidy_line, *lines[3:]])
     assert isinstance(replies[11], list) and len(replies[11]) >= 1
     assert isinstance(replies[12]["data"], list) and len(replies[12]["data"]) >= 5
     assert replies[13]["fnName"] == "main"
@@ -193,7 +210,21 @@ def lsp_workspace(root: Path) -> None:
             "context": {"includeDeclaration": True},
         }, 7)
         refs = reply(7)
-        assert len(refs) >= 2 and {r["uri"] for r in refs} == {uri, (src / "helper.npk").as_uri()}, refs
+        helper_uri = (src / "helper.npk").as_uri()
+        assert [r["uri"] for r in refs] == [helper_uri, uri], refs
+        here = {"textDocument": doc, "position": {"line": 4, "character": 24}}
+        send("textDocument/rename", {**here, "newName": "double"}, 10)
+        changes = reply(10)["changes"]
+        assert {file: [e["range"]["start"] for e in edits] for file, edits in changes.items()} == {
+            helper_uri: [{"line": 1, "character": 9}], uri: [{"line": 4, "character": 22}],
+        }, changes
+        send("textDocument/completion", here, 11)
+        offered = {i["label"]: i for i in reply(11)["items"]}
+        assert offered["twice"]["detail"].startswith("pub func:twice"), offered.keys()
+        send("textDocument/signatureHelp", {
+            "textDocument": doc, "position": {"line": 4, "character": 28},
+        }, 12)
+        assert reply(12)["signatures"][0]["parameters"] == [{"label": "int32:n"}]
         if shutil.which("npkc") or os.environ.get("NPKC"):
             # npkc emits a byte column. The editor counts UTF-16 code units.
             diags = compiler_says(1, "NITPICK-RESOLVE-002")
@@ -224,7 +255,9 @@ def lsp_workspace(root: Path) -> None:
             save(4, page)
             compiler_says(4, None)
         else:
-            print("SKIP: npkc not found — compiler diagnostics on open/save were NOT exercised")
+            required = os.environ.get("NITPICK_REQUIRE_TOOLS", "") not in ("", "0")
+            assert not required, "NITPICK_REQUIRE_TOOLS is set, but there is no npkc"
+            print("skipped: compiler diagnostics on open and save (no npkc)")
         send("shutdown", {}, 9)
         reply(9)
         send("exit", {})
@@ -355,6 +388,97 @@ def mcp(root: Path) -> None:
                 server.terminate()
 
 
+def bridge(root: Path) -> None:
+    """One bridge process: slow calls, cancelled calls, and a restarted server."""
+    with tempfile.TemporaryDirectory(prefix="npk-rt-") as rt_td:
+        env = {**os.environ, "XDG_RUNTIME_DIR": rt_td, "XDG_CONFIG_HOME": str(root),
+               "XDG_STATE_HOME": rt_td}
+
+        def start() -> subprocess.Popen:
+            server = subprocess.Popen(
+                [BIN / "nitpickd", "--mcp", "--workspace", root],
+                stdout=subprocess.PIPE, text=True, env=env,
+            )
+            assert server.stdout and "listening" in server.stdout.readline()
+            return server
+
+        server = start()
+        client = subprocess.Popen(
+            [BIN / "nitpick-mcp-stdio", "--workspace", root],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+        )
+        assert client.stdin and client.stdout
+        # A reply that never comes must fail the run, not hang it.
+        watchdog = threading.Timer(60, client.kill)
+        watchdog.daemon = True
+        watchdog.start()
+
+        def send(message: Any) -> None:
+            client.stdin.write(json.dumps(message) + "\n")
+            client.stdin.flush()
+
+        def reply() -> dict[str, Any]:
+            line = client.stdout.readline()
+            assert line, "the bridge closed its output"
+            return json.loads(line)
+
+        def ask(question: str, wait: int, seq: int) -> dict[str, Any]:
+            return request("tools/call", {"name": "ide.chat.await_user_reply", "arguments": {
+                "promptMarkdown": question, "timeoutSec": wait,
+            }}, seq)
+
+        try:
+            # A call that waits for a person must not hold up the others.
+            send(ask("Which port?", 3, 1))
+            send(request("ping", {}, 2))
+            send(request("tools/list", {}, 3))
+            order = [reply()["id"] for _ in range(3)]
+            assert order == [2, 3, 1], order
+
+            # A cancelled call gets no reply, and the bridge does not wait for it.
+            send(ask("Still there?", 50, 4))
+            send(request("notifications/cancelled", {"requestId": 4, "reason": "changed my mind"}))
+            send(request("ping", {}, 5))
+            assert reply()["id"] == 5
+
+            # Messages posted without waiting for each reply arrive in order.
+            for n in range(20):
+                send(request("tools/call", {"name": "ide.chat.post_message", "arguments": {
+                    "markdown": f"{n};", "correlationId": "stream-1",
+                    "stream": {"chunkIndex": n, "final": n == 19},
+                }}, 100 + n))
+            for n in range(20):
+                posted = reply()
+                assert posted["id"] == 100 + n and "result" in posted, posted
+
+            # What is not a request is refused, not left without an answer.
+            send([request("ping", {}, 6)])
+            refused = reply()
+            assert refused["id"] is None and refused["error"]["code"] == -32600, refused
+
+            # The server goes away: the next call says so and the bridge stays.
+            server.terminate()
+            assert server.wait(timeout=10) == 0
+            send(request("ping", {}, 7))
+            gone = reply()
+            assert gone["id"] == 7 and gone["error"]["code"] == -32000, gone
+            assert "start nitpickd" in gone["error"]["message"], gone
+
+            # It comes back with another socket and token: the same bridge finds it.
+            server = start()
+            send(request("ping", {}, 8))
+            assert reply() == {"jsonrpc": "2.0", "id": 8, "result": {}}
+
+            client.stdin.close()
+            assert client.wait(timeout=10) == 0
+        finally:
+            watchdog.cancel()
+            client.kill()
+            client.wait()
+            server.kill()
+            server.wait()
+
+
 if __name__ == "__main__":
     lsp()
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
@@ -362,4 +486,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
         invalid_args(Path(temp))
         mcp(Path(temp))
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as temp:
+        bridge(Path(temp))
     print("LSP and MCP stdio checks passed")

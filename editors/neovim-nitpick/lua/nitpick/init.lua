@@ -91,37 +91,80 @@ local function request(method, params, render, empty_msg)
   end
 end
 
+-- What the server answers is described in packages/nitpick-protocol-ts:
+-- FailsafePathsResponse, BorrowRangesResponse, LimitInferenceResponse, DocCard.
+
+--- A place in a file, from the folder Neovim is in.
+local function place(uri, line)
+  return string.format("`%s:%d`", vim.fn.fnamemodify(vim.uri_to_fname(uri), ":."), line)
+end
+
+--- Adds a heading with its count and the rows, or nothing when there are none.
+local function add_some(lines, title, rows)
+  if #rows > 0 then
+    vim.list_extend(lines, { "", string.format("**%s (%d):**", title, #rows) })
+    vim.list_extend(lines, rows)
+  end
+end
+
+local function findings(uri, found)
+  return vim.tbl_map(function(d)
+    return string.format("- %s %s: %s", place(uri, d.range.startLine), d.code, d.message)
+  end, found)
+end
+
+--- JSON's null, which Neovim hands over as vim.NIL.
+local function present(value)
+  return value ~= nil and value ~= vim.NIL
+end
+
 function M.show_failsafe()
-  request("nitpick/failsafePaths", { textDocument = vim.lsp.util.make_text_document_params() }, function(result)
-    local lines = { "# Nitpick Failsafe Report", "" }
-    local reachable = result.reachableErrors or {}
-    table.insert(lines, string.format("**Reachable errors (%d):**", #reachable))
-    for _, r in ipairs(reachable) do
-      table.insert(
-        lines,
-        string.format("- `%s` at `%s:%d`", r.error or "?", r.originFile or "?", r.originLine or 0)
-      )
+  request("nitpick/failsafePaths", { textDocument = vim.lsp.util.make_text_document_params() }, function(dag)
+    local missing = {}
+    for _, id in ipairs(dag.missingArms) do
+      missing[id] = true
     end
-    local missing = result.missingArms or {}
+    -- A module without `main` leaves its errors to the programs that use it.
+    local is_module = true
+    for _, arm in ipairs(dag.requiredArms) do
+      if arm.coveredInPick or missing[arm.errorId] then
+        is_module = false
+      end
+    end
+    local lines = { "# Nitpick Failsafe Report" }
+    add_some(lines, "Reachable errors", vim.tbl_map(function(arm)
+      local state = is_module and "" or ": **MISSING**"
+      if arm.coveredInPick then
+        state = ": handled" .. (present(arm.exitCode) and string.format(", exit %d", arm.exitCode) or "")
+      end
+      return string.format("- `%s`%s", arm.errorId, state)
+    end, dag.requiredArms))
     table.insert(lines, "")
-    table.insert(
-      lines,
-      "**Missing arms:** " .. (#missing > 0 and table.concat(missing, ", ") or "_none_")
-    )
-    local dead = result.deadArms or {}
-    if #dead > 0 then
-      table.insert(lines, "**Dead arms:** " .. table.concat(dead, ", "))
+    if is_module then
+      table.insert(lines, "This file has no `main`, so it needs no `failsafe`. A program that uses it must name these errors in its own.")
+    else
+      table.insert(lines, "**Missing arms:** " .. (#dag.missingArms > 0 and table.concat(dag.missingArms, ", ") or "_none_"))
     end
-    local hazards = result.deferHazards or {}
-    if #hazards > 0 then
-      table.insert(lines, "")
-      table.insert(lines, "**Defer hazards:**")
-      for _, h in ipairs(hazards) do
-        table.insert(lines, string.format("- line %d: %s", h.deferLine or 0, h.reason or ""))
+    if #dag.deadArms > 0 then
+      table.insert(lines, "**Dead arms:** " .. table.concat(dag.deadArms, ", "))
+    end
+    add_some(lines, "Defer hazards", vim.tbl_map(function(h)
+      return string.format(
+        "- %s in `%s`: `%s` — %s (defer on line %d)",
+        place(h.uri, h.trapLine), h.fnName, h.trapExpr, h.warning, h.deferLine
+      )
+    end, dag.deferHazards))
+    if #dag.witnessPaths > 0 then
+      vim.list_extend(lines, { "", string.format("**Witness paths (%d):**", #dag.witnessPaths) })
+      for _, path in ipairs(dag.witnessPaths) do
+        table.insert(lines, string.format("- `%s`", path.errorId))
+        for _, hop in ipairs(path.hops) do
+          table.insert(lines, string.format("  - %s in `%s`: `%s`", place(hop.uri, hop.line), hop.fnName, hop.expr))
+        end
       end
     end
     return lines
-  end, "No failsafe data available (save file with npkc on PATH)")
+  end)
 end
 
 function M.sync_failsafe()
@@ -130,6 +173,7 @@ function M.sync_failsafe()
     return
   end
   local bufnr = vim.api.nvim_get_current_buf()
+  local asked_at = vim.api.nvim_buf_get_changedtick(bufnr)
   local params = {
     textDocument = vim.lsp.util.make_text_document_params(bufnr),
     defaultExitCode = 65,
@@ -139,13 +183,16 @@ function M.sync_failsafe()
       vim.notify(err.message or tostring(err), vim.log.levels.ERROR)
       return
     end
-    if result == nil or result == vim.NIL or not result.edits or #result.edits == 0 then
-      vim.notify("Nitpick: failsafe handler already covers all reachable errors", vim.log.levels.INFO)
+    if #result.edits == 0 then
+      vim.notify("Nitpick: no failsafe arm is missing", vim.log.levels.INFO)
+      return
+    end
+    if vim.api.nvim_buf_get_changedtick(bufnr) ~= asked_at then
+      vim.notify("Nitpick: the buffer changed meanwhile, try again", vim.log.levels.WARN)
       return
     end
     vim.lsp.util.apply_text_edits(result.edits, bufnr, client.offset_encoding or "utf-16")
-    local count = result.missingArms and #result.missingArms or #result.edits
-    vim.notify(string.format("Nitpick: inserted failsafe handling for %d missing error(s)", count))
+    vim.notify(string.format("Nitpick: inserted failsafe handling for %d missing error(s)", #result.missingArms))
   end
   if vim.fn.has("nvim-0.11") == 1 then
     client:request("nitpick/syncFailsafeArms", params, handler, bufnr)
@@ -155,62 +202,84 @@ function M.sync_failsafe()
 end
 
 function M.show_borrows()
-  local params = vim.lsp.util.make_position_params(0, "utf-16")
-  request("nitpick/borrowRanges", params, function(result)
-    local lines = { string.format("# Borrows (`%s`)", result.functionName or "function"), "" }
-    local vars = result.variables or {}
-    if #vars == 0 then
-      table.insert(lines, "_No tracked bindings in enclosing function._")
-    else
-      for _, v in ipairs(vars) do
-        local moved = v.movedAtLine and string.format(", moved@L%d", v.movedAtLine) or ""
-        table.insert(
-          lines,
-          string.format("- `%s` [%s] init@L%d%s", v.name or "?", v.qualifier or "mut", v.initLine or 0, moved)
-        )
-      end
+  local uri = vim.uri_from_bufnr(0)
+  request("nitpick/borrowRanges", vim.lsp.util.make_position_params(0, "utf-16"), function(model)
+    local lines = { string.format("# Borrows (`%s`)", model.fnName) }
+    add_some(lines, "Borrows", vim.tbl_map(function(claim)
+      local conflicts = #claim.conflictsWith > 0 and ", conflicts with " .. table.concat(claim.conflictsWith, ", ") or ""
+      return string.format(
+        "- %s `%s %s`, held to line %d%s",
+        place(uri, claim.declLine), claim.sigil, claim.binding, claim.lexicalEndLine, conflicts
+      )
+    end, model.claims))
+    add_some(lines, "Bindings", vim.tbl_map(function(binding)
+      local notes = {}
+      if binding.isFixed then table.insert(notes, "fixed") end
+      if binding.isOwning then table.insert(notes, "owning") end
+      if present(binding.initLine) then table.insert(notes, string.format("declared on line %d", binding.initLine)) end
+      if present(binding.movedAtLine) then table.insert(notes, string.format("moved on line %d", binding.movedAtLine)) end
+      return string.format("- `%s: %s` %s", binding.name, binding.typeName, table.concat(notes, ", "))
+    end, model.bindings))
+    if #model.claims == 0 and #model.bindings == 0 then
+      vim.list_extend(lines, { "", "_No borrows and no bindings in this function._" })
     end
-    local unpaired = result.wildUnpairedAllocLines or {}
-    if #unpaired > 0 then
-      table.insert(lines, "")
-      table.insert(lines, "**Unpaired wild alloc lines:** " .. table.concat(unpaired, ", "))
-    end
+    add_some(lines, "Borrow and escape violations", findings(uri, model.escapeViolations))
+    add_some(lines, "Unpaired wild allocations", vim.tbl_map(function(line)
+      return "- " .. place(uri, line)
+    end, model.wildUnpairedAllocLines))
+    add_some(lines, "wildx violations", findings(uri, model.wildxViolations))
     return lines
-  end, "No borrow analysis available")
+  end)
 end
 
 function M.show_limits()
-  request("nitpick/limitInference", { textDocument = vim.lsp.util.make_text_document_params() }, function(result)
+  local uri = vim.uri_from_bufnr(0)
+  request("nitpick/limitInference", { textDocument = vim.lsp.util.make_text_document_params() }, function(report)
     local lines = { "# Limit Rules", "" }
-    local rules = result.rules or {}
-    if #rules == 0 then
-      table.insert(lines, "_No `Rules<T>` declarations in this buffer._")
-    else
-      for _, r in ipairs(rules) do
-        local vacant = r.includesVacantZero and " *(includes vacant zero)*" or ""
-        table.insert(
-          lines,
-          string.format(
-            "- `%s` (`%s`): `%s`%s",
-            r.ruleName or "?",
-            r.targetType or "?",
-            r.inferredInterval or "unbounded",
-            vacant
-          )
-        )
+    for _, rule in ipairs(report.rules) do
+      -- A struct field starts as zero, so the rule of one must allow it.
+      local zero = "zero not checked"
+      if present(rule.includesVacantZero) then
+        zero = rule.includesVacantZero and "allows zero" or "does not allow zero, so not for a struct field"
       end
+      table.insert(lines, string.format("- `%s` (`%s`): `%s`, %s", rule.ruleName, rule.targetType, rule.intervalSummary, zero))
+      table.insert(lines, string.format("  - `%s`", table.concat(rule.clauses, ", ")))
     end
+    if #report.rules == 0 then
+      table.insert(lines, "_No `Rules<T>` declarations in this buffer._")
+    end
+    add_some(lines, "Fields that start outside their rule", findings(uri, report.vacantZeroStructViolations))
+    add_some(lines, "Addresses taken of limited bindings", findings(uri, report.addressTakenViolations))
+    add_some(lines, "Recursion without a measure", findings(uri, report.unboundedOrMissingDecreases))
+    add_some(lines, "Functions that call each other", vim.tbl_map(function(group)
+      return "- " .. table.concat(group, ", ")
+    end, report.recursiveSccs))
     return lines
-  end, "No limit rules found")
+  end)
 end
 
 function M.open_docs()
   request("nitpick/docAtNode", vim.lsp.util.make_position_params(0, "utf-16"), function(card)
-    if type(card) ~= "table" or type(card.markdownExcerpt) ~= "string" then
-      return { "_No matching Nitpick documentation._" }
-    end
     return vim.split(card.markdownExcerpt, "\n")
   end, "No matching Nitpick documentation")
+end
+
+--- 'indentexpr': a step deeper after an opening bracket at the end of the line
+--- above, and a step back for a line that begins with a closing one.
+function M.indent()
+  local above = vim.fn.prevnonblank(vim.v.lnum - 1)
+  local code = vim.fn.getline(above):gsub("//.*$", "")
+  local indent = vim.fn.indent(above)
+  if above == 0 then
+    return 0
+  end
+  if code:match("[{(%[]%s*$") then
+    indent = indent + vim.fn.shiftwidth()
+  end
+  if vim.fn.getline(vim.v.lnum):match("^%s*[})%]]") then
+    indent = indent - vim.fn.shiftwidth()
+  end
+  return math.max(indent, 0)
 end
 
 function M.format_buffer()

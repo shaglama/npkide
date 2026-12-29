@@ -9,6 +9,7 @@ import importlib.util
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -152,11 +153,13 @@ class ReadmeVersion(unittest.TestCase):
         "Open 127.0.0.1:4317. Z3 4.8.12 is older; use VS Code 1.90 or later.\n"
     )
 
-    def problems(self, readme: str) -> list[str]:
+    def problems(self, readme: str, unreleased: str | None = None) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "meta").mkdir()
             (root / "meta" / "1.2.3.md").write_text("notes\n", encoding="utf-8")
+            if unreleased is not None:
+                (root / "meta" / "unreleased.md").write_text(unreleased, encoding="utf-8")
             (root / "README.md").write_text(readme, encoding="utf-8")
             with mock.patch.object(package_release, "REPO_ROOT", root):
                 try:
@@ -184,6 +187,61 @@ class ReadmeVersion(unittest.TestCase):
                 found = self.problems(self.README.replace(current, stale))
                 self.assertEqual(len(found), 1, found)
                 self.assertIn("1.2.2", found[0])
+
+    def test_a_link_to_notes_that_a_release_took_in_is_reported(self) -> None:
+        link = "Since then: [notes](meta/unreleased.md).\n"
+        found = self.problems(self.README + link)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("meta/unreleased.md", found[0])
+        self.assertEqual(self.problems(self.README + link, unreleased="more\n"), [])
+
+
+class ShippedScripts(unittest.TestCase):
+    def test_anvil_starts_through_a_link(self) -> None:
+        """`ln -s .../bin/anvil ~/.local/bin/anvil` looked for nitpickd beside the link."""
+        with tempfile.TemporaryDirectory(prefix="a folder ") as tmp:
+            bin_dir = Path(tmp) / "npkide" / "bin"
+            bin_dir.mkdir(parents=True)
+            for name, text in (
+                ("anvil", package_release.ANVIL_WRAPPER),
+                ("nitpickd", "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n"),
+            ):
+                (bin_dir / name).write_text(text, encoding="utf-8")
+                (bin_dir / name).chmod(0o755)
+            links = Path(tmp) / "links"
+            links.mkdir()
+            (links / "anvil").symlink_to(Path("..") / "npkide" / "bin" / "anvil")
+            (links / "again").symlink_to("anvil")
+            for start in (bin_dir / "anvil", links / "anvil", links / "again"):
+                with self.subTest(start=start.name):
+                    run = subprocess.run(
+                        [str(start), "--workspace", "my project"],
+                        capture_output=True, text=True, check=True,
+                    )
+                    real = bin_dir.resolve()
+                    self.assertEqual(run.stdout.splitlines(), [
+                        str(real / "nitpickd"), "--serve-ui",
+                        "--ui-dist", f"{real}/../share/nitpick-ide/ui-dist",
+                        "--workspace", "my project",
+                    ])
+
+    def test_the_neovim_plugin_brings_the_grammar_along(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = package_release.build_neovim_bundle("1.2.3", Path(tmp))
+            with tarfile.open(bundle) as tf:
+                names = {name.removeprefix("neovim-nitpick-1.2.3/") for name in tf.getnames()}
+        self.assertLessEqual({
+            "LICENSE", "README.md", "ftdetect/nitpick.lua", "ftplugin/nitpick.lua",
+            "indent/nitpick.lua", "lua/nitpick/init.lua", "plugin/nitpick.lua",
+            "queries/nitpick/highlights.scm", "tree-sitter/parser.c", "tree-sitter/scanner.c",
+            "tree-sitter/tree_sitter/parser.h",
+        }, names)
+
+    def test_the_lldb_formatters_pass_their_own_checks(self) -> None:
+        subprocess.run(
+            [sys.executable, "-B", str(REPO / "tools" / "lldb" / "npk_lldb_formatters.py"), "--self-test"],
+            check=True, capture_output=True,
+        )
 
 
 if __name__ == "__main__":

@@ -7,14 +7,14 @@ struct:Motor = {
     limit<r_pct> int32:speed;
 };
 
-func:bump = NIL($$m int32:v) never fails {
-    v = 50i32;
+func:bump = NIL(int32->:v) never fails {
+    <-v = 50i32;
     pass NIL;
 };
 
 func:main = int32(cstring[]:_~argv) {
     Motor:m = Motor { speed: 10i32 };
-    _?bump($$m m.speed);
+    drop bump($$m m.speed);
     discard(m.speed);
     exit 0i32;
 };

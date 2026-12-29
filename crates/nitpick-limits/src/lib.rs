@@ -74,6 +74,102 @@ pub fn parse_nitpick_int(raw: &str) -> Option<i128> {
     Some(if negative { -value } else { value })
 }
 
+/// A constant a clause compares with, as a whole number: an integer, a
+/// character (its code) or a truth value (0 or 1).
+fn constant(raw: &str) -> Option<i128> {
+    let text = raw.trim();
+    match text {
+        "false" => return Some(0),
+        "true" => return Some(1),
+        _ => {}
+    }
+    let Some(quoted) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) else {
+        return parse_nitpick_int(text);
+    };
+    let code = match quoted.strip_prefix('\\') {
+        Some("n") => 10,
+        Some("r") => 13,
+        Some("t") => 9,
+        Some("0") => 0,
+        Some(escape) => match escape.strip_prefix('x') {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => match escape.strip_prefix("u{").and_then(|e| e.strip_suffix('}')) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => u32::from(escape.parse::<char>().ok()?),
+            },
+        },
+        None => u32::from(quoted.parse::<char>().ok()?),
+    };
+    Some(i128::from(code))
+}
+
+/// A value of `target_type` as a program writes it: `5u16`, `'a'`, `true`.
+fn written(value: i128, target_type: &str) -> String {
+    match target_type.trim() {
+        "bool" => (value != 0).to_string(),
+        "char8" | "char16" | "char32" => match u8::try_from(value).map(char::from) {
+            Ok('\0') => "'\\0'".to_owned(),
+            Ok(c @ ('\'' | '\\')) => format!("'\\{c}'"),
+            Ok(c) if c.is_ascii_graphic() || c == ' ' => format!("'{c}'"),
+            _ => format!("'\\u{{{value:x}}}'"),
+        },
+        other => format!("{value}{}", type_literal_suffix(other)),
+    }
+}
+
+/// A clause without its spaces and comments.
+fn compact(clause: &str) -> String {
+    code_tokens(clause).iter().map(|t| t.text).collect()
+}
+
+/// The conditions a clause joins with `&&`, each without the parentheses
+/// around it: `($ >= 1i32) && $ < 9i32` is `$>=1i32` and `$<9i32`.
+fn conjuncts(clause: &str) -> Vec<String> {
+    fn split(mut tokens: &[LexToken<'_>], out: &mut Vec<String>) {
+        // Where the text nests no deeper than the whole of it does.
+        let outside = |tokens: &[LexToken<'_>]| -> Vec<usize> {
+            let mut depth = 0i32;
+            let mut at = Vec::new();
+            for (i, t) in tokens.iter().enumerate() {
+                match t.kind {
+                    SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace => depth += 1,
+                    SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    at.push(i);
+                }
+            }
+            at
+        };
+        while tokens.first().is_some_and(|t| t.kind == SyntaxKind::LParen)
+            && outside(tokens).first() == Some(&(tokens.len() - 1))
+        {
+            tokens = &tokens[1..tokens.len() - 1];
+        }
+        let outer = outside(tokens);
+        let is = |i: &usize, kind| tokens[*i].kind == kind;
+        // `&&` binds tighter than `||`, so an `||` keeps the clause whole.
+        if outer.iter().any(|i| is(i, SyntaxKind::PipePipe)) {
+            out.push(tokens.iter().map(|t| t.text).collect());
+            return;
+        }
+        let mut from = 0;
+        for i in outer.iter().filter(|i| is(i, SyntaxKind::AmpAmp)) {
+            split(&tokens[from..*i], out);
+            from = i + 1;
+        }
+        if from > 0 {
+            split(&tokens[from..], out);
+        } else {
+            out.push(tokens.iter().map(|t| t.text).collect());
+        }
+    }
+    let mut out = Vec::new();
+    split(&code_tokens(clause), &mut out);
+    out
+}
+
 fn parse_nitpick_float(raw: &str) -> Option<f64> {
     let cleaned = raw.trim().replace('_', "");
     if !cleaned.contains('.') {
@@ -123,6 +219,17 @@ fn type_range(target_type: &str) -> IntInterval {
         max: None,
     };
     let t = target_type.trim();
+    let up_to = |max| IntInterval {
+        min: Some(0),
+        max: Some(max),
+    };
+    match t {
+        "bool" => return up_to(1),
+        "char8" => return up_to(0xFF),
+        "char16" => return up_to(0xFFFF),
+        "char32" => return up_to(0x10_FFFF),
+        _ => {}
+    }
     let (unsigned, bits) = match t.strip_prefix("uint") {
         Some(bits) => (true, bits),
         None => match t.strip_prefix("int") {
@@ -156,11 +263,23 @@ fn type_range(target_type: &str) -> IntInterval {
     }
 }
 
+/// Whether the compiler works out a rule for the zero a field of this type
+/// starts as. It refuses the rule on a field of any other type.
+fn starts_as_a_known_zero(target_type: &str) -> bool {
+    let t = target_type.trim();
+    matches!(t, "bool" | "char8" | "char16" | "char32")
+        || ["uint", "int"].iter().any(|family| {
+            t.strip_prefix(family)
+                .is_some_and(|bits| bits.parse::<u32>().is_ok())
+        })
+}
+
 /// Whether every value of the type is a whole number. `tfp64`, `flt64`,
 /// `frac32` and the like have values between them, and an unknown type may.
 fn holds_whole_numbers(target_type: &str) -> bool {
     let t = target_type.trim();
     matches!(t, "trit" | "tryte" | "nit" | "nyte")
+        || starts_as_a_known_zero(t)
         || ["uint", "int", "tbb"].iter().any(|family| {
             t.strip_prefix(family)
                 .is_some_and(|bits| bits.parse::<u32>().is_ok())
@@ -169,7 +288,7 @@ fn holds_whole_numbers(target_type: &str) -> bool {
 
 /// The rule a `limit<name>` clause pulls in, if this clause is one.
 fn clause_limit_ref(clause: &str) -> Option<String> {
-    let compact: String = clause.split_whitespace().collect();
+    let compact = compact(clause);
     compact
         .strip_prefix("limit<")?
         .strip_suffix('>')
@@ -189,7 +308,7 @@ fn eval_clause_value(
     visiting: &mut BTreeSet<String>,
     memo: &mut BTreeMap<String, Option<bool>>,
 ) -> Option<bool> {
-    let compact: String = clause.split_whitespace().collect();
+    let compact = compact(clause);
     let c = compact.as_str();
     if let Some(name) = c.strip_prefix("limit<").and_then(|s| s.strip_suffix('>')) {
         if let Some(&known) = memo.get(name) {
@@ -214,8 +333,8 @@ fn eval_clause_value(
         } else {
             return None;
         };
-        let k = parse_nitpick_int(k)?;
-        let r = parse_nitpick_int(r)?;
+        let k = constant(k)?;
+        let r = constant(r)?;
         if k == 0 {
             return None;
         }
@@ -228,7 +347,7 @@ fn eval_clause_value(
     if let Some(rest) = c.strip_prefix("$.len") {
         for op in [">=", "<=", "==", "!=", ">", "<"] {
             if let Some(rhs) = rest.strip_prefix(op) {
-                let k = parse_nitpick_int(rhs)?;
+                let k = constant(rhs)?;
                 return Some(match op {
                     ">=" => v >= k,
                     "<=" => v <= k,
@@ -243,7 +362,7 @@ fn eval_clause_value(
     // Longest operators first, so `$>=` is not read as `$>`.
     for op in ["$>=", "$<=", "$==", "$!=", "$>", "$<"] {
         if let Some(rhs) = c.strip_prefix(op) {
-            if let Some(k) = parse_nitpick_int(rhs) {
+            if let Some(k) = constant(rhs) {
                 return Some(match op {
                     "$>=" => v >= k,
                     "$<=" => v <= k,
@@ -269,7 +388,7 @@ fn eval_clause_value(
     // Reversed comparisons: `0i32 <= $`, `100i32 >= $`, `0.0f64 < $`.
     for op in [">=$", "<=$", "==$", "!=$", ">$", "<$"] {
         if let Some(lhs) = c.strip_suffix(op) {
-            if let Some(k) = parse_nitpick_int(lhs) {
+            if let Some(k) = constant(lhs) {
                 return Some(match op {
                     ">=$" => k >= v,
                     "<=$" => k <= v,
@@ -331,15 +450,15 @@ fn eval_rule_clauses(
 /// Whether `clause` is a bound that [`eval_clauses_interval`] reads whole:
 /// `$ >= k`, `$ > k`, `$ <= k`, `$ < k`, `$ == k` or one of these reversed.
 fn is_interval_clause(clause: &str) -> bool {
-    let compact: String = clause.split_whitespace().collect();
+    let compact = compact(clause);
     ["$>=", "$<=", "$==", "$>", "$<"].iter().any(|op| {
         compact
             .strip_prefix(op)
-            .is_some_and(|k| parse_nitpick_int(k).is_some())
+            .is_some_and(|k| constant(k).is_some())
     }) || ["<=$", ">=$", "==$", "<$", ">$"].iter().any(|op| {
         compact
             .strip_suffix(op)
-            .is_some_and(|k| parse_nitpick_int(k).is_some())
+            .is_some_and(|k| constant(k).is_some())
     })
 }
 
@@ -350,47 +469,47 @@ pub fn eval_clauses_interval(clauses: &[String]) -> IntInterval {
     let mut set_hi = |v: i128| hi = Some(hi.map_or(v, |prev| prev.min(v)));
     for clause in clauses {
         // Spacing is the author's: `$ >= 0i32` and `$>=0i32` mean the same.
-        let compact: String = clause.split_whitespace().collect();
+        let compact = compact(clause);
         let c = compact.as_str();
         if let Some(rhs) = c.strip_prefix("$>=") {
-            if let Some(v) = parse_nitpick_int(rhs) {
+            if let Some(v) = constant(rhs) {
                 set_lo(v);
             }
         } else if let Some(rhs) = c.strip_prefix("$>") {
-            if let Some(v) = parse_nitpick_int(rhs) {
+            if let Some(v) = constant(rhs) {
                 set_lo(v.saturating_add(1));
             }
         } else if let Some(rhs) = c.strip_prefix("$<=") {
-            if let Some(v) = parse_nitpick_int(rhs) {
+            if let Some(v) = constant(rhs) {
                 set_hi(v);
             }
         } else if let Some(rhs) = c.strip_prefix("$<") {
-            if let Some(v) = parse_nitpick_int(rhs) {
+            if let Some(v) = constant(rhs) {
                 set_hi(v.saturating_sub(1));
             }
         } else if let Some(rhs) = c.strip_prefix("$==") {
-            if let Some(v) = parse_nitpick_int(rhs) {
+            if let Some(v) = constant(rhs) {
                 set_lo(v);
                 set_hi(v);
             }
         } else if let Some(lhs) = c.strip_suffix("<=$") {
-            if let Some(v) = parse_nitpick_int(lhs) {
+            if let Some(v) = constant(lhs) {
                 set_lo(v);
             }
         } else if let Some(lhs) = c.strip_suffix("<$") {
-            if let Some(v) = parse_nitpick_int(lhs) {
+            if let Some(v) = constant(lhs) {
                 set_lo(v.saturating_add(1));
             }
         } else if let Some(lhs) = c.strip_suffix(">=$") {
-            if let Some(v) = parse_nitpick_int(lhs) {
+            if let Some(v) = constant(lhs) {
                 set_hi(v);
             }
         } else if let Some(lhs) = c.strip_suffix(">$") {
-            if let Some(v) = parse_nitpick_int(lhs) {
+            if let Some(v) = constant(lhs) {
                 set_hi(v.saturating_sub(1));
             }
         } else if let Some(lhs) = c.strip_suffix("==$") {
-            if let Some(v) = parse_nitpick_int(lhs) {
+            if let Some(v) = constant(lhs) {
                 set_lo(v);
                 set_hi(v);
             }
@@ -476,7 +595,10 @@ fn called_names<'a>(tokens: &[LexToken<'a>]) -> BTreeSet<&'a str> {
 struct RawRule {
     name: String,
     target_type: String,
+    /// As written.
     clauses: Vec<String>,
+    /// The conditions of all clauses, one each.
+    conditions: Vec<String>,
 }
 
 fn parse_raw_rules(root: &nitpick_syntax::SyntaxNode) -> Vec<RawRule> {
@@ -550,6 +672,7 @@ fn parse_raw_rules(root: &nitpick_syntax::SyntaxNode) -> Vec<RawRule> {
         raw.push(RawRule {
             name: rule_name,
             target_type,
+            conditions: clauses.iter().flat_map(|c| conjuncts(c)).collect(),
             clauses,
         });
     }
@@ -576,10 +699,10 @@ fn resolve_intervals(raw: &[RawRule]) -> BTreeMap<String, IntInterval> {
             };
         };
         if !visiting.insert(name.to_owned()) {
-            return eval_clauses_interval(&rule.clauses);
+            return eval_clauses_interval(&rule.conditions);
         }
-        let mut interval = eval_clauses_interval(&rule.clauses);
-        for clause in &rule.clauses {
+        let mut interval = eval_clauses_interval(&rule.conditions);
+        for clause in &rule.conditions {
             if let Some(other) = clause_limit_ref(clause) {
                 let sub = resolve(&other, by_name, memo, visiting);
                 interval = interval.intersect(sub);
@@ -604,7 +727,7 @@ fn extract_rules(
     let intervals = resolve_intervals(&raw);
     let clauses_of: BTreeMap<String, Vec<String>> = raw
         .iter()
-        .map(|r| (r.name.clone(), r.clauses.clone()))
+        .map(|r| (r.name.clone(), r.conditions.clone()))
         .collect();
     let rules = raw
         .into_iter()
@@ -613,11 +736,11 @@ fn extract_rules(
                 min: None,
                 max: None,
             });
-            // Clause-accurate when every clause can be evaluated (a parity
-            // rule's interval alone would still answer for 0 correctly, but
-            // a `$ != 0` rule's would not); the interval is the fallback.
-            let includes_vacant_zero =
-                eval_rule_value(&clauses_of, &rule.name, 0).unwrap_or_else(|| interval.contains(0));
+            let includes_vacant_zero = if starts_as_a_known_zero(&rule.target_type) {
+                eval_rule_value(&clauses_of, &rule.name, 0)
+            } else {
+                Some(false)
+            };
             RuleAnalysis {
                 rule_name: rule.name,
                 target_type: rule.target_type,
@@ -720,7 +843,7 @@ impl LimitRuleAnalyzer {
         let mut known_target_types = BTreeMap::new();
         for r in raw {
             known_target_types.insert(r.name.clone(), r.target_type);
-            known_clauses.insert(r.name, r.clauses);
+            known_clauses.insert(r.name, r.conditions);
         }
         Self {
             known_intervals,
@@ -737,7 +860,7 @@ impl LimitRuleAnalyzer {
         literals
             .iter()
             .map(|lit| {
-                let ok = parse_nitpick_int(lit)
+                let ok = constant(lit)
                     .and_then(|v| eval_rule_value(&self.known_clauses, rule_name, v))
                     .unwrap_or(false);
                 (lit.clone(), ok)
@@ -760,18 +883,18 @@ impl LimitRuleAnalyzer {
             return;
         };
         for clause in clauses {
-            let compact: String = clause.split_whitespace().collect();
+            let compact = compact(clause);
             if let Some(other) = compact
                 .strip_prefix("limit<")
                 .and_then(|s| s.strip_suffix('>'))
             {
                 self.collect_excluded_points(other, visited, out);
             } else if let Some(rhs) = compact.strip_prefix("$!=") {
-                if let Some(k) = parse_nitpick_int(rhs) {
+                if let Some(k) = constant(rhs) {
                     out.push(k);
                 }
             } else if let Some(lhs) = compact.strip_suffix("!=$") {
-                if let Some(k) = parse_nitpick_int(lhs) {
+                if let Some(k) = constant(lhs) {
                     out.push(k);
                 }
             }
@@ -793,12 +916,12 @@ impl LimitRuleAnalyzer {
                 if let Some(other) = clause_limit_ref(clause) {
                     return self.only_bounds_and_points(&other, seen);
                 }
-                let compact: String = clause.split_whitespace().collect();
+                let compact = compact(clause);
                 is_interval_clause(clause)
                     || compact
                         .strip_prefix("$!=")
                         .or_else(|| compact.strip_suffix("!=$"))
-                        .is_some_and(|k| parse_nitpick_int(k).is_some())
+                        .is_some_and(|k| constant(k).is_some())
             })
         });
         seen.insert(rule.to_owned(), only);
@@ -817,7 +940,7 @@ impl LimitRuleAnalyzer {
         let (rules, _intervals) = extract_rules(&root);
         let excludes_zero: BTreeSet<&str> = rules
             .iter()
-            .filter(|r| !r.includes_vacant_zero)
+            .filter(|r| r.includes_vacant_zero == Some(false))
             .map(|r| r.rule_name.as_str())
             .collect();
 
@@ -1210,11 +1333,12 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 return proven();
             }
         }
-        let sfx = self
+        let value_type = self
             .known_target_types
             .get(sub_rule)
             .or_else(|| self.known_target_types.get(super_rule))
-            .map_or("i32", |t| type_literal_suffix(t));
+            .map_or("int32", String::as_str);
+        let shown = |value: i128| written(value, value_type);
 
         // A counterexample is only ever a value verified against both
         // rules. The interval hulls alone cannot name one: a clause of
@@ -1250,7 +1374,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
         // hull narrow enough to search whole decides the question. A wider
         // or open hull is searched at its start, as before.
         let hull_decided = match (sub.min, sub.max) {
-            (Some(lo), Some(hi)) if hi - lo <= 100_000 => {
+            (Some(lo), Some(hi)) if hi.checked_sub(lo).is_some_and(|n| n <= 100_000) => {
                 candidates.extend(lo..=hi);
                 true
             }
@@ -1270,7 +1394,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
             // searched whole, finding nothing proves subsumption; when it
             // was not, the honest answer is that it cannot be decided.
             if classify(cex) == Some(true) {
-                return Ok(Some(format!("{cex}{sfx}")));
+                return Ok(Some(shown(cex)));
             }
             self.collect_excluded_points(sub_rule, &mut BTreeSet::new(), &mut candidates);
             for delta in 1..=32i128 {
@@ -1289,7 +1413,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
             let mut unknown = false;
             for v in candidates {
                 match classify(v) {
-                    Some(true) => return Ok(Some(format!("{v}{sfx}"))),
+                    Some(true) => return Ok(Some(shown(v))),
                     Some(false) => {}
                     None => unknown = true,
                 }
@@ -1323,7 +1447,7 @@ impl LimitRulePort for LimitRuleAnalyzer {
         let mut unknown = false;
         for v in candidates {
             match classify(v) {
-                Some(true) => return Ok(Some(format!("{v}{sfx}"))),
+                Some(true) => return Ok(Some(shown(v))),
                 Some(false) => {}
                 None => unknown = true,
             }
@@ -1347,14 +1471,75 @@ mod tests {
     use nitpick_testkit::load_golden_fixtures;
 
     fn empty_bundle() -> NpkcAnalysisBundle {
-        NpkcAnalysisBundle {
-            clean_exit: true,
-            diagnostics: Vec::new(),
-            reach_arms: Vec::new(),
-            raw_escape_refs: String::new(),
-            smt_rows: Vec::new(),
-            emitted_ll_path: None,
+        NpkcAnalysisBundle::default()
+    }
+
+    /// Which rules a struct field may have was read off npkc, one program each.
+    #[test]
+    fn says_whether_a_field_may_start_as_zero_only_when_it_knows() -> ProtoResult<()> {
+        let zero = |ty: &str, body: &str| -> ProtoResult<Option<bool>> {
+            let src = format!("Rules<{ty}>:r = {{ {body} }};\n");
+            let report = LimitRuleAnalyzer::from_source(&src)
+                .analyze_rules_sync(&SyntaxEngine::new().parse_cst(&src), &empty_bundle())?;
+            Ok(report.rules[0].includes_vacant_zero)
+        };
+        for (ty, body, answer) in [
+            ("int32", "$ > 0i32", Some(false)),
+            ("int32", "($ > 0i32)", Some(false)),
+            ("int32", "($ >= 0i32), ($ <= 9i32)", Some(true)),
+            ("int32", "$ <= 9i32 && ($ >= 0i32)", Some(true)),
+            ("int32", "$ > 0i32 && $ < 9i32", Some(false)),
+            ("char8", "$ >= 'a'", Some(false)),
+            ("char8", "$ <= 'z'", Some(true)),
+            ("char8", "$ != '\\0'", Some(false)),
+            ("bool", "$ == true", Some(false)),
+            // The compiler never accepts a field of these types.
+            ("string", "$.len >= 0i64", Some(false)),
+            ("flt64", "$ >= 0.0f64", Some(false)),
+            ("trit", "$ >= 0", Some(false)),
+            // Not read by this analyser, so not answered.
+            ("int32", "$ == 0i32 || $ == 5i32", None),
+            ("int32", "$ + 1i32 > 1i32", None),
+        ] {
+            assert_eq!(zero(ty, body)?, answer, "Rules<{ty}> {{ {body} }}");
         }
+        // Only a known answer is reported as the compiler's error.
+        let src = "Rules<int32>:r = { $ + 1i32 > 1i32 };\nRules<char8>:low = { $ >= 'a' };\nstruct:S = { limit<r> int32:v; limit<low> char8:c; };\n";
+        let report = LimitRuleAnalyzer::from_source(src)
+            .analyze_rules_sync(&SyntaxEngine::new().parse_cst(src), &empty_bundle())?;
+        let lines: Vec<_> = report
+            .vacant_zero_struct_violations
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(lines, ["struct field rule `low` excludes vacant zero (0)"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compares_rules_of_wide_types_and_characters() -> ProtoResult<()> {
+        let src = "Rules<int128>:not_zero = { $ != 0i128 };\nRules<int128>:above = { $ > 0i128 };\nRules<char8>:lower = { $ >= 'a' && $ <= 'z' };\nRules<char8>:word = { ($ >= 'A'), $ <= 'z' };\nRules<char8>:any = { $ >= '\\0' };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        let compare =
+            |sub: &'static str, sup: &'static str| analyzer.check_rule_subsumption(sub, sup);
+        // The distance between the bounds of `int128` is not an `int128`.
+        assert_eq!(
+            compare("not_zero", "above").await?.as_deref(),
+            Some("-1i128")
+        );
+        assert_eq!(compare("above", "not_zero").await?, None);
+        assert_eq!(compare("lower", "word").await?, None);
+        assert_eq!(compare("word", "lower").await?.as_deref(), Some("'`'"));
+        assert_eq!(compare("lower", "any").await?, None);
+        assert_eq!(compare("any", "lower").await?.as_deref(), Some("'`'"));
+        let samples = ["'m'", "'M'", "109u8"].map(str::to_owned);
+        let fits: Vec<bool> = analyzer
+            .evaluate_samples("lower", &samples)
+            .into_iter()
+            .map(|(_, ok)| ok)
+            .collect();
+        assert_eq!(fits, [true, false, true]);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1619,7 +1804,7 @@ func:main = int32() {
         let r_non = rep.rules.iter().find(|r| r.rule_name == "r_non");
         assert_eq!(r_non.map(|r| r.interval_summary.as_str()), Some("[-2, 2]"));
         let r_eq0 = rep.rules.iter().find(|r| r.rule_name == "r_eq0");
-        assert_eq!(r_eq0.map(|r| r.includes_vacant_zero), Some(true));
+        assert_eq!(r_eq0.and_then(|r| r.includes_vacant_zero), Some(true));
 
         // Subsumption catches `$ != 5u16` and formats with actual `u16` suffix.
         let cex = analyzer

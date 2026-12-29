@@ -1,73 +1,208 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
-mod index;
-pub mod quickfixes;
-pub mod symbols;
+mod names;
+mod quickfixes;
 pub mod workspace;
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CompletionItem, CompletionItemKind,
-    CompletionOptions, FoldingRangeProviderCapability, InitializeParams, OneOf, Position, Range,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CompletionOptions,
+    FoldingRangeProviderCapability, InitializeParams, OneOf, Position, Range, RenameOptions,
     SemanticTokenModifier, SemanticTokenType, SemanticTokensFullOptions, SemanticTokensLegend,
     SemanticTokensOptions, SemanticTokensServerCapabilities, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
+    SignatureHelpOptions, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
+    WorkDoneProgressOptions, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
 };
 use nitpick_borrow::BorrowAnalyzer;
 use nitpick_docs_index::{OfflineDocsIndex, TokenCard};
 use nitpick_failsafe::FailsafeGraphAnalyzer;
 use nitpick_fmt::NitpickFormatter;
-use nitpick_hir::{build_item_tree, WorkspaceManifestService};
+use nitpick_hir::{too_wide, WorkspaceManifestService};
 use nitpick_limits::LimitRuleAnalyzer;
+use nitpick_names::{normalise, OpenFiles, Store};
 use nitpick_pkg::PackageResolverService;
 use nitpick_proto::constants::{
     LSP_BORROW_RANGES, LSP_DOC_AT_NODE, LSP_DUAL_OPT_DIFF, LSP_EVALUATE_RULE, LSP_FAILSAFE_PATHS,
     LSP_LIMIT_INFERENCE, LSP_NIKOS_REPORT, LSP_PACKAGE_GRAPH, LSP_PROOF_STATUS,
     LSP_SYNC_FAILSAFE_ARMS, LSP_VERIFY_ACTION,
 };
-use nitpick_proto::domain::{
-    FormatConfig, LayeredIdeConfig, LineColRange, NpkcAnalysisBundle, SystemFailsafeError,
-};
+use nitpick_proto::domain::{FormatConfig, LayeredIdeConfig, LineColRange};
 use nitpick_proto::ports::{
     BorrowModelPort, FailsafeGraphPort, FormatterPort, LimitRulePort, PackageResolverPort,
     SyntaxEnginePort, WorkspaceManifestPort,
 };
 use nitpick_syntax::{
-    declared_func_name, lex, parse_syntax_tree, LineIndex, SyntaxEngine, SyntaxKind, KEYWORDS,
+    lex, parse_syntax_tree, token_under_pointer, LineIndex, SyntaxEngine, SyntaxKind,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::index::{Symbol, WorkspaceIndex};
-use crate::symbols::{declarations, resolve, Declaration};
-use crate::workspace::{file_uri_to_path, path_to_file_uri, ClientSink, SharedWorkspace};
+use crate::workspace::{file_uri_to_path, ClientSink, SharedWorkspace};
 
 #[derive(Debug, Default)]
 pub struct LspState {
-    pub buffers: BTreeMap<String, String>,
+    /// The text of the open documents. One that is no file on disk goes by
+    /// its URI, which no import leads to.
+    open: OpenFiles,
+    /// The client's own spelling of each open document's URI.
+    uris: BTreeMap<PathBuf, String>,
     docs: OnceLock<Option<OfflineDocsIndex>>,
-    /// The folder the client opened, when it named one that exists.
-    root: Option<PathBuf>,
+    /// The folders the client has open, without those too wide to look
+    /// through.
+    folders: Vec<PathBuf>,
+    /// What is known of the files on disk.
+    store: Arc<Store>,
+    client: ClientFeatures,
     workspace: SharedWorkspace,
-    index: RefCell<WorkspaceIndex>,
 }
 
-const SEMANTIC_TOKEN_TYPES: &[&str] = &[
-    "keyword", "operator", "number", "string", "variable", "invalid",
-];
+/// What the client said it can take.
+#[derive(Debug, Default, Clone, Copy)]
+struct ClientFeatures {
+    /// A parameter of a signature may be given as a stretch of its label.
+    label_offsets: bool,
+    /// An edit may say which version of a document it is for.
+    versioned_edits: bool,
+}
 
-const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
-    "nitpick.wildMemory",
-    "nitpick.fixedBinding",
-    "nitpick.limitGuarded",
-    "nitpick.neverFails",
-    "nitpick.trappingSite",
-];
+/// The path a document goes by here.
+fn document_path(uri: &str) -> PathBuf {
+    file_uri_to_path(uri).map_or_else(|| PathBuf::from(uri), |path| normalise(&path))
+}
+
+/// The folder of the project a file on disk is part of: the nearest one with
+/// a `nitpick.toml`, which is also where the compiler names files from, or
+/// else the file's own.
+fn project_folder(path: &Path) -> Option<PathBuf> {
+    if !(path.is_absolute() && path.is_file()) {
+        return None;
+    }
+    let own = path.parent()?;
+    let of_package = own.ancestors().find(|f| f.join("nitpick.toml").is_file());
+    Some(of_package.unwrap_or(own).to_path_buf())
+}
+
+/// Whether the files below a folder can be looked through.
+fn is_project(folder: &Path) -> bool {
+    folder.canonicalize().is_ok_and(|f| too_wide(&f).is_none())
+}
+
+impl LspState {
+    pub fn open_document(&mut self, uri: &str, text: &str) {
+        let path = document_path(uri);
+        self.uris.insert(path.clone(), uri.to_owned());
+        self.open.set(path, text);
+    }
+
+    fn close_document(&mut self, uri: &str) {
+        let path = document_path(uri);
+        self.uris.remove(&path);
+        self.open.close(&path);
+        // It may have been saved a moment ago.
+        self.store.forget(&path);
+    }
+
+    /// Edits of several files, each with its URI, as the client takes them. One
+    /// that compares versions does not make them in a text that was typed in
+    /// since it asked.
+    fn workspace_edit(&self, changes: impl IntoIterator<Item = (String, Value)>) -> Value {
+        if !self.client.versioned_edits {
+            return json!({ "changes": serde_json::Map::from_iter(changes) });
+        }
+        let of_a_file = |(uri, edits): (String, Value)| {
+            let version = self.workspace.version_of(&uri);
+            json!({ "textDocument": { "uri": uri, "version": version }, "edits": edits })
+        };
+        let files: Vec<Value> = changes.into_iter().map(of_a_file).collect();
+        json!({ "documentChanges": files })
+    }
+
+    /// The text of an open document, or nothing for any other.
+    fn text(&self, uri: &str) -> &str {
+        self.open.text(&document_path(uri)).unwrap_or_default()
+    }
+
+    /// The innermost open folder that holds a file, or else the folder of the
+    /// file's own project. It is what the file is compiled in and where its
+    /// settings come from.
+    fn root_of(&self, path: &Path) -> Option<PathBuf> {
+        self.folders
+            .iter()
+            .filter(|f| path.starts_with(f))
+            .max_by_key(|f| f.components().count())
+            .cloned()
+            .or_else(|| project_folder(path))
+    }
+
+    /// The other open programs that import a file and in which the compiler
+    /// found something: saving the file may have solved it.
+    fn troubled_by(&self, uri: &str) -> Vec<String> {
+        let path = document_path(uri);
+        let mut programs = self.workspace.with_problems();
+        programs.retain(|program| {
+            let program = document_path(program);
+            program != path && self.editor(&[]).imports(&program, &path)
+        });
+        programs
+    }
+
+    /// The folders whose files belong together with the one at `path`: those
+    /// that are open, and its own project when it is in none of them.
+    fn folders_around(&self, path: &Path) -> Vec<PathBuf> {
+        let mut folders = self.folders.clone();
+        if !folders.iter().any(|f| path.starts_with(f)) {
+            folders.extend(project_folder(path).filter(|f| is_project(f)));
+        }
+        folders
+    }
+
+    /// The open folders, and the projects of the open files outside them.
+    fn all_folders(&self) -> Vec<PathBuf> {
+        let mut folders = self.folders.clone();
+        for path in self.open.paths() {
+            for folder in self.folders_around(path) {
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
+            }
+        }
+        folders
+    }
+
+    /// Takes a folder the client has opened. The user is told when it is too
+    /// wide to look through.
+    fn open_folder(&mut self, folder: PathBuf, client: &ClientSink) -> Result<(), String> {
+        let folder = normalise(&folder);
+        if !folder.is_absolute() || !folder.is_dir() || self.folders.contains(&folder) {
+            return Ok(());
+        }
+        let real = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let Some(why) = too_wide(&real) else {
+            self.folders.push(folder);
+            return Ok(());
+        };
+        client.show_message(&format!(
+            "Nitpick does not look through {}, because it {why}. Names are found in the open \
+             files and what they import. Open a project folder to find them everywhere.",
+            folder.display()
+        ))
+    }
+
+    /// Reads what the files of the open folders declare, on a thread of its
+    /// own, so that the first question about them need not wait for it.
+    fn read_ahead(&self) {
+        let (store, folders) = (Arc::clone(&self.store), self.folders.clone());
+        // Without the thread the first question reads them.
+        let _ = std::thread::Builder::new()
+            .name("read-names".to_owned())
+            .spawn(move || store.read_symbols(&store.list(&folders).files));
+    }
+}
 
 fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
@@ -81,16 +216,28 @@ fn server_capabilities() -> ServerCapabilities {
         )),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: WorkDoneProgressOptions::default(),
+        })),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_owned(), ",".to_owned()]),
+            ..SignatureHelpOptions::default()
+        }),
         workspace_symbol_provider: Some(OneOf::Left(true)),
+        workspace: Some(WorkspaceServerCapabilities {
+            workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(OneOf::Left(true)),
+            }),
+            file_operations: None,
+        }),
         hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions {
             resolve_provider: Some(false),
-            trigger_characters: Some(vec![
-                ":".to_owned(),
-                ".".to_owned(),
-                "$".to_owned(),
-                "_".to_owned(),
-            ]),
+            // `value.`, `#macro`, and `use "./folder/`.
+            trigger_characters: Some([".", "#", "\"", "/"].map(str::to_owned).to_vec()),
             ..CompletionOptions::default()
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
@@ -99,11 +246,11 @@ fn server_capabilities() -> ServerCapabilities {
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
             SemanticTokensOptions {
                 legend: SemanticTokensLegend {
-                    token_types: SEMANTIC_TOKEN_TYPES
+                    token_types: names::TOKEN_TYPES
                         .iter()
                         .map(|t| SemanticTokenType::new(t))
                         .collect(),
-                    token_modifiers: SEMANTIC_TOKEN_MODIFIERS
+                    token_modifiers: names::TOKEN_MODIFIERS
                         .iter()
                         .map(|m| SemanticTokenModifier::new(m))
                         .collect(),
@@ -119,17 +266,6 @@ fn server_capabilities() -> ServerCapabilities {
     }
 }
 
-fn empty_bundle() -> NpkcAnalysisBundle {
-    NpkcAnalysisBundle {
-        clean_exit: true,
-        diagnostics: Vec::new(),
-        reach_arms: Vec::new(),
-        raw_escape_refs: String::new(),
-        smt_rows: Vec::new(),
-        emitted_ll_path: None,
-    }
-}
-
 fn position_at(text: &str, offset: usize) -> Position {
     position_in(&LineIndex::new(text), offset)
 }
@@ -139,52 +275,18 @@ fn position_in(lines: &LineIndex<'_>, offset: usize) -> Position {
     Position { line, character }
 }
 
-/// Byte offset of an LSP position (UTF-16 columns) in `text`.
-fn offset_at(text: &str, params: &Value) -> usize {
-    let line = params
-        .pointer("/position/line")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let col = params
-        .pointer("/position/character")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let mut start = 0;
-    for (n, l) in text.split_inclusive('\n').enumerate() {
-        if n == line {
-            let mut width = 0;
-            let within = l
-                .trim_end_matches(['\n', '\r'])
-                .char_indices()
-                .find_map(|(i, ch)| {
-                    let at = width >= col;
-                    width += ch.len_utf16();
-                    at.then_some(i)
-                })
-                .unwrap_or(l.trim_end_matches(['\n', '\r']).len());
-            return start + within;
-        }
-        start += l.len();
+/// The byte that an LSP position (UTF-16 columns) means in `text`, or `None`
+/// for a line past the last one.
+fn offset_in(text: &str, params: &Value) -> Option<usize> {
+    let number = |at| {
+        let number = params.pointer(at).and_then(Value::as_u64).unwrap_or(0);
+        u32::try_from(number).unwrap_or(u32::MAX)
+    };
+    let line = number("/position/line");
+    if usize::try_from(line).map_or(true, |line| line >= text.split('\n').count()) {
+        return None;
     }
-    text.len()
-}
-
-/// The function whose declaration contains the request's position, if the
-/// request carries one and it falls inside a function.
-fn enclosing_fn_name(text: &str, params: &Value) -> Option<String> {
-    params.pointer("/position/line")?;
-    let offset = offset_at(text, params);
-    let root = parse_syntax_tree(text);
-    for node in root.children() {
-        if node.kind() != SyntaxKind::FuncDecl {
-            continue;
-        }
-        let range = node.text_range();
-        if usize::from(range.start()) <= offset && offset <= usize::from(range.end()) {
-            return declared_func_name(&node.text().to_string());
-        }
-    }
-    None
+    Some(LineIndex::new(text).offset_utf16(line, number("/position/character")))
 }
 
 fn uri_of(params: &Value) -> &str {
@@ -192,196 +294,6 @@ fn uri_of(params: &Value) -> &str {
         .pointer("/textDocument/uri")
         .and_then(Value::as_str)
         .unwrap_or("")
-}
-
-fn open_uris(state: &LspState) -> BTreeSet<String> {
-    state
-        .buffers
-        .keys()
-        .filter_map(|u| file_uri_to_path(u))
-        .map(|p| path_to_file_uri(&p))
-        .collect()
-}
-
-/// Where the name under the cursor is declared: in this document first, then
-/// as an item in another open document, then as an item in a workspace file.
-/// Whether the word at the position is in a comment or in the text of a
-/// string, where a word is prose and names nothing.
-///
-/// The word is judged by where it starts, so the end of a line comment is
-/// still the comment and the place just after a name is still the name.
-/// Code inside a template literal's `&{ ... }` is code.
-fn in_prose(text: &str, params: &Value) -> bool {
-    let word = word_range_at(text, params);
-    nitpick_syntax::token_holding(text, word.start).is_some_and(|t| {
-        matches!(
-            t.kind,
-            SyntaxKind::LineComment | SyntaxKind::BlockComment | SyntaxKind::CharLit
-        ) || t.kind.is_string_literal()
-    })
-}
-
-fn definitions(state: &LspState, params: &Value) -> Vec<Symbol> {
-    let uri = uri_of(params);
-    let Some(text) = state.buffers.get(uri) else {
-        return Vec::new();
-    };
-    if in_prose(text, params) {
-        return Vec::new();
-    }
-    let word = word_at(text, params);
-    if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return Vec::new();
-    }
-    let symbol = |uri: &str, source: &str, d: &Declaration| Symbol {
-        uri: uri.into(),
-        kind: d.kind,
-        range: d.range,
-        signature: declaration_line(source, d).into(),
-    };
-    let decls = declarations(text);
-    let local: Vec<_> = resolve(&decls, word, offset_at(text, params))
-        .into_iter()
-        .map(|d| symbol(uri, text, d))
-        .collect();
-    if !local.is_empty() {
-        return local;
-    }
-    let mut open = Vec::new();
-    for (u, source) in &state.buffers {
-        if u != uri && source.contains(word) {
-            for d in declarations(source)
-                .into_iter()
-                .filter(|d| d.kind.is_item() && d.name == word)
-            {
-                open.push(symbol(u, source, &d));
-            }
-        }
-    }
-    if !open.is_empty() {
-        return open;
-    }
-    let Some(root) = &state.root else {
-        return Vec::new();
-    };
-    let mut index = state.index.borrow_mut();
-    index.refresh(root);
-    let open_uris = open_uris(state);
-    index
-        .by_name
-        .get(word)
-        .into_iter()
-        .flatten()
-        .filter(|item| !open_uris.contains(item.uri.as_ref()))
-        .cloned()
-        .collect()
-}
-
-/// Search top-level names across the workspace, preferring current drafts.
-/// LSP clients can refine a broad query as they type.
-fn workspace_symbols(state: &LspState, query: &str) -> Vec<Value> {
-    const MAX_RESULTS: usize = 250;
-    let query = query.to_ascii_lowercase();
-    let matches = |name: &str| name.to_ascii_lowercase().contains(&query);
-    let symbol = |name: &str, kind: symbols::DeclKind, uri: &str, range: Range| json!({"name": name, "kind": kind.symbol_kind(), "location": {"uri": uri, "range": range}});
-    let mut results = Vec::new();
-    for (uri, source) in &state.buffers {
-        for d in declarations(source)
-            .into_iter()
-            .filter(|d| d.kind.is_item() && matches(&d.name))
-        {
-            results.push(symbol(&d.name, d.kind, uri, d.range));
-            if results.len() == MAX_RESULTS {
-                return results;
-            }
-        }
-    }
-    if let Some(root) = &state.root {
-        let mut index = state.index.borrow_mut();
-        index.refresh(root);
-        let open_uris = open_uris(state);
-        for (name, hits) in &index.by_name {
-            if !matches(name) {
-                continue;
-            }
-            for hit in hits
-                .iter()
-                .filter(|hit| !open_uris.contains(hit.uri.as_ref()))
-            {
-                results.push(symbol(name, hit.kind, &hit.uri, hit.range));
-                if results.len() == MAX_RESULTS {
-                    return results;
-                }
-            }
-        }
-    }
-    results
-}
-
-/// Visits the workspace's `.npk` files, skipping build and tool folders, until
-/// `budget` entries have been seen. Iterative, depth-capped, and symlinks are
-/// never followed: a cyclic link inside the workspace used to recurse until
-/// the single-threaded server died, and the old budget only counted files.
-fn scan_workspace(dir: &Path, budget: &mut usize, visit: &mut dyn FnMut(&Path)) {
-    const MAX_DEPTH: usize = 24;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<(PathBuf, std::fs::FileType)> = entries
-            .take(*budget)
-            .filter_map(|e| {
-                let e = e.ok()?;
-                Some((e.path(), e.file_type().ok()?))
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        // Push subdirectories in reverse so files are visited in sorted order.
-        let mut subdirs = Vec::new();
-        for (path, kind) in entries {
-            if *budget == 0 {
-                return;
-            }
-            *budget -= 1;
-            if kind.is_symlink() {
-                continue;
-            }
-            if kind.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                // Hidden folders (`.git`, `.nitpick`, `.venv`, `.cache`) hold
-                // no project source, and they sort first: walked, a large one
-                // used up the budget before any project folder was reached.
-                if depth < MAX_DEPTH
-                    && !name.starts_with('.')
-                    && !matches!(name, "target" | "build" | "node_modules")
-                {
-                    subdirs.push((path, depth + 1));
-                }
-            } else if kind.is_file() && path.extension().and_then(|e| e.to_str()) == Some("npk") {
-                visit(&path);
-            }
-        }
-        stack.extend(subdirs.into_iter().rev());
-    }
-}
-
-/// The line a declaration sits on, for showing as its signature.
-fn declaration_line(text: &str, decl: &Declaration) -> String {
-    let start = text[..decl.start].rfind('\n').map_or(0, |p| p + 1);
-    let end = text[decl.start..]
-        .find('\n')
-        .map_or(text.len(), |p| decl.start + p);
-    short_signature(&text[start..end])
-}
-
-fn short_signature(text: &str) -> String {
-    let line = text.trim();
-    let mut short: String = line.chars().take(200).collect();
-    if short.len() < line.len() {
-        short.push('…');
-    }
-    short
 }
 
 /// Reload both layers on each open, save or format request so that profile
@@ -392,9 +304,9 @@ fn workspace_config(root: &Path) -> Result<LayeredIdeConfig, String> {
         .map_err(|e| e.to_string())
 }
 
-fn format_config(state: &LspState) -> Result<FormatConfig, String> {
-    match &state.root {
-        Some(root) => workspace_config(root).map(|cfg| cfg.formatter),
+fn format_config(state: &LspState, uri: &str) -> Result<FormatConfig, String> {
+    match state.root_of(&document_path(uri)) {
+        Some(root) => workspace_config(&root).map(|cfg| cfg.formatter),
         None => Ok(FormatConfig {
             format_on_save: true,
             max_width: 100,
@@ -403,98 +315,36 @@ fn format_config(state: &LspState) -> Result<FormatConfig, String> {
     }
 }
 
-/// The bytes of the word at a position: the run of letters, digits and `_`
-/// that holds the position or ends at it. Empty when there is none.
-fn word_range_at(text: &str, params: &Value) -> std::ops::Range<usize> {
-    // A line past the end of the text holds no word. (`offset_at` gives the
-    // end of the text for it, which may be the end of the last word.)
-    let line = params
-        .pointer("/position/line")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if usize::try_from(line).map_or(true, |line| line >= text.split('\n').count()) {
-        return text.len()..text.len();
-    }
-    let offset = offset_at(text, params);
-    let bytes = text.as_bytes();
-    let in_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-    let start = offset
-        - bytes[..offset]
-            .iter()
-            .rev()
-            .take_while(|b| in_word(b))
-            .count();
-    let end = offset + bytes[offset..].iter().take_while(|b| in_word(b)).count();
-    start..end
-}
-
+/// The word at a position: the run of letters, digits and `_` that holds the
+/// position or ends at it. Empty when there is none.
 fn word_at<'a>(text: &'a str, params: &Value) -> &'a str {
-    &text[word_range_at(text, params)]
+    let Some(offset) = offset_in(text, params) else {
+        return "";
+    };
+    let bytes = text.as_bytes();
+    let in_word = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'_';
+    let start = offset - bytes[..offset].iter().rev().take_while(in_word).count();
+    let end = offset + bytes[offset..].iter().take_while(in_word).count();
+    &text[start..end]
 }
 
-/// The reference card for the word at a position, by full-text search: the
-/// answer to an explicit request for documentation, where the best match is
-/// wanted even when no section is about the word alone.
+/// The section of the reference for the operator or the word at a position,
+/// by full-text search: the answer to an explicit request for documentation,
+/// where the best match is wanted even when no section is about it alone.
 fn doc_at(state: &LspState, params: &Value) -> Option<nitpick_proto::domain::DocCard> {
-    let uri = params.pointer("/textDocument/uri")?.as_str()?;
-    let query = word_at(state.buffers.get(uri)?, params);
-    if query.is_empty() {
-        return None;
-    }
+    let text = state.text(uri_of(params));
     let index = state
         .docs
         .get_or_init(|| OfflineDocsIndex::from_bundled().ok())
         .as_ref()?;
+    let query = token_under_pointer(text, offset_in(text, params)?)
+        .map(|token| token.text)
+        .filter(|token| index.operator_card(token).is_some())
+        .unwrap_or_else(|| word_at(text, params));
+    if query.is_empty() {
+        return None;
+    }
     index.lookup(query).ok().flatten()
-}
-
-fn find_references(state: &LspState, params: &Value) -> Vec<Value> {
-    let uri = uri_of(params);
-    let Some(text) = state.buffers.get(uri) else {
-        return Vec::new();
-    };
-    let word = word_at(text, params);
-    if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return Vec::new();
-    }
-    let collect_in = |doc_uri: &str, src: &str, out: &mut Vec<Value>| {
-        if !src.contains(word) {
-            return;
-        }
-        let lines = LineIndex::new(src);
-        let (tokens, _) = lex(src);
-        for tok in tokens {
-            if matches!(tok.kind, SyntaxKind::Ident | SyntaxKind::Keyword) && tok.text == word {
-                let range = Range::new(
-                    position_in(&lines, tok.start as usize),
-                    position_in(&lines, tok.end as usize),
-                );
-                out.push(json!({ "uri": doc_uri, "range": range }));
-            }
-        }
-    };
-    let mut locations = Vec::new();
-    let mut visited_uris = BTreeSet::new();
-    for (open_uri, src) in &state.buffers {
-        visited_uris.insert(open_uri.clone());
-        if let Some(p) = file_uri_to_path(open_uri) {
-            visited_uris.insert(path_to_file_uri(&p));
-        }
-        collect_in(open_uri, src, &mut locations);
-    }
-    if let Some(root) = &state.root {
-        let mut budget = 5_000usize;
-        scan_workspace(root, &mut budget, &mut |path| {
-            let doc_uri = path_to_file_uri(path);
-            if visited_uris.contains(&doc_uri) {
-                return;
-            }
-            if let Ok(src) = std::fs::read_to_string(path) {
-                collect_in(&doc_uri, &src, &mut locations);
-            }
-        });
-    }
-    locations
 }
 
 fn folding_ranges(text: &str) -> Vec<Value> {
@@ -541,41 +391,6 @@ fn folding_ranges(text: &str) -> Vec<Value> {
     ranges
 }
 
-fn encode_semantic_tokens(rows: &[nitpick_proto::domain::SemanticTokenRow]) -> Vec<u32> {
-    let mut data = Vec::with_capacity(rows.len() * 5);
-    let mut prev_line = 0u32;
-    let mut prev_col = 0u32;
-    for row in rows {
-        let Some(type_idx) = SEMANTIC_TOKEN_TYPES
-            .iter()
-            .position(|&t| t == row.token_type)
-            .and_then(|i| u32::try_from(i).ok())
-        else {
-            continue;
-        };
-        let mut mod_bits = 0u32;
-        for m in &row.modifiers {
-            if let Some(bit) = SEMANTIC_TOKEN_MODIFIERS.iter().position(|&k| k == m) {
-                mod_bits |= 1u32 << bit;
-            }
-        }
-        let delta_line = row.line.saturating_sub(prev_line);
-        let delta_start = if delta_line == 0 {
-            row.start_col.saturating_sub(prev_col)
-        } else {
-            row.start_col
-        };
-        data.push(delta_line);
-        data.push(delta_start);
-        data.push(row.length);
-        data.push(type_idx);
-        data.push(mod_bits);
-        prev_line = row.line;
-        prev_col = row.start_col;
-    }
-    data
-}
-
 fn to_lsp_text_edit(edit: nitpick_proto::domain::TextEditHunk) -> TextEdit {
     let r = edit.range;
     TextEdit {
@@ -594,19 +409,18 @@ fn to_lsp_text_edit(edit: nitpick_proto::domain::TextEditHunk) -> TextEdit {
 ///
 /// - An operator shows its row of the Operator Reference, and an integer
 ///   literal its value in every base.
-/// - A name the workspace declares shows its declaration.
-/// - A keyword, or a word the reference has a section about, shows the start
-///   of that section.
+/// - A name shows its declaration, where that is, and the comment above it.
+/// - A keyword shows what it does, and the section to read on in.
 /// - A comment, a string and a name nobody declared show nothing.
 fn hover(state: &LspState, params: &Value) -> Value {
-    let Some(text) = state.buffers.get(uri_of(params)) else {
+    let text = state.text(uri_of(params));
+    let Some(offset) = offset_in(text, params) else {
         return Value::Null;
     };
     let docs = state
         .docs
         .get_or_init(|| OfflineDocsIndex::from_bundled().ok())
         .as_ref();
-    let offset = offset_at(text, params);
     let token = docs.map_or(
         TokenCard::Word {
             start: offset,
@@ -620,206 +434,67 @@ fn hover(state: &LspState, params: &Value) -> Value {
             markdown,
             start,
             end,
-        } => {
-            let lines = LineIndex::new(text);
-            json!({
-                "contents": {"kind": "markdown", "value": markdown},
-                "range": Range::new(position_in(&lines, start), position_in(&lines, end)),
-            })
-        }
-        TokenCard::Word { .. } => {
-            if let Some(decl) = definitions(state, params).into_iter().next() {
-                return json!({"contents": {
-                    "kind": "markdown",
-                    "value": format!("```nitpick\n{}\n```", decl.signature),
-                }});
+            ..
+        } => shown(text, &markdown, start, end),
+        TokenCard::Word { start, end } => {
+            let card = text
+                .get(start..end)
+                .and_then(|word| docs?.keyword_card(word))
+                .map(|card| card.markdown.as_str());
+            match (names::describe(state, params), card) {
+                (Some(name), _) => {
+                    let markdown = name.markdown(card.filter(|_| name.entry));
+                    shown(text, &markdown, name.span.start, name.span.end)
+                }
+                (None, Some(card)) => shown(text, card, start, end),
+                (None, None) => Value::Null,
             }
-            let word = word_at(text, params);
-            docs.and_then(|index| index.word_card(word).ok().flatten())
-                .map_or(Value::Null, |card| {
-                    json!({"contents": {
-                        "kind": "markdown",
-                        "value": nitpick_docs_index::closed_fences(&card.markdown_excerpt),
-                    }})
-                })
         }
     }
+}
+
+/// A hover over the bytes from `start` to `end`.
+fn shown(text: &str, markdown: &str, start: usize, end: usize) -> Value {
+    let lines = LineIndex::new(text);
+    json!({
+        "contents": {"kind": "markdown", "value": markdown},
+        "range": Range::new(position_in(&lines, start), position_in(&lines, end)),
+    })
 }
 
 pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
     let syntax = SyntaxEngine::new();
     let fmt = NitpickFormatter::new();
     let result: Result<Value, (i32, String)> = match req.method.as_str() {
-        "textDocument/completion" => {
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            let mut items: Vec<Value> = KEYWORDS
-                .iter()
-                .map(|kw| {
-                    seen.insert((*kw).to_owned());
-                    serde_json::to_value(CompletionItem {
-                        label: (*kw).to_owned(),
-                        kind: Some(CompletionItemKind::KEYWORD),
-                        ..CompletionItem::default()
-                    })
-                    .unwrap_or_default()
-                })
-                .collect();
-            for err in SystemFailsafeError::ALL {
-                let label = format!("{err:?}");
-                if seen.insert(label.clone()) {
-                    items.push(json!({
-                        "label": label,
-                        "kind": CompletionItemKind::ENUM_MEMBER,
-                        "detail": if err.is_unconditional_floor() {
-                            "System failsafe error (unconditional floor)"
-                        } else {
-                            "System failsafe error (conditional)"
-                        },
-                    }));
-                }
-            }
-            let current_uri = uri_of(&req.params);
-            if let Some(text) = state.buffers.get(current_uri) {
-                for decl in declarations(text) {
-                    if seen.insert(decl.name.clone()) {
-                        items.push(json!({
-                            "label": decl.name,
-                            "kind": decl.kind.completion_kind(),
-                            "detail": declaration_line(text, &decl),
-                        }));
-                    }
-                }
-            }
-            // Also offer top-level items from other open buffers and the workspace index.
-            for (u, source) in &state.buffers {
-                if u == current_uri {
-                    continue;
-                }
-                for decl in declarations(source)
-                    .into_iter()
-                    .filter(|d| d.kind.is_item())
-                {
-                    if seen.insert(decl.name.clone()) {
-                        items.push(json!({
-                            "label": decl.name,
-                            "kind": decl.kind.completion_kind(),
-                            "detail": declaration_line(source, &decl),
-                        }));
-                    }
-                }
-            }
-            if let Some(root) = &state.root {
-                let mut index = state.index.borrow_mut();
-                index.refresh(root);
-                for (name, hits) in &index.by_name {
-                    if let Some(hit) = hits.first() {
-                        if seen.insert(name.clone()) {
-                            items.push(json!({
-                                "label": name,
-                                "kind": hit.kind.completion_kind(),
-                                "detail": hit.signature.as_ref(),
-                            }));
-                        }
-                    }
-                }
-            }
-            Ok(Value::Array(items))
-        }
+        "textDocument/completion" => Ok(names::completion(state, &req.params)),
+        "textDocument/signatureHelp" => Ok(names::signature_help(state, &req.params)),
         "textDocument/hover" => Ok(hover(state, &req.params)),
-        "textDocument/definition" => {
-            let locations: Vec<Value> = definitions(state, &req.params)
-                .into_iter()
-                .map(|d| json!({ "uri": d.uri.as_ref(), "range": d.range }))
-                .collect();
-            Ok(Value::Array(locations))
-        }
-        "textDocument/references" => Ok(Value::Array(find_references(state, &req.params))),
+        "textDocument/definition" => Ok(names::definition(state, &req.params).into()),
+        "textDocument/references" => Ok(names::references(state, &req.params).into()),
+        "textDocument/documentHighlight" => Ok(names::highlight(state, &req.params).into()),
+        "textDocument/prepareRename" => names::prepare_rename(state, &req.params),
+        "textDocument/rename" => names::rename(state, &req.params),
         "textDocument/foldingRange" => {
             let uri = uri_of(&req.params);
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let text = state.text(uri);
             Ok(Value::Array(folding_ranges(text)))
         }
         "textDocument/semanticTokens/full" => {
+            Ok(json!({ "data": names::semantic_tokens(state, &req.params) }))
+        }
+        "workspace/symbol" => {
+            let query = req.params["query"].as_str().unwrap_or_default();
+            Ok(names::workspace_symbols(state, query).into())
+        }
+        "textDocument/documentSymbol" => Ok(names::document_symbols(state, &req.params).into()),
+        // Without a range, all of the text. The edits are the spaces that
+        // change and nothing else, so an editor's marks and cursor stay with
+        // the code they are on.
+        "textDocument/formatting" | "textDocument/rangeFormatting" => {
             let uri = uri_of(&req.params);
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let text = state.text(uri);
             let cst = syntax.parse_cst(text);
-            let rows = syntax.semantic_tokens(&cst);
-            Ok(json!({ "data": encode_semantic_tokens(&rows) }))
-        }
-        "workspace/symbol" => Ok(Value::Array(workspace_symbols(
-            state,
-            req.params["query"].as_str().unwrap_or_default(),
-        ))),
-        "textDocument/documentSymbol" => {
-            let uri = req
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            let tree = build_item_tree(text);
-            let lines = LineIndex::new(text);
-            let syms: Vec<Value> = tree
-                .items
-                .iter()
-                .map(|i| {
-                    use nitpick_hir::ItemKind;
-                    let range = Range::new(position_in(&lines, i.start_byte as usize), position_in(&lines, i.end_byte as usize));
-                    // Where the name is written, so that choosing the entry
-                    // puts the cursor on the name and not on a comment above it.
-                    let selection = if i.name_start_byte < i.name_end_byte {
-                        Range::new(position_in(&lines, i.name_start_byte as usize), position_in(&lines, i.name_end_byte as usize))
-                    } else {
-                        range
-                    };
-                    let kind = match i.kind {
-                        ItemKind::Func | ItemKind::Extern => 12,
-                        ItemKind::Struct => 23,
-                        ItemKind::Enum => 10,
-                        ItemKind::Trait => 11,
-                        ItemKind::Impl => 5,
-                        ItemKind::Error | ItemKind::Rules | ItemKind::Unit | ItemKind::Macro => 14,
-                    };
-                    json!({ "name": i.name, "kind": kind, "detail": format!("{:?}", i.kind), "range": range, "selectionRange": selection })
-                })
-                .collect();
-            Ok(Value::Array(syms))
-        }
-        "textDocument/formatting" => {
-            let uri = req
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            let cst = syntax.parse_cst(text);
-            let cfg = match format_config(state) {
-                Ok(cfg) => cfg,
-                Err(e) => return Response::new_err(req.id.clone(), -32000, e),
-            };
-            match fmt.format_file(&cst, &cfg) {
-                Ok(out) if out.changed => {
-                    let edit = TextEdit {
-                        range: Range {
-                            start: Position {
-                                line: 0,
-                                character: 0,
-                            },
-                            end: position_at(text, text.len()),
-                        },
-                        new_text: out.formatted_text,
-                    };
-                    Ok(serde_json::to_value(vec![edit]).unwrap_or_default())
-                }
-                Ok(_) => Ok(json!([])),
-                Err(e) => Err((-32000, e.to_string())),
-            }
-        }
-        "textDocument/rangeFormatting" => {
-            let uri = uri_of(&req.params);
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            let cst = syntax.parse_cst(text);
-            let cfg = match format_config(state) {
+            let cfg = match format_config(state, uri) {
                 Ok(cfg) => cfg,
                 Err(e) => return Response::new_err(req.id.clone(), -32000, e),
             };
@@ -844,32 +519,32 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             }
         }
         "textDocument/codeAction" => {
-            let uri = req
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            let fixes = quickfixes::collect_quickfixes(text);
+            let uri = uri_of(&req.params);
+            let text = state.text(uri);
+            let fixes = quickfixes::collect_quickfixes(state, uri);
             let selection = req
                 .params
                 .get("range")
                 .and_then(|v| serde_json::from_value::<Range>(v.clone()).ok());
+            let edit_of = |edits: Vec<TextEdit>| {
+                let edit = state.workspace_edit([(uri.to_owned(), json!(edits))]);
+                serde_json::from_value(edit).ok()
+            };
             let mut actions: Vec<CodeActionOrCommand> = fixes
                 .into_iter()
                 .filter_map(|f| {
                     let edits: Vec<_> = f.edits.into_iter().map(to_lsp_text_edit).collect();
-                    if selection.is_some_and(|sel| {
-                        !edits
-                            .iter()
-                            .any(|e| e.range.start <= sel.end && e.range.end >= sel.start)
-                    }) {
+                    // A fix may change something in front of an expression and
+                    // something behind it, and is about all of it.
+                    let start = edits.iter().map(|e| e.range.start).min()?;
+                    let end = edits.iter().map(|e| e.range.end).max()?;
+                    if selection.is_some_and(|sel| start > sel.end || end < sel.start) {
                         return None;
                     }
                     Some(CodeActionOrCommand::CodeAction(CodeAction {
                         title: f.title,
                         kind: Some(CodeActionKind::QUICKFIX),
-                        edit: Some(serde_json::from_value(json!({"changes":{(uri): edits}})).ok()?),
+                        edit: Some(edit_of(edits)?),
                         ..CodeAction::default()
                     }))
                 })
@@ -882,9 +557,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                             let edits: Vec<TextEdit> =
                                 hunks.into_iter().map(to_lsp_text_edit).collect();
                             if !edits.is_empty() {
-                                if let Ok(edit) =
-                                    serde_json::from_value(json!({"changes":{(uri): edits}}))
-                                {
+                                if let Some(edit) = edit_of(edits) {
                                     actions.push(CodeActionOrCommand::CodeAction(CodeAction {
                                         title: format!(
                                             "Add {} missing failsafe arm(s)",
@@ -903,12 +576,8 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             Ok(serde_json::to_value(actions).unwrap_or_default())
         }
         LSP_FAILSAFE_PATHS => {
-            let uri = req
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let uri = uri_of(&req.params);
+            let text = state.text(uri);
             let error_filter = req.params.get("errorFilter").and_then(Value::as_str);
             match state.workspace.bundle_for(uri) {
                 Some(bundle) => {
@@ -927,7 +596,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
         }
         LSP_SYNC_FAILSAFE_ARMS => {
             let uri = uri_of(&req.params);
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let text = state.text(uri);
             let default_code = req
                 .params
                 .get("defaultExitCode")
@@ -962,43 +631,34 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             }
         }
         LSP_BORROW_RANGES => {
-            let uri = req
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
-            let range_pos = req
-                .params
-                .pointer("/fnRange/start")
-                .map(|start| json!({ "position": start }));
+            let uri = uri_of(&req.params);
+            let text = state.text(uri);
             let analyzer = BorrowAnalyzer::with_source(text);
-            let functions = analyzer.function_names();
-            let fn_name = req
-                .params
-                .get("fnName")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| enclosing_fn_name(text, &req.params))
-                .or_else(|| range_pos.as_ref().and_then(|p| enclosing_fn_name(text, p)))
-                .or_else(|| functions.iter().find(|n| n.as_str() == "main").cloned())
-                .or_else(|| functions.first().cloned())
-                .unwrap_or_else(|| "main".to_owned());
-            match analyzer.compute_borrow_swimlanes(&empty_bundle(), uri, &fn_name) {
+            let line = ["/position/line", "/fnRange/start/line"]
+                .iter()
+                .find_map(|at| req.params.pointer(at)?.as_u64())
+                .and_then(|line| u32::try_from(line).ok()?.checked_add(1));
+            let asked = req.params.get("fnName").and_then(Value::as_str);
+            let fn_name = analyzer.choose_function(asked, line);
+            // With results for this very text, the compiler's own reports.
+            let bundle = state.workspace.bundle_for(uri).unwrap_or_default();
+            let path = document_path(uri);
+            let rel = state
+                .root_of(&path)
+                .and_then(|root| workspace::rel_path(&root, &path))
+                .unwrap_or_else(|| uri.to_owned());
+            match analyzer.compute_borrow_swimlanes(&bundle, &rel, &fn_name) {
                 Ok(model) => Ok(serde_json::to_value(model).unwrap_or_default()),
                 Err(e) => Err((-32000, e.to_string())),
             }
         }
         LSP_LIMIT_INFERENCE => {
-            let uri = req
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let uri = uri_of(&req.params);
+            let text = state.text(uri);
             let rule_filter = req.params.get("ruleName").and_then(Value::as_str);
             let cst = syntax.parse_cst(text);
-            match LimitRuleAnalyzer::from_source(text).analyze_rules_sync(&cst, &empty_bundle()) {
+            match LimitRuleAnalyzer::from_source(text).analyze_rules_sync(&cst, &Default::default())
+            {
                 Ok(mut rep) => {
                     if let Some(name) = rule_filter {
                         rep.rules.retain(|r| r.rule_name == name);
@@ -1010,7 +670,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
         }
         LSP_EVALUATE_RULE => {
             let uri = uri_of(&req.params);
-            let text = state.buffers.get(uri).map(String::as_str).unwrap_or("");
+            let text = state.text(uri);
             let analyzer = LimitRuleAnalyzer::from_source(text);
             let rule_name = req.params.get("ruleName").and_then(Value::as_str);
             let samples: Vec<String> = req
@@ -1056,7 +716,9 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
             Ok(json!({ "samples": evaluated, "subsumption": subsumption }))
         }
         LSP_PACKAGE_GRAPH => {
-            let Some(root) = state.root.as_deref() else {
+            // The project of the document asked about, or the first open one.
+            let of_document = state.root_of(&document_path(uri_of(&req.params)));
+            let Some(root) = of_document.or_else(|| state.folders.first().cloned()) else {
                 return Response::new_err(
                     req.id.clone(),
                     -32000,
@@ -1076,7 +738,7 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
                 Err(e) => return Response::new_err(req.id.clone(), -32000, e.to_string()),
             };
             let manifest_svc = WorkspaceManifestService::new();
-            let pkg_svc = PackageResolverService::new(root);
+            let pkg_svc = PackageResolverService::new(&root);
             match rt.block_on(async {
                 let manifest = manifest_svc
                     .load_manifest(&manifest_path.display().to_string())
@@ -1110,25 +772,117 @@ pub fn handle_request_sync(state: &LspState, req: &Request) -> Response {
     }
 }
 
-pub fn run_connection(connection: Connection) -> Result<(), String> {
+/// Serves one client until it says to stop or goes away. Whoever holds the
+/// other end of `workspace` can stop its compilers too.
+pub fn run_connection(connection: Connection, workspace: SharedWorkspace) -> Result<(), String> {
+    let served = serve(&connection, workspace.clone());
+    workspace.close();
+    served
+}
+
+fn serve(connection: &Connection, workspace: SharedWorkspace) -> Result<(), String> {
     let caps_json = serde_json::to_value(server_capabilities()).map_err(|e| e.to_string())?;
     let init_params = connection
         .initialize(caps_json)
         .map_err(|e| e.to_string())?;
+    let sender = connection.sender.clone();
+    let client = ClientSink::new(move |message| sender.send(message).map_err(|e| e.to_string()));
+    let can = |what: &str| {
+        let said = init_params.pointer(what).and_then(Value::as_bool);
+        said.unwrap_or(false)
+    };
     let mut state = LspState {
-        root: workspace_root(&init_params),
+        client: ClientFeatures {
+            label_offsets: can(LABEL_OFFSETS),
+            versioned_edits: can(VERSIONED_EDITS),
+        },
+        workspace,
         ..LspState::default()
     };
-    // Compiler diagnostics need a folder to compile in and can be switched off
-    // by the client: `initializationOptions: { "compilerDiagnostics": false }`.
+    for folder in workspace_folders(&init_params) {
+        state.open_folder(folder, &client)?;
+    }
+    state.read_ahead();
+    // The client can switch compiler diagnostics off:
+    // `initializationOptions: { "compilerDiagnostics": false }`.
     let compile_on_save = init_params
         .pointer("/initializationOptions/compilerDiagnostics")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let _parsed: Result<InitializeParams, _> = serde_json::from_value(init_params);
-    let sender = connection.sender.clone();
-    let client = ClientSink::new(move |message| sender.send(message).map_err(|e| e.to_string()));
+    answer_all(
+        &Inbox::new(connection),
+        &mut state,
+        &client,
+        compile_on_save,
+    )
+}
 
+/// What the client sends, read ahead of the answers: by the time a request has
+/// its turn, the client may have taken it back, as editors do with every
+/// question about a text that has been typed on in.
+struct Inbox {
+    connection: Connection,
+    taken_back: Arc<Mutex<HashSet<RequestId>>>,
+}
+
+impl Inbox {
+    fn new(from: &Connection) -> Self {
+        let (queue, receiver) = crossbeam_channel::unbounded();
+        let taken_back = Arc::new(Mutex::new(HashSet::new()));
+        let (incoming, noted) = (from.receiver.clone(), Arc::clone(&taken_back));
+        std::thread::spawn(move || {
+            for message in incoming {
+                match message {
+                    Message::Notification(cancel) if cancel.method == "$/cancelRequest" => {
+                        if let Ok(id) = RequestId::deserialize(&cancel.params["id"]) {
+                            noted
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(id);
+                        }
+                    }
+                    message => {
+                        if queue.send(message).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            connection: Connection {
+                sender: from.sender.clone(),
+                receiver,
+            },
+            taken_back,
+        }
+    }
+
+    /// Whether the client no longer wants the answer to this request, whose
+    /// turn it is.
+    fn is_taken_back(&self, id: &RequestId) -> bool {
+        let mut taken_back = self
+            .taken_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = taken_back.remove(id);
+        // With no message waiting, the others are about requests that were
+        // answered before their cancellation came.
+        if self.connection.receiver.is_empty() {
+            taken_back.clear();
+        }
+        found
+    }
+}
+
+fn answer_all(
+    inbox: &Inbox,
+    state: &mut LspState,
+    client: &ClientSink,
+    compile_on_save: bool,
+) -> Result<(), String> {
+    let connection = &inbox.connection;
     for msg in &connection.receiver {
         match msg {
             Message::Request(req) => {
@@ -1138,11 +892,26 @@ pub fn run_connection(connection: Connection) -> Result<(), String> {
                 {
                     return Ok(());
                 }
-                let resp = handle_request_sync(&state, &req);
+                let resp = if inbox.is_taken_back(&req.id) {
+                    let code = ErrorCode::RequestCanceled as i32;
+                    Response::new_err(req.id, code, "the client took the request back".into())
+                } else {
+                    handle_request_sync(state, &req)
+                };
                 connection
                     .sender
                     .send(Message::Response(resp))
                     .map_err(|e| e.to_string())?;
+            }
+            Message::Notification(notif) if notif.method == FOLDERS_CHANGED => {
+                for removed in folder_list(&notif.params["event"]["removed"]) {
+                    let removed = normalise(&removed);
+                    state.folders.retain(|f| *f != removed);
+                }
+                for added in folder_list(&notif.params["event"]["added"]) {
+                    state.open_folder(added, client)?;
+                }
+                state.read_ahead();
             }
             Message::Notification(notif) => {
                 let uri = notif
@@ -1156,28 +925,31 @@ pub fn run_connection(connection: Connection) -> Result<(), String> {
                     method.as_str(),
                     "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose"
                 );
-                handle_notification(&mut state, notif);
+                handle_notification(state, notif);
                 let Some(uri) = uri else {
                     continue;
                 };
                 if changed {
-                    let text = state.buffers.get(&uri).map(String::as_str);
+                    let text = state.open.text(&document_path(&uri));
                     state
                         .workspace
-                        .document_changed(&client, &uri, text, version)?;
+                        .document_changed(client, &uri, text, version)?;
                 }
                 // The compiler reads the file as last opened or saved, with
                 // every other open document's unsaved text laid over the disk.
-                let compiles = matches!(
-                    method.as_str(),
-                    "textDocument/didOpen" | "textDocument/didSave"
-                );
-                if let Some(root) = state
-                    .root
-                    .as_deref()
-                    .filter(|_| compiles && compile_on_save)
-                {
-                    state.workspace.compile_in_background(&client, root, &uri);
+                let programs = match method.as_str() {
+                    _ if !compile_on_save => Vec::new(),
+                    "textDocument/didOpen" => vec![uri],
+                    "textDocument/didSave" => {
+                        let troubled = state.troubled_by(&uri);
+                        [vec![uri], troubled].concat()
+                    }
+                    _ => Vec::new(),
+                };
+                for uri in programs {
+                    if let Some(root) = state.root_of(&document_path(&uri)) {
+                        state.workspace.compile_in_background(client, &root, &uri);
+                    }
                 }
             }
             Message::Response(_) => {}
@@ -1186,83 +958,66 @@ pub fn run_connection(connection: Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// The folder the client opened. Compiling copies its `.npk` files, so the
-/// filesystem root and the home folder itself are never taken as a workspace.
-fn workspace_root(init_params: &Value) -> Option<PathBuf> {
-    let from_uri = |pointer: &str| {
-        init_params
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .and_then(file_uri_to_path)
-    };
-    let root = from_uri("/workspaceFolders/0/uri")
-        .or_else(|| from_uri("/rootUri"))
-        .or_else(|| {
-            init_params
-                .pointer("/rootPath")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-        })?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let too_wide = root.parent().is_none() || home.as_deref() == Some(root.as_path());
-    (root.is_dir() && !too_wide).then_some(root)
+const FOLDERS_CHANGED: &str = "workspace/didChangeWorkspaceFolders";
+
+/// Where a client says that it takes [`ClientFeatures::label_offsets`].
+const LABEL_OFFSETS: &str = "/capabilities/textDocument/signatureHelp/signatureInformation/\
+                             parameterInformation/labelOffsetSupport";
+
+/// Where a client says that it takes [`ClientFeatures::versioned_edits`].
+const VERSIONED_EDITS: &str = "/capabilities/workspace/workspaceEdit/documentChanges";
+
+/// The folders of a list of `{ "uri": … }`.
+fn folder_list(folders: &Value) -> Vec<PathBuf> {
+    let folders = folders.as_array().into_iter().flatten();
+    folders
+        .filter_map(|f| file_uri_to_path(f["uri"].as_str()?))
+        .collect()
+}
+
+/// The folders the client has open when it starts the server.
+fn workspace_folders(init_params: &Value) -> Vec<PathBuf> {
+    let folders = folder_list(&init_params["workspaceFolders"]);
+    if !folders.is_empty() {
+        return folders;
+    }
+    // What clients sent before there could be several.
+    let uri = init_params["rootUri"].as_str().and_then(file_uri_to_path);
+    let path = || init_params["rootPath"].as_str().map(PathBuf::from);
+    uri.or_else(path).into_iter().collect()
 }
 
 fn handle_notification(state: &mut LspState, notif: Notification) {
+    let params = &notif.params;
     match notif.method.as_str() {
         "workspace/didChangeWatchedFiles" => {
-            for change in notif.params["changes"].as_array().into_iter().flatten() {
+            for change in params["changes"].as_array().into_iter().flatten() {
                 if let Some(uri) = change["uri"].as_str() {
-                    state.index.get_mut().invalidate(uri);
+                    state.store.forget(&document_path(uri));
                 }
             }
         }
-        "textDocument/didSave" => state.index.get_mut().invalidate(uri_of(&notif.params)),
+        "textDocument/didSave" => state.store.forget(&document_path(uri_of(params))),
         "textDocument/didOpen" => {
-            if let (Some(uri), Some(text)) = (
-                notif
-                    .params
-                    .pointer("/textDocument/uri")
-                    .and_then(Value::as_str),
-                notif
-                    .params
-                    .pointer("/textDocument/text")
-                    .and_then(Value::as_str),
-            ) {
-                state.buffers.insert(uri.to_owned(), text.to_owned());
+            if let Some(text) = params.pointer("/textDocument/text").and_then(Value::as_str) {
+                state.open_document(uri_of(params), text);
             }
         }
         "textDocument/didChange" => {
-            if let (Some(uri), Some(text)) = (
-                notif
-                    .params
-                    .pointer("/textDocument/uri")
-                    .and_then(Value::as_str),
-                notif.params["contentChanges"]
-                    .as_array()
-                    .and_then(|c| c.last())
-                    .and_then(|change| change["text"].as_str()),
-            ) {
-                state.buffers.insert(uri.to_owned(), text.to_owned());
+            // Each change is the whole text, so the last one is what counts.
+            let changes = params["contentChanges"].as_array();
+            if let Some(text) = changes.and_then(|c| c.last()?["text"].as_str()) {
+                state.open_document(uri_of(params), text);
             }
         }
-        "textDocument/didClose" => {
-            if let Some(uri) = notif
-                .params
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-            {
-                state.buffers.remove(uri);
-                state.index.get_mut().invalidate(uri);
-            }
-        }
+        "textDocument/didClose" => state.close_document(uri_of(params)),
         _ => {}
     }
 }
 
-pub fn run_stdio_lsp() -> Result<(), String> {
+pub fn run_stdio_lsp(workspace: SharedWorkspace) -> Result<(), String> {
     let (connection, io_threads) = Connection::stdio();
-    run_connection(connection)?;
+    run_connection(connection, workspace)?;
     io_threads.join().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1283,14 +1038,14 @@ mod tests {
     fn edits_use_utf16_and_closed_buffers_are_released() {
         let mut state = LspState::default();
         let uri = "file:///ws/a.npk";
-        state.buffers.insert(uri.into(), "/*🌍*/ 0xFF".into());
+        state.open_document(uri, "/*🌍*/ 0xFF");
         let request = |method| make_test_request(1, method, json!({"textDocument":{"uri":uri}}));
         let fixes = handle_request_sync(&state, &request("textDocument/codeAction"))
             .result
             .unwrap_or_default();
         let edit = &fixes[0]["edit"]["changes"][uri][0];
         assert_eq!(edit["range"]["start"]["character"], 7);
-        assert_eq!(edit["newText"], "0FFhexu8");
+        assert_eq!(edit["newText"], "0FFhex");
         assert_eq!(position_at("a\r\n🌍", 7), Position::new(1, 2));
         assert!(handle_request_sync(&state, &request(LSP_DUAL_OPT_DIFF))
             .error
@@ -1302,7 +1057,7 @@ mod tests {
                 json!({"textDocument":{"uri":uri}}),
             ),
         );
-        assert!(state.buffers.is_empty());
+        assert_eq!(state.open.paths().count(), 0);
     }
 
     #[test]
@@ -1310,7 +1065,7 @@ mod tests {
         let mut state = LspState::default();
         let uri = "file:///ws/a.npk";
         let text = "mod:a;\n// see twice and ?! below\nfunc:scale = int32(int32:value) {\n    string:s = \"twice ?! pass\";\n    int32:total = twice(value) ?! EBoom;\n    tryte:t = 1T01t;\n    pass total +% unknown_name;\n};\nfunc:twice = int32(int32:n) { pass n + n; };\n";
-        state.buffers.insert(uri.to_owned(), text.to_owned());
+        state.open_document(uri, text);
         let ask = |method: &str, line: u32, needle: &str| {
             let row = text.lines().nth(line as usize).unwrap_or_default();
             let character = row
@@ -1350,9 +1105,17 @@ mod tests {
         let number = shown(5, "1T01t");
         assert!(number.contains("| decimal | `19` |"), "{number}");
         assert!(number.contains("| balanced nonary | `21n` |"), "{number}");
-        // A declared name still shows its declaration, a keyword its section.
+        // A declared name still shows its declaration, a keyword what it does.
         assert!(shown(4, "twice").contains("func:twice = int32(int32:n)"));
-        assert!(!shown(6, "pass").is_empty());
+        let pass = ask("textDocument/hover", 6, "pass");
+        assert!(
+            shown(6, "pass").starts_with("**`pass`**\n\n**`pass expr;`** — returns"),
+            "{pass}"
+        );
+        assert_eq!(
+            pass["range"],
+            json!({"start": {"line": 6, "character": 4}, "end": {"line": 6, "character": 8}})
+        );
         // The same words in a comment or a string are prose: no hover, and
         // no jump to a definition either.
         for (line, needle) in [
@@ -1383,11 +1146,72 @@ mod tests {
     }
 
     #[test]
+    fn hover_tells_what_the_language_does_with_main_and_failsafe() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/main.npk";
+        let text = "mod:main;\nfunc:main = int32(cstring[]:_~argv) { exit 0i32; };\nfunc:failsafe = int32(Error:e) { exit 1i32; };\n";
+        state.open_document(uri, text);
+        let shown = |line: u32, character: u32| {
+            let params = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+            let answer =
+                handle_request_sync(&state, &make_test_request(1, "textDocument/hover", params));
+            let hover = answer.result.unwrap_or_default();
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let failsafe = shown(2, 6);
+        assert!(
+            failsafe.starts_with("```nitpick\nfunc:failsafe = int32(Error:e)\n```\n\n---\n\n"),
+            "{failsafe}"
+        );
+        assert!(
+            failsafe.contains("Every program has exactly one `failsafe` function"),
+            "{failsafe}"
+        );
+        assert!(shown(1, 6).contains("`main` takes the command line"));
+        // The module only shares the function's name.
+        let module = shown(0, 5);
+        assert!(!module.is_empty() && !module.contains("---"), "{module}");
+    }
+
+    #[test]
+    fn documentation_is_looked_up_for_words_and_operators() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        let text = "// defer it\nfunc:f = int32(int32:n) { pass g()?!E9 +% $$i n; };\n";
+        state.open_document(uri, text);
+        let titles = |line: u32, needle: &str, into: usize| {
+            let row = text.lines().nth(line as usize).unwrap_or_default();
+            let character = row.find(needle).unwrap_or_default() + into;
+            let params = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+            let found = handle_request_sync(&state, &make_test_request(1, LSP_DOC_AT_NODE, params));
+            let card = found.result.unwrap_or_default();
+            card["title"].as_str().unwrap_or_default().to_owned()
+        };
+        // An operator, from either side of it and against a name.
+        for (needle, into) in [("?!", 0), ("?!", 1), ("?!E9", 0)] {
+            assert_eq!(
+                titles(1, needle, into),
+                "5. Result & Safety (Error Handling)"
+            );
+        }
+        assert_eq!(titles(1, "$$i", 0), "6. Pointers & Memory");
+        assert_eq!(titles(1, "$$i", 2), "6. Pointers & Memory");
+        // A keyword, in the code and in a comment that speaks of it.
+        assert_eq!(titles(1, "pass", 1), "4.3 Returns");
+        assert_eq!(titles(0, "defer", 0), "`defer`, and what a trap skips");
+        // Nothing is under the cursor.
+        assert_eq!(titles(1, "{ pass", 1), "");
+    }
+
+    #[test]
     fn names_inside_a_template_interpolation_are_code_and_comment_ends_are_prose() {
         let mut state = LspState::default();
         let uri = "file:///ws/t.npk";
         let text = "mod:t;\nfunc:twice = int32(int32:n) { pass n + n; };\nfunc:show = string(int32:count) {\n    // twice\n    pass `twice is &{twice(count) +% 1i32} here`;\n};\n";
-        state.buffers.insert(uri.to_owned(), text.to_owned());
+        state.open_document(uri, text);
         let ask = |method: &str, line: u32, character: usize| {
             handle_request_sync(
                 &state,
@@ -1449,10 +1273,7 @@ mod tests {
         // A position past the last line means no word, not the last one.
         let mut ends_in_a_name = LspState::default();
         let bare = "file:///ws/bare.npk";
-        ends_in_a_name.buffers.insert(
-            bare.to_owned(),
-            "func:twice = int32() { pass 2i32; };\ntwice".to_owned(),
-        );
+        ends_in_a_name.open_document(bare, "func:twice = int32() { pass 2i32; };\ntwice");
         let beyond = |line: u32| {
             handle_request_sync(
                 &ends_in_a_name,
@@ -1470,82 +1291,436 @@ mod tests {
         assert_eq!(beyond(u32::MAX), json!([]));
     }
 
+    /// Asks about the place of `|` in `around`, which stands once in the text.
+    fn ask(state: &LspState, method: &str, uri: &str, around: &str, more: Value) -> Response {
+        let (before, after) = around.split_once('|').unwrap_or((around, ""));
+        let (text, wanted) = (state.text(uri), format!("{before}{after}"));
+        assert_eq!(text.matches(&wanted).count(), 1, "`{wanted}`");
+        let at = text.find(&wanted).unwrap_or(0) + before.len();
+        let mut params = json!({"textDocument": {"uri": uri}, "position": position_at(text, at)});
+        for (key, value) in more.as_object().into_iter().flatten() {
+            params[key] = value.clone();
+        }
+        handle_request_sync(state, &make_test_request(1, method, params))
+    }
+
+    fn answer(state: &LspState, method: &str, uri: &str, around: &str) -> Value {
+        ask(state, method, uri, around, Value::Null)
+            .result
+            .unwrap_or_default()
+    }
+
+    fn labels(completion: &Value) -> Vec<&str> {
+        let items = completion["items"].as_array().into_iter().flatten();
+        items.filter_map(|i| i["label"].as_str()).collect()
+    }
+
     #[test]
     fn finds_definitions_completes_names_and_hovers_declarations() {
         let mut state = LspState::default();
         let uri = "file:///ws/a.npk";
         let other = "file:///ws/b.npk";
-        state.buffers.insert(
-            uri.to_owned(),
-            "mod:a;\nfunc:scale = int32(int32:value) {\n    int32:total = raw twice(value);\n    pass total;\n};\n"
-                .to_owned(),
+        state.open_document(
+            uri,
+            "mod:a;\nfunc:scale = int32(int32:value) {\n    int32:total = raw twice(value);\n    pass total;\n};\n",
         );
-        state.buffers.insert(
-            other.to_owned(),
-            "mod:b;\npub func:twice = int32(int32:n) never fails { pass n + n; };\n".to_owned(),
+        state.open_document(
+            other,
+            "mod:b;\n// Once, and once more: `a<b>` or Box<T>.\npub func:twice = int32(int32:n) never fails { pass n + n; };\n",
         );
-        let at = |id, method, line, character| {
-            handle_request_sync(
-                &state,
-                &make_test_request(
-                    id,
-                    method,
-                    json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
-                ),
-            )
-            .result
-            .unwrap_or_default()
-        };
+        let definition = |around| answer(&state, "textDocument/definition", uri, around);
         // `total` in `pass total;` goes to its declaration one line up.
-        let local = at(1, "textDocument/definition", 3, 10);
-        assert_eq!(local[0]["uri"], uri);
         assert_eq!(
-            local[0]["range"]["start"],
-            json!({"line": 2, "character": 10})
+            definition("pass t|otal"),
+            json!([{"uri": uri, "range": {
+                "start": {"line": 2, "character": 10}, "end": {"line": 2, "character": 15},
+            }}])
         );
-        // `twice` is declared in the other open document.
-        let imported = at(2, "textDocument/definition", 2, 24);
-        assert_eq!(imported[0]["uri"], other);
+        // `twice` is declared in the other open document, though it is not
+        // imported yet.
+        let elsewhere = definition("raw t|wice");
+        assert_eq!(elsewhere[0]["uri"], other);
         assert_eq!(
-            imported[0]["range"]["start"],
-            json!({"line": 1, "character": 9})
+            elsewhere[0]["range"]["start"],
+            json!({"line": 2, "character": 9})
         );
         // A keyword has no declaration.
-        assert_eq!(at(3, "textDocument/definition", 3, 5), json!([]));
+        assert_eq!(definition("p|ass total"), json!([]));
 
-        let hover = at(4, "textDocument/hover", 2, 24);
-        assert!(hover["contents"]["value"]
-            .as_str()
-            .is_some_and(|v| v.contains("pub func:twice = int32(int32:n)")));
+        let hover = answer(&state, "textDocument/hover", uri, "raw t|wice");
+        assert_eq!(
+            hover["contents"]["value"],
+            "```nitpick\npub func:twice = int32(int32:n) never fails\n```\n\n\
+             Not imported here. Declared in `/ws/b.npk`.\n\n\
+             Once, and once more: `a<b>` or Box\\<T>."
+        );
+        assert_eq!(hover["range"]["start"], json!({"line": 2, "character": 22}));
 
-        let labels: Vec<String> = at(5, "textDocument/completion", 3, 4)
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|i| i["label"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // 170 keywords + 22 system failsafe errors + 4 local decls + 2 items from `b.npk`.
-        assert_eq!(labels.len(), 170 + 22 + 4 + 2);
-        for name in ["a", "scale", "value", "total", "twice", "DivByZero"] {
-            assert!(labels.iter().any(|l| l == name), "{name} missing");
+        let offered = answer(&state, "textDocument/completion", uri, "    |pass total");
+        let labels = labels(&offered);
+        for name in ["scale", "value", "total", "pass", "string_concat"] {
+            assert_eq!(labels.iter().filter(|l| **l == name).count(), 1, "{name}");
         }
+        assert_eq!(offered["isIncomplete"], true);
+        // The slash of a division or a comment offers nothing by itself.
+        let slash = json!({"context": {"triggerKind": 2, "triggerCharacter": "/"}});
+        let offered = ask(
+            &state,
+            "textDocument/completion",
+            uri,
+            "    |pass total",
+            slash,
+        );
+        assert_eq!(
+            offered.result,
+            Some(json!({"isIncomplete": false, "items": []}))
+        );
+        // The name of the other file comes with the import that it needs, and
+        // before what only has the typed letters somewhere.
+        let offered = answer(&state, "textDocument/completion", uri, "raw twi|ce");
+        assert!(offered["items"].as_array().is_some_and(|items| items
+            .iter()
+            .filter(|i| i["sortText"].as_str() <= Some("06"))
+            .count()
+            == 1));
+        let twice = offered["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["label"] == "twice"));
+        assert_eq!(
+            twice,
+            Some(&json!({
+                "label": "twice", "kind": 3, "sortText": "06",
+                "detail": "pub func:twice = int32(int32:n) never fails  (./b.npk)",
+                "documentation": "Once, and once more: `a<b>` or Box<T>.",
+                "textEdit": {"newText": "twice", "range": {
+                    "start": {"line": 2, "character": 22}, "end": {"line": 2, "character": 25},
+                }},
+                "additionalTextEdits": [{"newText": "\nuse \"./b.npk\".{twice};", "range": {
+                    "start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 6},
+                }}],
+            }))
+        );
+    }
+
+    #[test]
+    fn a_rename_changes_every_file_and_says_why_it_cannot() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        std::fs::create_dir(root.join("lib"))?;
+        let lib = root.join("lib/size (1).npk");
+        std::fs::write(
+            &lib,
+            "mod:size;\npub func:twice = int32(int32:n) never fails { pass n + n; };\n",
+        )?;
+        std::fs::write(
+            root.join("closed.npk"),
+            "mod:closed;\n// 🌍\nuse \"./lib/size (1).npk\".{twice};\nfunc:g = int32() { /*🌍*/ pass raw twice(1i32); };\n",
+        )?;
+        let mut state = LspState {
+            folders: vec![root.clone()],
+            ..LspState::default()
+        };
+        // A client may leave the brackets of a name as they are.
+        let lib = format!("file://{}/lib/size (1).npk", root.display());
+        let main = workspace::path_to_file_uri(&root.join("main.npk"));
+        state.open_document(
+            &main,
+            "mod:main;\nuse \"./lib/size (1).npk\".*;\nfunc:f = int32(int32:a) {\n    int32:b = raw twice(a);\n    b = b + raw twice(b);\n    pass b;\n};\n",
+        );
+        state.open_document(
+            &lib,
+            "mod:size;\n\npub func:twice = int32(int32:n) never fails { pass n + n; };\n",
+        );
+        let rename = |around: &str, new: &str| {
+            ask(
+                &state,
+                "textDocument/rename",
+                &main,
+                around,
+                json!({"newName": new}),
+            )
+        };
+        let changes = rename("raw t|wice(a)", "double").result.unwrap_or_default();
+        let lines = |uri: &str| -> Vec<(u64, u64)> {
+            let edits = changes["changes"][uri].as_array().into_iter().flatten();
+            edits
+                .map(|e| {
+                    assert_eq!(e["newText"], "double");
+                    let start = &e["range"]["start"];
+                    (
+                        start["line"].as_u64().unwrap_or(99),
+                        start["character"].as_u64().unwrap_or(99),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(lines(&main), [(3, 18), (4, 16)]);
+        assert_eq!(lines(&lib), [(2, 9)]);
+        let closed = workspace::path_to_file_uri(&root.join("closed.npk"));
+        assert_eq!(lines(&closed), [(2, 26), (3, 35)]);
+        assert_eq!(
+            changes["changes"].as_object().map(serde_json::Map::len),
+            Some(3)
+        );
+        // Clients send the name as it was typed, with blanks around it too.
+        let blanks = rename("raw t|wice(a)", " double ").result;
+        assert_eq!(blanks.unwrap_or_default(), changes);
+
+        // A client that compares versions is told which texts these are for, so
+        // that it does not make them in one that was typed in since.
+        let sink = ClientSink::new(|_| Ok(()));
+        for (uri, version) in [(&main, 7), (&lib, 2)] {
+            let text = Some(state.text(uri).to_owned());
+            state
+                .workspace
+                .document_changed(&sink, uri, text.as_deref(), Some(json!(version)))
+                .map_err(std::io::Error::other)?;
+        }
+        state.client.versioned_edits = true;
+        let edit = ask(
+            &state,
+            "textDocument/rename",
+            &main,
+            "raw t|wice(a)",
+            json!({"newName": "double"}),
+        )
+        .result
+        .unwrap_or_default();
+        assert!(edit.get("changes").is_none(), "{edit}");
+        let mut told: Vec<_> = edit["documentChanges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| {
+                assert_eq!(
+                    file["edits"],
+                    changes["changes"][file["textDocument"]["uri"].as_str().unwrap_or("")]
+                );
+                (
+                    file["textDocument"]["uri"].clone(),
+                    file["textDocument"]["version"].clone(),
+                )
+            })
+            .collect();
+        told.sort_by_key(|(uri, _)| uri.to_string());
+        let mut open = vec![
+            (json!(main), json!(7)),
+            (json!(lib), json!(2)),
+            // Nobody has it open.
+            (json!(closed), Value::Null),
+        ];
+        open.sort_by_key(|(uri, _)| uri.to_string());
+        assert_eq!(told, open);
+
+        // The name as it stands, for the client to offer.
+        assert_eq!(
+            answer(&state, "textDocument/prepareRename", &main, "pass |b;"),
+            json!({"placeholder": "b", "range": {
+                "start": {"line": 5, "character": 9}, "end": {"line": 5, "character": 10},
+            }})
+        );
+        let refused = |response: Response| response.error.map(|e| (e.code, e.message));
+        let rename = |around: &str, new: &str| {
+            ask(
+                &state,
+                "textDocument/rename",
+                &main,
+                around,
+                json!({"newName": new}),
+            )
+        };
+        assert_eq!(
+            refused(rename("raw t|wice(a)", "f")),
+            Some((-32803, "`f` is already declared at main.npk:3".to_owned()))
+        );
+        assert_eq!(
+            refused(ask(
+                &state,
+                "textDocument/prepareRename",
+                &main,
+                "p|ass b;",
+                Value::Null
+            )),
+            Some((-32803, "no declaration of a name was found here".to_owned()))
+        );
+
+        let kinds: Vec<u64> = answer(&state, "textDocument/documentHighlight", &main, "pass |b;")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["kind"].as_u64())
+            .collect();
+        // Declared and written, written, read, read, read.
+        assert_eq!(kinds, [3, 3, 2, 2, 2]);
+        let places = |declaration: bool| {
+            let context = json!({"context": {"includeDeclaration": declaration}});
+            let found = ask(
+                &state,
+                "textDocument/references",
+                &main,
+                "raw t|wice(a)",
+                context,
+            );
+            found.result.and_then(|v| v.as_array().map(Vec::len))
+        };
+        assert_eq!((places(true), places(false)), (Some(5), Some(4)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_shows_the_function_and_which_argument_is_next() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        state.open_document(
+            uri,
+            "mod:a;\nfunc:put = NIL(string:'🌍', int32:at) { pass NIL; };\nfunc:f = NIL() { drop put(\"a\", ); };\n",
+        );
+        let shown = answer(&state, "textDocument/signatureHelp", uri, "put(\"a\", |)");
+        assert_eq!(shown["activeParameter"], 1);
+        assert_eq!(
+            shown["signatures"][0]["parameters"],
+            json!([{"label": "string:'🌍'"}, {"label": "int32:at"}])
+        );
+        state.client.label_offsets = true;
+        let shown = answer(&state, "textDocument/signatureHelp", uri, "put(\"a\", |)");
+        let signature = &shown["signatures"][0];
+        assert_eq!(signature["label"], "func:put = NIL(string:'🌍', int32:at)");
+        assert_eq!(
+            signature["parameters"],
+            json!([{"label": [15, 26]}, {"label": [28, 36]}])
+        );
+        assert_eq!(
+            answer(&state, "textDocument/signatureHelp", uri, "NIL() { |drop"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_fix_is_offered_anywhere_in_the_call_it_is_about() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        let text = "mod:a;\nerror:E;\nfunc:put = NIL(int32:at) { if (at > 3i32) { fail E; } pass; };\nfunc:f = NIL() {\n    /*🌍*/ put(1i32); put(2i32);\n    pass;\n};\n";
+        state.open_document(uri, text);
+        let offered = |line: u32, character: u32| -> Vec<Value> {
+            let at = json!({"line": line, "character": character});
+            let params = json!({"textDocument":{"uri":uri}, "range":{"start":at,"end":at}});
+            let request = make_test_request(1, "textDocument/codeAction", params);
+            let found = handle_request_sync(&state, &request).result;
+            found
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+        };
+        // In the middle of the first call.
+        let actions = offered(4, 15);
+        let titles: Vec<_> = actions.iter().map(|a| a["title"].clone()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Hand its error on: `relay put(1i32);`",
+                "Go on after an error: `put(1i32) ?| NIL;`"
+            ]
+        );
+        let place = |character| json!({"line": 4, "character": character});
+        assert_eq!(
+            actions[1]["edit"]["changes"][uri],
+            json!([{
+                "range": {"start": place(11), "end": place(20)},
+                "newText": "put(1i32) ?| NIL",
+            }])
+        );
+        assert_eq!(offered(4, 25).len(), 2);
+        assert_eq!(offered(5, 6), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn symbols_nest_and_tokens_say_what_a_name_is() {
+        let mut state = LspState::default();
+        let uri = "file:///ws/a.npk";
+        let text = "mod:a;\nstruct:Point = {\n    int32:x;\n};\nfixed int32:TOP = 9i32;\nfunc:f = string(Point:p) {\n    drop string_concat(\"🌍\", `x\n&{p.x + TOP} y`); pass nowhere;\n};\n";
+        state.open_document(uri, text);
+        let shown = answer(&state, "textDocument/documentSymbol", uri, "mod:a|");
+        let point = &shown[0];
+        assert_eq!(
+            (&point["name"], &point["kind"]),
+            (&json!("Point"), &json!(23))
+        );
+        assert_eq!(point["children"][0]["name"], "x");
+        assert_eq!(point["children"][0]["detail"], "int32");
+        assert_eq!(
+            point["selectionRange"]["start"],
+            json!({"line": 1, "character": 7})
+        );
+        assert_eq!(
+            (&shown[1]["name"], &shown[2]["detail"]),
+            (&json!("TOP"), &json!("string(Point:p)"))
+        );
+
+        let data = answer(&state, "textDocument/semanticTokens/full", uri, "mod:a|");
+        let data: Vec<usize> = data["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| usize::try_from(n.as_u64()?).ok())
+            .collect();
+        let lines: Vec<Vec<u16>> = text.lines().map(|l| l.encode_utf16().collect()).collect();
+        let (mut line, mut column) = (0, 0);
+        let mut found = Vec::new();
+        for token in data.chunks(5) {
+            column = if token[0] == 0 {
+                column + token[1]
+            } else {
+                token[1]
+            };
+            line += token[0];
+            let word = String::from_utf16_lossy(&lines[line][column..column + token[2]]);
+            let mut what = names::TOKEN_TYPES[token[3]].to_owned();
+            for (i, modifier) in names::TOKEN_MODIFIERS.iter().enumerate() {
+                if token[4] & 1 << i != 0 {
+                    what.push_str(&format!(" {modifier}"));
+                }
+            }
+            if what != "keyword" {
+                found.push(format!("{word}: {what}"));
+            }
+        }
+        assert_eq!(
+            found,
+            [
+                "a: namespace declaration",
+                "Point: struct declaration",
+                "x: property declaration",
+                "fixed: keyword fixedBinding",
+                "TOP: variable fixedBinding declaration readonly",
+                "9i32: number",
+                "f: function declaration",
+                "Point: struct",
+                "p: parameter declaration",
+                "string_concat: function defaultLibrary",
+                "\"🌍\": string",
+                "`x: string",
+                "&{: string",
+                "p: parameter",
+                "x: property",
+                "TOP: variable readonly",
+                "} y`: string",
+            ]
+        );
     }
 
     #[test]
     fn workspace_search_and_navigation_agree_with_unsaved_buffers() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("other file.npk");
-        let other = path_to_file_uri(&path);
+        let other = workspace::path_to_file_uri(&path);
         let mut state = LspState {
-            root: Some(temp.path().to_owned()),
+            folders: vec![temp.path().to_owned()],
             ..LspState::default()
         };
         let uri = "untitled:program";
-        state.buffers.insert(uri.into(), "raw twice(1i32)".into());
-        let params = json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 6}});
+        state.open_document(uri, "raw twice(1i32)");
+        let definitions =
+            |state: &LspState| answer(state, "textDocument/definition", uri, "t|wice");
+        let symbols = |state: &LspState, query| names::workspace_symbols(state, query);
         let write = |name| {
             std::fs::write(
                 &path,
@@ -1553,17 +1728,16 @@ mod tests {
             )
         };
         write("twice")?;
-        assert_eq!(definitions(&state, &params)[0].uri.as_ref(), other);
-        assert_eq!(workspace_symbols(&state, "WIC")[0]["name"], "twice");
-        assert!(workspace_symbols(&state, "n").is_empty());
+        assert_eq!(definitions(&state)[0]["uri"], other);
+        assert_eq!(symbols(&state, "WIC")[0]["name"], "twice");
+        assert_eq!(symbols(&state, "WIC")[0]["location"]["uri"], other);
+        assert!(symbols(&state, "n").is_empty());
 
         // The on-disk declaration must disappear when the editor renames it.
-        state
-            .buffers
-            .insert(other.clone(), "func:newName = int32() {};".into());
-        assert!(definitions(&state, &params).is_empty());
-        assert!(workspace_symbols(&state, "twice").is_empty());
-        assert_eq!(workspace_symbols(&state, "new")[0]["name"], "newName");
+        state.open_document(&other, "func:newName = int32() {};");
+        assert_eq!(definitions(&state), json!([]));
+        assert!(symbols(&state, "twice").is_empty());
+        assert_eq!(symbols(&state, "new")[0]["name"], "newName");
         handle_notification(
             &mut state,
             Notification::new(
@@ -1571,7 +1745,7 @@ mod tests {
                 json!({"textDocument": {"uri": other}}),
             ),
         );
-        assert_eq!(definitions(&state, &params).len(), 1);
+        assert_eq!(definitions(&state).as_array().map(Vec::len), Some(1));
         write("three")?;
         handle_notification(
             &mut state,
@@ -1580,29 +1754,365 @@ mod tests {
                 json!({"changes": [{"uri": other, "type": 2}]}),
             ),
         );
-        assert!(definitions(&state, &params).is_empty());
-        assert_eq!(workspace_symbols(&state, "three").len(), 1);
+        assert_eq!(definitions(&state), json!([]));
+        assert_eq!(symbols(&state, "three").len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_belongs_to_the_innermost_folder_or_to_its_own_project() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for file in [
+            "ws/a.npk",
+            "ws/lib/b.npk",
+            "pkg/src/c.npk",
+            "pkg/nitpick.toml",
+            "alone/d.npk",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap_or(&root))?;
+            std::fs::write(path, "")?;
+        }
+        let state = LspState {
+            folders: vec![root.join("ws"), root.join("ws/lib")],
+            ..LspState::default()
+        };
+        let root_of = |file: &str| state.root_of(&root.join(file));
+        assert_eq!(root_of("ws/a.npk"), Some(root.join("ws")));
+        assert_eq!(root_of("ws/lib/b.npk"), Some(root.join("ws/lib")));
+        assert_eq!(root_of("pkg/src/c.npk"), Some(root.join("pkg")));
+        assert_eq!(root_of("alone/d.npk"), Some(root.join("alone")));
+        // Not on disk, so there is nothing to compile.
+        assert_eq!(root_of("alone/new.npk"), None);
+        assert_eq!(state.root_of(Path::new("untitled:x")), None);
+        // Names are looked for in the project of a file from elsewhere too.
+        assert_eq!(state.folders_around(&root.join("ws/a.npk")), state.folders);
+        assert_eq!(
+            state.folders_around(&root.join("pkg/src/c.npk")).last(),
+            Some(&root.join("pkg"))
+        );
+        Ok(())
+    }
+
+    /// Runs the server over a pair of channels.
+    fn served(
+        initialize: Value,
+    ) -> Result<(Connection, std::thread::JoinHandle<Result<(), String>>), String> {
+        let (server, client) = Connection::memory();
+        let thread = std::thread::spawn(move || run_connection(server, SharedWorkspace::default()));
+        let send = |message: Message| client.sender.send(message).map_err(|e| e.to_string());
+        send(make_test_request(1, "initialize", initialize).into())?;
+        send(Notification::new("initialized".into(), json!({})).into())?;
+        Ok((client, thread))
+    }
+
+    fn next(client: &Connection) -> Result<Message, String> {
+        let wait = std::time::Duration::from_secs(60);
+        client
+            .receiver
+            .recv_timeout(wait)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_request_taken_back_while_it_waits_is_not_worked_out() -> Result<(), String> {
+        let (server, client) = Connection::memory();
+        let send = |message: Message| client.sender.send(message).map_err(|e| e.to_string());
+        let ask = |id: RequestId| Request {
+            id,
+            method: "workspace/symbol".into(),
+            params: json!({"query": ""}),
+        };
+        let cancel = |id: Value| Notification::new("$/cancelRequest".into(), json!({"id": id}));
+        for id in 1..=3 {
+            send(ask(id.into()).into())?;
+        }
+        send(ask(String::from("four").into()).into())?;
+        send(ask(5.into()).into())?;
+        // The last one is about a request that was answered long ago.
+        for id in [json!(2), json!("four"), json!(0)] {
+            send(cancel(id).into())?;
+        }
+        let inbox = Inbox::new(&server);
+        let noted = || inbox.taken_back.lock().map_or(0, |ids| ids.len());
+        let begun = std::time::Instant::now();
+        while noted() < 3 {
+            if begun.elapsed().as_secs() > 60 {
+                return Err("the cancellations were not read".into());
+            }
+            std::thread::yield_now();
+        }
+
+        drop(client.sender);
+        let nobody = ClientSink::new(|_| Ok(()));
+        answer_all(&inbox, &mut LspState::default(), &nobody, false)?;
+        let answers: Vec<_> = client.receiver.try_iter().collect();
+        let answers = answers.iter().map(|message| match message {
+            Message::Response(r) => (r.id.to_string(), r.error.as_ref().map(|e| e.code)),
+            other => (format!("{other:?}"), None),
+        });
+        let taken_back = Some(-32800);
+        assert_eq!(
+            answers.collect::<Vec<_>>(),
+            [
+                ("1".into(), None),
+                ("2".into(), taken_back),
+                ("3".into(), None),
+                ("\"four\"".into(), taken_back),
+                ("5".into(), None),
+            ]
+        );
+        assert_eq!(noted(), 0, "cancellations pile up");
+        Ok(())
+    }
+
+    #[test]
+    fn folders_come_and_go_and_a_wide_one_is_not_looked_through(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let (one, two) = (temp.path().join("one"), temp.path().join("two"));
+        for (folder, name) in [(&one, "first"), (&two, "second")] {
+            std::fs::create_dir(folder)?;
+            std::fs::write(
+                folder.join("a.npk"),
+                format!("mod:a;\nfunc:{name} = NIL() {{ }};\n"),
+            )?;
+        }
+        let folder = |path: &Path| json!({"uri": workspace::path_to_file_uri(path), "name": "x"});
+        let (client, thread) = served(json!({
+            "capabilities": {}, "workspaceFolders": [folder(&one), folder(Path::new("/"))],
+        }))?;
+        let mut told = Vec::new();
+        let mut answer = |id: i32, method: &str, params: Value| -> Result<Value, String> {
+            if id > 1 {
+                let request = make_test_request(id, method, params);
+                client
+                    .sender
+                    .send(request.into())
+                    .map_err(|e| e.to_string())?;
+            }
+            loop {
+                match next(&client)? {
+                    Message::Response(response) => return Ok(response.result.unwrap_or_default()),
+                    Message::Notification(n) if n.method == "window/showMessage" => {
+                        told.push(n.params["message"].as_str().unwrap_or_default().to_owned());
+                    }
+                    other => return Err(format!("{other:?}")),
+                }
+            }
+        };
+        let offered = answer(1, "initialize", Value::Null)?;
+        let offered = &offered["capabilities"];
+        assert_eq!(offered["workspace"]["workspaceFolders"]["supported"], true);
+        assert_eq!(offered["renameProvider"]["prepareProvider"], true);
+        assert_eq!(offered["documentHighlightProvider"], true);
+        // VS Code turns away a modifier with a dot in it.
+        let legend = &offered["semanticTokensProvider"]["legend"];
+        assert!(!legend.to_string().contains('.'), "{legend}");
+
+        let query = json!({"query": ""});
+        let mut found = |id| -> Result<Vec<String>, String> {
+            let symbols = answer(id, "workspace/symbol", query.clone())?;
+            let symbols = symbols.as_array().into_iter().flatten();
+            let mut names: Vec<String> = symbols
+                .filter_map(|s| Some(s["name"].as_str()?.to_owned()))
+                .filter(|name| name != "a")
+                .collect();
+            names.sort();
+            Ok(names)
+        };
+        assert_eq!(found(2)?, ["first"]);
+        client.sender.send(
+            Notification::new(
+                FOLDERS_CHANGED.into(),
+                json!({"event": {"added": [folder(&two)], "removed": [folder(&one)]}}),
+            )
+            .into(),
+        )?;
+        assert_eq!(found(3)?, ["second"]);
+        client
+            .sender
+            .send(make_test_request(4, "shutdown", Value::Null).into())?;
+        next(&client)?;
+        client
+            .sender
+            .send(Notification::new("exit".into(), Value::Null).into())?;
+        thread.join().map_err(|_| "the server panicked")??;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("does not look through /, because it is the file system root"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_compiler_reports_on_files_of_every_folder_and_of_none(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if nitpick_oracle::discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for folder in ["one", "two", "alone"] {
+            std::fs::create_dir(root.join(folder))?;
+            std::fs::write(
+                root.join(folder).join("a.npk"),
+                "mod:a;\nuse \"../two/lib.npk\".*;\nfunc:f = int32() { pass raw twice(gone); };\n",
+            )?;
+        }
+        // What is typed in one folder counts for a file of another.
+        std::fs::write(root.join("two/lib.npk"), "mod:lib;\n")?;
+        let folder = |name: &str| json!({"uri": workspace::path_to_file_uri(&root.join(name)), "name": name});
+        let (client, thread) = served(json!({
+            "capabilities": {}, "workspaceFolders": [folder("one"), folder("two")],
+        }))?;
+        let open = |path: PathBuf, text: String| {
+            let document = json!({
+                "uri": workspace::path_to_file_uri(&path), "text": text, "version": 1, "languageId": "nitpick",
+            });
+            let opened = Notification::new(
+                "textDocument/didOpen".into(),
+                json!({"textDocument": document}),
+            );
+            client.sender.send(opened.into()).map_err(|e| e.to_string())
+        };
+        open(
+            root.join("two/lib.npk"),
+            "mod:lib;\npub func:twice = int32(int32:n) never fails { pass n + n; };\n".to_owned(),
+        )?;
+        for name in ["one", "two", "alone"] {
+            let path = root.join(name).join("a.npk");
+            open(path.clone(), std::fs::read_to_string(path)?)?;
+        }
+        let mut waiting: Vec<String> = ["one", "two", "alone"]
+            .map(|name| workspace::path_to_file_uri(&root.join(name).join("a.npk")))
+            .to_vec();
+        while !waiting.is_empty() {
+            let Message::Notification(report) = next(&client)? else {
+                continue;
+            };
+            let messages: Vec<&str> = report.params["diagnostics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d["source"] == "npkc")
+                .filter_map(|d| d["message"].as_str())
+                .collect();
+            if !messages.is_empty() {
+                assert!(messages.iter().all(|m| m.contains("gone")), "{messages:?}");
+                waiting.retain(|uri| report.params["uri"] != uri.as_str());
+            }
+        }
+        drop(client);
+        // The client is gone without saying so, which is no error to report.
+        let _ = thread.join();
+        Ok(())
+    }
+
+    /// What the compiler said about a file that a program imports is about the
+    /// text it read, and saving that file can solve what is wrong elsewhere.
+    #[test]
+    fn a_program_is_looked_at_again_when_a_file_it_imports_is_saved(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if nitpick_oracle::discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let [main, lib] =
+            ["main.npk", "lib.npk"].map(|name| workspace::path_to_file_uri(&root.join(name)));
+        let main_text = "mod:main;\nuse \"./between.npk\".*;\n\
+                         func:f = int32() never fails { pass raw one() + raw two(); };\n";
+        let lib_text = "mod:lib;\npub func:one = int32() never fails { pass gone; };\n";
+        std::fs::write(root.join("main.npk"), main_text)?;
+        std::fs::write(
+            root.join("between.npk"),
+            "mod:between;\npub use \"./lib.npk\".*;\n",
+        )?;
+        std::fs::write(root.join("lib.npk"), lib_text)?;
+        let (client, thread) = served(json!({
+            "capabilities": {},
+            "workspaceFolders": [{"uri": workspace::path_to_file_uri(&root), "name": "root"}],
+        }))?;
+        let tell = |method: &str, params: Value| {
+            let told = Notification::new(format!("textDocument/{method}"), params);
+            client.sender.send(told.into()).map_err(|e| e.to_string())
+        };
+        for (uri, text) in [(&main, main_text), (&lib, lib_text)] {
+            tell(
+                "didOpen",
+                json!({"textDocument": {"uri": uri, "text": text, "version": 1, "languageId": "nitpick"}}),
+            )?;
+        }
+        // What the client knows of the compiler's reports, by file.
+        let mut known: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut until = |uri: &str, what: &str, holds: &dyn Fn(&[String]) -> bool| {
+            while !known.get(uri).is_some_and(|said| holds(said)) {
+                let Message::Notification(report) =
+                    next(&client).map_err(|e| format!("{what}: {e}"))?
+                else {
+                    continue;
+                };
+                let found = report.params["diagnostics"]
+                    .as_array()
+                    .into_iter()
+                    .flatten();
+                let found = found.filter(|d| d["source"] == "npkc");
+                known.insert(
+                    report.params["uri"].as_str().unwrap_or_default().to_owned(),
+                    found.map(|d| d["message"].to_string()).collect(),
+                );
+            }
+            Ok::<_, String>(())
+        };
+        let about =
+            |name: &'static str| move |said: &[String]| said.iter().any(|m| m.contains(name));
+        until(&main, "the program's own problem", &about("two"))?;
+        until(&lib, "the problem in what it imports", &about("gone"))?;
+        let solved = "mod:lib;\n\npub func:one = int32() never fails { pass 1i32; };\n\
+                      pub func:two = int32() never fails { pass 2i32; };\n";
+        tell(
+            "didChange",
+            json!({"textDocument": {"uri": lib, "version": 2}, "contentChanges": [{"text": solved}]}),
+        )?;
+        until(
+            &lib,
+            "nothing about a text that is gone",
+            &<[String]>::is_empty,
+        )?;
+        tell("didSave", json!({"textDocument": {"uri": lib}}))?;
+        until(&main, "the program looked at again", &<[String]>::is_empty)?;
+        drop(client);
+        let _ = thread.join();
         Ok(())
     }
 
     #[test]
     fn lsp_serves_completion_and_custom_nitpick_methods() {
         let mut state = LspState::default();
-        state.buffers.insert(
-            "file:///ws/a.npk".to_owned(),
-            "mod:a;\nint32:x = 0xFF;\nfunc:main = int32() {\n    exit 0i32;\n};\n".to_owned(),
+        state.open_document(
+            "file:///ws/a.npk",
+            "mod:a;\nint32:x = 0xFF;\nfunc:main = int32() {\n    exit 0i32;\n};\n",
         );
 
+        // About no document at all.
         let comp = handle_request_sync(
             &state,
             &make_test_request(1, "textDocument/completion", json!({})),
         );
-        let items = comp
-            .result
-            .and_then(|v| v.as_array().map(Vec::len))
-            .unwrap_or(0);
-        // 170 keywords + 22 system failsafe errors + 2 items from the open buffer (`a`, `main`).
-        assert_eq!(items, 170 + 22 + 2);
+        assert_eq!(
+            comp.result,
+            Some(json!({"isIncomplete": false, "items": []}))
+        );
+        let offered = answer(
+            &state,
+            "textDocument/completion",
+            "file:///ws/a.npk",
+            "    |exit",
+        );
+        // Every keyword, and what the language and the file declare.
+        assert!(labels(&offered).len() > 170 + 50);
 
         let fs_resp = handle_request_sync(
             &state,
@@ -1632,29 +2142,5 @@ mod tests {
             ),
         );
         assert!(doc_resp.error.is_none());
-    }
-
-    #[test]
-    fn a_large_dot_folder_does_not_use_up_the_scan() -> Result<(), Box<dyn std::error::Error>> {
-        // `.venv` sorts before `src`, and every entry seen counts against
-        // the budget: walked first, it left nothing for the project.
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let venv = root.join(".venv").join("lib");
-        std::fs::create_dir_all(&venv)?;
-        for i in 0..4_100 {
-            std::fs::write(venv.join(format!("m{i}.py")), "")?;
-        }
-        std::fs::create_dir_all(root.join(".cache").join("deep"))?;
-        std::fs::write(root.join(".cache").join("deep").join("old.npk"), "")?;
-        std::fs::create_dir_all(root.join("src"))?;
-        std::fs::write(
-            root.join("src").join("x.npk"),
-            "func:twice = int32() { pass 2i32; };\n",
-        )?;
-        let mut seen = Vec::new();
-        scan_workspace(root, &mut 4_000, &mut |path| seen.push(path.to_path_buf()));
-        assert_eq!(seen, vec![root.join("src").join("x.npk")]);
-        Ok(())
     }
 }
