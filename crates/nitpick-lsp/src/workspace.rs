@@ -119,7 +119,8 @@ pub struct Published {
     texts: BTreeMap<String, String>,
     versions: BTreeMap<String, Value>,
     /// Diagnostics by entry file, then target URI. Two open programs can
-    /// report on the same imported module without clearing each other.
+    /// report on the same imported module without clearing each other. A
+    /// target whose text was edited since has none, and its entry stays.
     reports: BTreeMap<String, BTreeMap<String, Vec<Value>>>,
     /// The newest run started for each entry file; older runs are discarded.
     newest_run: BTreeMap<String, u64>,
@@ -269,6 +270,44 @@ impl Published {
             .unwrap_or(plain)
     }
 
+    /// What a run on the entry file `uri` found, by the file it is about.
+    /// `read` holds the versions of the open files whose text the run read.
+    fn by_file(
+        &self,
+        root: &Path,
+        entry_rel: &str,
+        uri: &str,
+        found: &[CompilerDiagnostic],
+        read: &BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Vec<Value>> {
+        let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for diag in found {
+            let file = diagnostic_file(root, entry_rel, &diag.rel_path);
+            let target = match &file {
+                Some(path) => self.uri_for(path),
+                None => uri.to_owned(),
+            };
+            let on_disk;
+            let text = if let Some(source) = self.texts.get(&target) {
+                Some(source.as_str())
+            } else {
+                on_disk = file.and_then(|path| std::fs::read_to_string(path).ok());
+                on_disk.as_deref()
+            };
+            // A file that was typed in while the compiler ran is no longer
+            // the one it speaks of.
+            let edited = match (read.get(&target), self.versions.get(&target)) {
+                (Some(read), Some(now)) => read != now,
+                _ => false,
+            };
+            let known = by_file.entry(target).or_default();
+            if !edited {
+                known.push(compiler_diagnostic(diag, text));
+            }
+        }
+        by_file
+    }
+
     /// Registers a compiler run for `uri` and returns its number, or `None`
     /// when one is already in flight for that file. Then the request is
     /// remembered instead: every save used to start its own compiler, so a
@@ -366,7 +405,13 @@ impl SharedWorkspace {
         state.discard_run(uri);
         let stale = state.reports.remove(uri).unwrap_or_default();
         if let Some(text) = text {
-            state.texts.insert(uri.to_owned(), text.to_owned());
+            let before = state.texts.insert(uri.to_owned(), text.to_owned());
+            // What other programs reported in this file is about other text
+            // now. A file that is only opened is as they read it.
+            if before.is_some_and(|before| before != text) {
+                let others = state.reports.values_mut();
+                others.filter_map(|r| r.get_mut(uri)).for_each(Vec::clear);
+            }
         } else {
             state.texts.remove(uri);
             state.versions.remove(uri);
@@ -382,6 +427,17 @@ impl SharedWorkspace {
             state.versions.insert(uri.to_owned(), v);
         }
         publish(&state, out, uri)
+    }
+
+    /// The open files in which, or in what they import, the compiler found
+    /// something when they were last compiled.
+    pub(crate) fn with_problems(&self) -> Vec<String> {
+        let state = self.lock();
+        let reports = state.reports.iter();
+        reports
+            .filter(|(entry, found)| !found.is_empty() && state.texts.contains_key(*entry))
+            .map(|(entry, _)| entry.clone())
+            .collect()
     }
 
     /// Compiles `uri` as the entry file in a private copy of the workspace, on
@@ -449,7 +505,7 @@ impl RunGuard {
         // away, so it ends here without running the compiler; a save made
         // meanwhile gets its run now. Otherwise the open documents' text is
         // read now, not as it was when the run was queued.
-        let unsaved: BTreeMap<String, String> = {
+        let (versions, unsaved) = {
             let mut state = shared.lock();
             if state.newest_run.get(&uri) != Some(&run) {
                 self.ended = true;
@@ -459,7 +515,7 @@ impl RunGuard {
                 }
                 return;
             }
-            state
+            let unsaved: BTreeMap<String, String> = state
                 .texts
                 .iter()
                 .filter_map(|(u, text)| {
@@ -470,7 +526,8 @@ impl RunGuard {
                         .unwrap_or_else(|| path.to_string_lossy().into_owned());
                     Some((name, text.clone()))
                 })
-                .collect()
+                .collect();
+            (state.versions.clone(), unsaved)
         };
         #[cfg(test)]
         shared
@@ -500,37 +557,22 @@ impl RunGuard {
         if state.newest_run.get(&uri) != Some(&run) {
             return;
         }
-        let mut fresh: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut fresh = BTreeMap::new();
         match outcome {
             Ok(bundle) => {
-                for diag in &bundle.diagnostics {
-                    let file = diagnostic_file(&root, entry_rel, &diag.rel_path);
-                    let target = file
-                        .as_deref()
-                        .map_or_else(|| uri.clone(), |path| state.uri_for(path));
-                    let on_disk;
-                    let text = if let Some(source) = state.texts.get(&target) {
-                        Some(source.as_str())
-                    } else {
-                        on_disk = file.and_then(|path| std::fs::read_to_string(path).ok());
-                        on_disk.as_deref()
-                    };
-                    fresh
-                        .entry(target)
-                        .or_default()
-                        .push(compiler_diagnostic(diag, text));
-                }
+                fresh = state.by_file(&root, entry_rel, &uri, &bundle.diagnostics, &versions);
                 state.bundles.insert(uri.clone(), bundle);
             }
             // The compiler stopped without a diagnostic it could place
             // (a crash, a timeout): say so at the top of the file.
             Err(e) => {
                 state.bundles.remove(&uri);
-                fresh.entry(uri.clone()).or_default().push(json!({
+                let why = json!({
                     "source": "npkc", "code": "nitpickd", "severity": 2,
                     "message": format!("the compiler run did not finish: {e}"),
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
-                }));
+                });
+                fresh.insert(uri.clone(), vec![why]);
             }
         }
         let mut touched: BTreeSet<String> = fresh.keys().cloned().collect();
@@ -606,6 +648,59 @@ mod tests {
             notif.params["diagnostics"],
             json!([{"message": "shared error"}])
         );
+        Ok(())
+    }
+
+    /// A program is looked at again when what it imports is saved, but only
+    /// if something was found, and nothing is said of a text that is gone.
+    #[test]
+    fn problems_in_an_imported_file_go_with_the_text_they_are_about() -> Result<(), String> {
+        let workspace = SharedWorkspace::default();
+        let client = ClientSink::new(|_| Ok(()));
+        let (main, lib) = ("file:///ws/main.npk", "file:///ws/lib.npk");
+        let problem = CompilerDiagnostic {
+            code: "NITPICK-TYPE-001".into(),
+            rel_path: "lib.npk".into(),
+            severity: "error".into(),
+            message: "expected `int32`".into(),
+            range: nitpick_proto::domain::LineColRange {
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 4,
+            },
+        };
+        let reported = |read: &BTreeMap<String, Value>| {
+            let mut state = workspace.lock();
+            let found = [problem.clone()];
+            let found = state.by_file(Path::new("/ws"), "main.npk", main, &found, read);
+            let in_lib = found.get(lib).map(Vec::len);
+            state.reports.insert(main.into(), found);
+            in_lib
+        };
+        let in_lib = || workspace.lock().reports[main].get(lib).map(Vec::len);
+        workspace.document_changed(&client, main, Some("mod:main;"), Some(json!(1)))?;
+        assert!(workspace.with_problems().is_empty());
+
+        // Read from the disk, and then opened: the text is the same.
+        let read = workspace.lock().versions.clone();
+        assert_eq!(reported(&read), Some(1));
+        workspace.document_changed(&client, lib, Some("mod:lib;"), Some(json!(1)))?;
+        assert_eq!(in_lib(), Some(1));
+        assert_eq!(reported(&read), Some(1));
+
+        let read = workspace.lock().versions.clone();
+        assert_eq!(reported(&read), Some(1));
+        workspace.document_changed(&client, lib, Some("mod:lib;\n"), Some(json!(2)))?;
+        assert_eq!(in_lib(), Some(0));
+        // A run that began before that edit ends after it.
+        assert_eq!(reported(&read), Some(0));
+        assert_eq!(workspace.with_problems(), [main]);
+        workspace
+            .lock()
+            .reports
+            .insert(main.into(), BTreeMap::new());
+        assert!(workspace.with_problems().is_empty());
         Ok(())
     }
 

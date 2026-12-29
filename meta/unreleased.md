@@ -87,6 +87,7 @@ Who did the work:
 ## VS Code and Neovim
 
 - **The inspection commands show what the server says.** They read fields it never sends, so a program with nine reachable errors had "Reachable errors (0)", and borrows and rules came out empty.
+- **Errors in an imported file no longer outlive the text they are about.** They stayed, on lines that had moved, until the program that imports it was saved. They go now when you edit the file, and when you save it, the open programs that import it and had problems are compiled again.
 - A rename or a quick fix says which version of each text it is for, so an editor does not apply it to a text that you have typed in since.
 - VS Code: a corrected `nitpick.serverPath` is taken up at once.
 - Neovim: options given to `setup()` through lazy.nvim count. They were dropped, because the plugin had started a server with the defaults before. It also sets comments and indentation, and colours files without the server once the Tree-sitter parser is built.

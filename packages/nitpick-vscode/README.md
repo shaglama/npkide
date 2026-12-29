@@ -27,7 +27,7 @@ Names are followed through imports, scopes and types, as the compiler does. All 
 
 ## Compiler diagnostics and inspection commands
 
-With `npkc` available, the language server runs the compiler when you open or save a Nitpick file, including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
+With `npkc` available, the language server runs the compiler when you open or save a Nitpick file, including unsaved text from other open files. This works in every open folder, and for a file opened on its own. Errors in imported modules appear on those modules' files. They go when you edit such a file, and when you save it, the open programs that import it and had problems are compiled again. Set `NPKC`, put the compiler on `PATH`, or configure [Anvil user settings](https://github.com/shaglama/npkide#toolchain).
 
 The compiler reads the current workspace profile and `[toolchain].extra_picky_no_wildx` setting on each run. Edit `.nitpick/ide.toml` and save the source again to check a new setting. Lexical diagnostics update as you type.
 

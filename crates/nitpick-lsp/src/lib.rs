@@ -139,6 +139,18 @@ impl LspState {
             .or_else(|| project_folder(path))
     }
 
+    /// The other open programs that import a file and in which the compiler
+    /// found something: saving the file may have solved it.
+    fn troubled_by(&self, uri: &str) -> Vec<String> {
+        let path = document_path(uri);
+        let mut programs = self.workspace.with_problems();
+        programs.retain(|program| {
+            let program = document_path(program);
+            program != path && self.editor(&[]).imports(&program, &path)
+        });
+        programs
+    }
+
     /// The folders whose files belong together with the one at `path`: those
     /// that are open, and its own project when it is in none of them.
     fn folders_around(&self, path: &Path) -> Vec<PathBuf> {
@@ -925,11 +937,16 @@ fn answer_all(
                 }
                 // The compiler reads the file as last opened or saved, with
                 // every other open document's unsaved text laid over the disk.
-                let compiles = matches!(
-                    method.as_str(),
-                    "textDocument/didOpen" | "textDocument/didSave"
-                );
-                if compiles && compile_on_save {
+                let programs = match method.as_str() {
+                    _ if !compile_on_save => Vec::new(),
+                    "textDocument/didOpen" => vec![uri],
+                    "textDocument/didSave" => {
+                        let troubled = state.troubled_by(&uri);
+                        [vec![uri], troubled].concat()
+                    }
+                    _ => Vec::new(),
+                };
+                for uri in programs {
                     if let Some(root) = state.root_of(&document_path(&uri)) {
                         state.workspace.compile_in_background(client, &root, &uri);
                     }
@@ -1985,6 +2002,85 @@ mod tests {
         }
         drop(client);
         // The client is gone without saying so, which is no error to report.
+        let _ = thread.join();
+        Ok(())
+    }
+
+    /// What the compiler said about a file that a program imports is about the
+    /// text it read, and saving that file can solve what is wrong elsewhere.
+    #[test]
+    fn a_program_is_looked_at_again_when_a_file_it_imports_is_saved(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if nitpick_oracle::discover_npkc(None).is_none() {
+            nitpick_testkit::skipped("npkc");
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let [main, lib] =
+            ["main.npk", "lib.npk"].map(|name| workspace::path_to_file_uri(&root.join(name)));
+        let main_text = "mod:main;\nuse \"./between.npk\".*;\n\
+                         func:f = int32() never fails { pass raw one() + raw two(); };\n";
+        let lib_text = "mod:lib;\npub func:one = int32() never fails { pass gone; };\n";
+        std::fs::write(root.join("main.npk"), main_text)?;
+        std::fs::write(
+            root.join("between.npk"),
+            "mod:between;\npub use \"./lib.npk\".*;\n",
+        )?;
+        std::fs::write(root.join("lib.npk"), lib_text)?;
+        let (client, thread) = served(json!({
+            "capabilities": {},
+            "workspaceFolders": [{"uri": workspace::path_to_file_uri(&root), "name": "root"}],
+        }))?;
+        let tell = |method: &str, params: Value| {
+            let told = Notification::new(format!("textDocument/{method}"), params);
+            client.sender.send(told.into()).map_err(|e| e.to_string())
+        };
+        for (uri, text) in [(&main, main_text), (&lib, lib_text)] {
+            tell(
+                "didOpen",
+                json!({"textDocument": {"uri": uri, "text": text, "version": 1, "languageId": "nitpick"}}),
+            )?;
+        }
+        // What the client knows of the compiler's reports, by file.
+        let mut known: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut until = |uri: &str, what: &str, holds: &dyn Fn(&[String]) -> bool| {
+            while !known.get(uri).is_some_and(|said| holds(said)) {
+                let Message::Notification(report) =
+                    next(&client).map_err(|e| format!("{what}: {e}"))?
+                else {
+                    continue;
+                };
+                let found = report.params["diagnostics"]
+                    .as_array()
+                    .into_iter()
+                    .flatten();
+                let found = found.filter(|d| d["source"] == "npkc");
+                known.insert(
+                    report.params["uri"].as_str().unwrap_or_default().to_owned(),
+                    found.map(|d| d["message"].to_string()).collect(),
+                );
+            }
+            Ok::<_, String>(())
+        };
+        let about =
+            |name: &'static str| move |said: &[String]| said.iter().any(|m| m.contains(name));
+        until(&main, "the program's own problem", &about("two"))?;
+        until(&lib, "the problem in what it imports", &about("gone"))?;
+        let solved = "mod:lib;\n\npub func:one = int32() never fails { pass 1i32; };\n\
+                      pub func:two = int32() never fails { pass 2i32; };\n";
+        tell(
+            "didChange",
+            json!({"textDocument": {"uri": lib, "version": 2}, "contentChanges": [{"text": solved}]}),
+        )?;
+        until(
+            &lib,
+            "nothing about a text that is gone",
+            &<[String]>::is_empty,
+        )?;
+        tell("didSave", json!({"textDocument": {"uri": lib}}))?;
+        until(&main, "the program looked at again", &<[String]>::is_empty)?;
+        drop(client);
         let _ = thread.join();
         Ok(())
     }

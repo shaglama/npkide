@@ -287,6 +287,24 @@ impl<'a> Editor<'a> {
         &self.view
     }
 
+    /// Whether the file at `from` imports the one at `path`, also through
+    /// others.
+    pub fn imports(&self, from: &Path, path: &Path) -> bool {
+        let mut seen = HashSet::from([from.to_path_buf()]);
+        let mut next = vec![from.to_path_buf()];
+        while let Some(at) = next.pop() {
+            for import in self.view.imports(&at).iter().flat_map(|i| i.iter()) {
+                if import == path {
+                    return true;
+                }
+                if seen.insert(import.clone()) {
+                    next.push(import.clone());
+                }
+            }
+        }
+        false
+    }
+
     /// The files whose names can be asked for, and whether some were left out:
     /// those below the open folders, those open in the editor, and everything
     /// that one of these imports. Not all of them may be changed.
