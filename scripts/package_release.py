@@ -355,7 +355,8 @@ def build_linux_bundle(version: str, out_dir: Path) -> Path:
             )
         notices = npm_notices((
             "react", "react-dom", "scheduler", "dockview", "dockview-react", "dockview-core",
-            "monaco-editor", "@vscode/diff", "dompurify", "marked",
+            "monaco-editor", "@vscode/diff", "@xterm/xterm", "@xterm/addon-fit", "dompurify",
+            "marked",
         ))
         add_bytes_to_tar(tf, f"{bundle_name}/UI-NOTICES.txt", notices, 0o644)
         add_bytes_to_tar(tf, f"{bundle_name}/RUST-NOTICES.txt",

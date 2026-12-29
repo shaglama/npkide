@@ -74,6 +74,7 @@ import { changed, useWorkspace, type Document, type Watcher } from "./workspace.
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
 import { markProven } from "./proofUpdate.js";
+import { TerminalPane } from "./TerminalPane.js";
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 type Api = DockviewReadyEvent["api"];
@@ -109,6 +110,7 @@ const titles = {
   explorer: "Files",
   problems: "Problems",
   find: "Find",
+  terminal: "Terminal",
   failsafe: "Failsafe",
   borrows: "Borrows",
   limits: "Limits",
@@ -148,7 +150,8 @@ function layout(api: Api, preset: string, title: string) {
     if (id !== first) add(id, side, "within");
   }
   const bottom = add("problems", editor, "below");
-  for (const id of ["find", "diffopt", "debug", "settings"] as const) add(id, bottom, "within");
+  for (const id of ["find", "terminal", "diffopt", "debug", "settings"] as const)
+    add(id, bottom, "within");
   explorer.api.setActive();
   side.api.setActive();
   bottom.api.setActive();
@@ -392,6 +395,7 @@ export function App() {
   const activeChat = chat?.threadId === threadId ? chat : null;
   const [models, setModels] = useState<string[] | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+  const [terminalVisible, setTerminalVisible] = useState(false);
   const deciding = useRef(false);
   const path = active?.path ?? "";
   const dirty = !!active && changed(active);
@@ -425,7 +429,7 @@ export function App() {
     }
     if (id in titles) {
       const sideIds = ["failsafe", "borrows", "limits", "z3", "docs", "chat"];
-      const bottomIds = ["problems", "find", "diffopt", "debug", "settings"];
+      const bottomIds = ["problems", "find", "terminal", "diffopt", "debug", "settings"];
       const siblings = sideIds.includes(id) ? sideIds : bottomIds;
       const refPanel = siblings
         .map((s) => api.getPanel(s))
@@ -810,6 +814,18 @@ export function App() {
   }
   useEffect(() => {
     function keydown(e: KeyboardEvent) {
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key === "`") {
+        e.preventDefault();
+        if (document.querySelector("dialog[open]")) return;
+        const inTerminal = !!document.activeElement?.closest(".npk-terminal-pane");
+        if (inTerminal) {
+          latest.current.show("editor");
+          editor.current?.focus();
+        } else {
+          latest.current.show("terminal");
+        }
+        return;
+      }
       const command = onMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       if (!command || e.shiftKey || e.altKey || e.key.toLowerCase() !== "p") return;
       // Or the browser prints the page.
@@ -1155,6 +1171,15 @@ export function App() {
         {...finding}
         onQuery={(query) => void find(query)}
         onOpen={(row) => void goTo(row.relPath, row.line, row.col)}
+      />
+    ),
+    terminal: (
+      <TerminalPane
+        theme={theme}
+        online={online}
+        visible={terminalVisible}
+        workspaceRoot={workspaceRoot}
+        onStatus={setStatus}
       />
     ),
     failsafe: analysis?.failsafe ? (
@@ -1615,7 +1640,14 @@ export function App() {
             components={components}
             onReady={(e) => {
               dock.current = e.api;
+              const syncTerminal = () =>
+                setTerminalVisible(e.api.getPanel("terminal")?.api.isVisible ?? false);
+              e.api.onDidActivePanelChange(syncTerminal);
+              e.api.onDidLayoutChange(syncTerminal);
+              e.api.onDidAddPanel(syncTerminal);
+              e.api.onDidRemovePanel(syncTerminal);
               reset();
+              syncTerminal();
             }}
           />
         </panels.Provider>

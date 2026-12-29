@@ -13,6 +13,7 @@ export default defineConfig({
         // out lets the browser cache and parse them independently.
         manualChunks(id) {
           if (id.includes("monaco-editor")) return "monaco";
+          if (id.includes("@xterm")) return "xterm";
           if (id.includes("dockview")) return "dockview";
           if (id.includes("/react/") || id.includes("/react-dom/")) return "react";
           return undefined;
@@ -29,6 +30,7 @@ export default defineConfig({
       // pages get a random token injected by the daemon itself.
       "/api": {
         target: "http://127.0.0.1:43917",
+        ws: true,
         headers: { "x-nitpick-ui-token": process.env["NITPICKD_UI_TOKEN"] ?? "" },
       },
       "/mcp": "http://127.0.0.1:43917",
