@@ -120,6 +120,7 @@ try {
 
   // Ctrl+` opens/focuses the Terminal pane even from Problems tab.
   await tab("Problems").click();
+  await page.getByText("Diagnostics (", { exact: false }).waitFor();
   await page.keyboard.press("Control+`");
   await termPane.getByRole("button", { name: "+ Shell", exact: true }).waitFor();
   assert.ok((await stat(join(root, "created_from_term.txt"))).isFile());

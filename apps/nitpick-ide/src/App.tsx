@@ -261,6 +261,7 @@ function EditorPanel({
             cursorRef.current.textContent = `Ln ${pos.lineNumber}, Col ${pos.column}`;
           cursorCbRef.current?.(pos.lineNumber);
         }
+        events.current.onReady();
       }
     }
   }, [doc, editorRef, cursorRef]);
@@ -408,7 +409,10 @@ export function App() {
     const api = dock.current;
     if (!api) return;
     const panel = api.getPanel(id);
-    if (panel) return panel.api.setActive();
+    if (panel) {
+      if (id === "terminal") setTerminalVisible(true);
+      return panel.api.setActive();
+    }
     // Recover a closed editor or dock panel in its natural dock group.
     if (id === "editor") {
       api.addPanel({ id: "editor", component: "panel", title }).api.setActive();
@@ -451,6 +455,7 @@ export function App() {
           ...(position ? { position } : {}),
         })
         .api.setActive();
+      if (id === "terminal") setTerminalVisible(true);
     }
   };
   const reset = (name = preset) => {
@@ -696,6 +701,7 @@ export function App() {
     const focusOwner = document.activeElement;
     const typing =
       focusOwner instanceof HTMLElement &&
+      focusOwner.isConnected &&
       (focusOwner.tagName === "INPUT" ||
         focusOwner.tagName === "TEXTAREA" ||
         focusOwner.tagName === "SELECT" ||
@@ -814,10 +820,19 @@ export function App() {
   }
   useEffect(() => {
     function keydown(e: KeyboardEvent) {
-      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key === "`") {
+      if (
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key === "`" || e.code === "Backquote")
+      ) {
         e.preventDefault();
         if (document.querySelector("dialog[open]")) return;
-        const inTerminal = !!document.activeElement?.closest(".npk-terminal-pane");
+        const panel = dock.current?.getPanel("terminal");
+        const terminalShown = !!(panel && (panel.api.isVisible || panel.api.isActive));
+        const inTerminal =
+          terminalShown && !!document.activeElement?.closest(".npk-terminal-pane");
         if (inTerminal) {
           latest.current.show("editor");
           editor.current?.focus();
@@ -1640,8 +1655,10 @@ export function App() {
             components={components}
             onReady={(e) => {
               dock.current = e.api;
-              const syncTerminal = () =>
-                setTerminalVisible(e.api.getPanel("terminal")?.api.isVisible ?? false);
+              const syncTerminal = () => {
+                const p = e.api.getPanel("terminal");
+                setTerminalVisible(!!(p && (p.api.isVisible || p.api.isActive)));
+              };
               e.api.onDidActivePanelChange(syncTerminal);
               e.api.onDidLayoutChange(syncTerminal);
               e.api.onDidAddPanel(syncTerminal);
