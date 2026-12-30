@@ -66,6 +66,7 @@ impl DraftStore {
 
     /// Every draft, the one written last first.
     pub fn all(&self) -> ProtoResult<Vec<Draft>> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let entries = match fs::read_dir(&self.folder) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -153,23 +154,44 @@ impl DraftStore {
         if from_rel == to_rel {
             return Ok(());
         }
+        self.move_files(&[(from_rel.to_owned(), to_rel.to_owned())], || Ok(()))
+    }
+
+    /// Reserve the new names and copy drafts before moving the files. A
+    /// concurrent keep must see either the old set of paths or the new one.
+    /// Never remove the last copy of a draft, even if the disk move fails.
+    pub(crate) fn move_files(
+        &self,
+        moved: &[(String, String)],
+        rename: impl FnOnce() -> std::io::Result<()>,
+    ) -> ProtoResult<()> {
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let old_file = self.file_of(from_rel);
-        let Some(mut draft) = Self::read(&old_file)? else {
-            return Ok(());
-        };
-        draft.rel_path = to_rel.to_owned();
-        let new_file = self.file_of(to_rel);
-        fs::create_dir_all(&self.folder).map_err(storage)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.folder).map_err(storage)?;
-        serde_json::to_writer(&mut tmp, &draft).map_err(storage)?;
-        tmp.flush().map_err(storage)?;
-        tmp.as_file().sync_data().map_err(storage)?;
-        tmp.persist(&new_file).map_err(storage)?;
-        match fs::remove_file(&old_file) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(storage(e)),
-            _ => Ok(()),
+        let mut copied = Vec::new();
+        let result = (|| {
+            for (from, to) in moved {
+                self.check(to, "", None)?;
+                let old = self.file_of(from);
+                let Some(mut draft) = Self::read(&old)? else {
+                    continue;
+                };
+                draft.rel_path.clone_from(to);
+                let new = self.file_of(to);
+                let mut tmp = tempfile::NamedTempFile::new_in(&self.folder).map_err(storage)?;
+                serde_json::to_writer(&mut tmp, &draft).map_err(storage)?;
+                tmp.flush().map_err(storage)?;
+                tmp.as_file().sync_data().map_err(storage)?;
+                tmp.persist_noclobber(&new).map_err(storage)?;
+                copied.push((old, new));
+            }
+            rename().map_err(storage)
+        })();
+        for (old, new) in copied {
+            let obsolete = if result.is_ok() { old } else { new };
+            if let Err(e) = fs::remove_file(&obsolete) {
+                tracing::warn!("could not remove old draft {}: {e}", obsolete.display());
+            }
         }
+        result
     }
 }
 

@@ -46,4 +46,4 @@ For Z3 verification and build comparison, open the project in [Anvil](https://gi
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `nitpick.serverPath` | `nitpickd` | Path to the daemon. |
-| `nitpick.compilerDiagnostics` | `true` | Compile on open and save and enable failsafe inspection. |
+| `nitpick.compilerDiagnostics` | `true` | Compile on open, on save, and after a pause while typing (`toolchain.shadow_debounce_ms`), and enable failsafe inspection. |

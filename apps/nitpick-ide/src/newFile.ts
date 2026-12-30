@@ -23,6 +23,19 @@ function hiddenFolder(
   return null;
 }
 
+/** A folder may exist only in the editor, through a never-saved child. */
+function occupied(
+  name: string,
+  files: readonly string[],
+  dirs: readonly string[],
+  ignore?: string,
+): boolean {
+  return (
+    dirs.includes(name) ||
+    files.some((file) => file !== ignore && (file === name || file.startsWith(`${name}/`)))
+  );
+}
+
 function badSegments(parts: readonly string[]): boolean {
   return parts.some(
     (part) => part === "" || part === "." || part === ".." || part.includes("\\") || CONTROL_CHAR.test(part),
@@ -40,7 +53,7 @@ export function whyNotNamed(
   const parts = name.split("/");
   if (badSegments(parts)) return "Enter a path in this project, e.g. src/main.npk.";
   const file = parts.at(-1) ?? "";
-  if (name !== ignore && (files.includes(name) || dirs.includes(name))) {
+  if (name !== ignore && occupied(name, files, dirs, ignore)) {
     return `${name} exists already.`;
   }
   // Cannot place a file beneath an existing regular file.
@@ -70,7 +83,7 @@ export function whyNotFolder(
   if (ignore && name.startsWith(`${ignore}/`)) {
     return `Cannot move ${ignore} inside itself.`;
   }
-  if (name !== ignore && (files.includes(name) || dirs.includes(name))) {
+  if (name !== ignore && occupied(name, files, dirs, ignore)) {
     return `${name} exists already.`;
   }
   for (let i = 1; i < parts.length; i += 1) {

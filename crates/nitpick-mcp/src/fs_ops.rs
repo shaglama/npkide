@@ -105,6 +105,9 @@ pub(crate) struct DeleteReq {
     rel_path: String,
     #[serde(default)]
     recursive: bool,
+    /// Only these versions were covered by the confirmation in the page.
+    #[serde(default)]
+    known_drafts: BTreeMap<String, String>,
 }
 
 pub(crate) async fn api_delete(
@@ -155,7 +158,10 @@ pub(crate) async fn api_delete(
         }
         for file_rel in &deleted_files {
             state_bg.wb.remove_unsaved_buffer(file_rel);
-            let _ = state_bg.drafts.remove_any(file_rel);
+            if let Some(known) = req.known_drafts.get(file_rel) {
+                // A different draft belongs to another window and survives.
+                let _ = state_bg.drafts.forget(file_rel, known);
+            }
             if file_rel.ends_with(".npk") {
                 state_bg.names.forget(&root.join(file_rel));
             }
@@ -204,13 +210,18 @@ fn plan_entries(
 ) -> (Vec<Planned>, Vec<String>) {
     let (mut planned, mut outside) = (Vec::new(), Vec::new());
     let (files, _, _) = crate::transport::list_ws_files(root, state_dir);
-    for rel in files {
+    let mut manifests = std::collections::BTreeSet::new();
+    for rel in files.into_iter().chain(drafts.keys().cloned()) {
+        if let Some(folder) = rel.strip_suffix("nitpick.toml") {
+            if folder.is_empty() || folder.ends_with('/') {
+                manifests.insert(rel);
+            }
+        }
+    }
+    for rel in manifests {
         let Some(folder) = rel.strip_suffix("nitpick.toml") else {
             continue;
         };
-        if !(folder.is_empty() || folder.ends_with('/')) {
-            continue;
-        }
         let Some(text) = drafts
             .get(&rel)
             .cloned()
@@ -221,18 +232,41 @@ fn plan_entries(
         let Some((entry, span)) = nitpick_hir::manifest_entry(&text) else {
             continue;
         };
-        let named = rel_string(root, &normalise(&root.join(folder).join(&entry)));
-        let Some(now) = named.and_then(|named| moved.get(&named)) else {
+        // Never rewrite absolute paths (Unix `/...` or Windows `C:...`).
+        if Path::new(&entry).is_absolute()
+            || entry.starts_with('/')
+            || entry.starts_with('\\')
+            || entry.as_bytes().get(1) == Some(&b':')
+        {
+            continue;
+        }
+        let entry_unix = entry.replace('\\', "/");
+        let Some(named) = rel_string(root, &normalise(&root.join(folder).join(&entry_unix))) else {
             continue;
         };
-        let new_rel = moved.get(&rel).unwrap_or(&rel).clone();
-        let new_folder = new_rel.strip_suffix("nitpick.toml").unwrap_or_default();
+        let entry_moved = moved.get(&named);
+        let manifest_moved = moved.get(&rel);
+        if entry_moved.is_none() && manifest_moved.is_none() {
+            continue;
+        }
+        let now = entry_moved.unwrap_or(&named);
+        let new_rel = manifest_moved.unwrap_or(&rel).clone();
+        let Some(new_folder) = new_rel.strip_suffix("nitpick.toml") else {
+            continue;
+        };
         let Some(path) = now.strip_prefix(new_folder) else {
             outside.push(new_rel);
             continue;
         };
-        let dot = if entry.starts_with("./") { "./" } else { "" };
-        let path = format!("{dot}{path}");
+        let path = if entry.starts_with("./") {
+            format!("./{path}")
+        } else if entry.starts_with(".\\") {
+            format!(".\\{}", path.replace('/', "\\"))
+        } else if entry.contains('\\') && !entry.contains('/') {
+            path.replace('/', "\\")
+        } else {
+            path.to_owned()
+        };
         if path != entry {
             let new_text = nitpick_hir::manifest_string(&path, &text[span.clone()]);
             planned.push((rel, new_rel, text, vec![FileEdit { span, new_text }]));
@@ -378,15 +412,26 @@ pub(crate) async fn api_rename(
             not_updated.extend(outside);
         }
 
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        }
-        fs::rename(&from, &to).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        state_bg
+            .drafts
+            .move_files(&moved_pairs, || {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&from, &to)
+            })
+            .map_err(|e| match e {
+                nitpick_proto::error::NitpickProtoError::DiffBaseShaMismatch {
+                    rel_path, ..
+                } => (
+                    StatusCode::CONFLICT,
+                    format!("An unsaved draft already uses {rel_path}."),
+                ),
+                e => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            })?;
 
         for (old_rel, new_rel) in &moved_pairs {
             state_bg.wb.move_unsaved_buffer(old_rel, new_rel);
-            let _ = state_bg.drafts.move_path(old_rel, new_rel);
             if old_rel.ends_with(".npk") {
                 state_bg.names.forget(&root.join(old_rel));
             }

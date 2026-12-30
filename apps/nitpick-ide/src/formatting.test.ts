@@ -67,6 +67,9 @@ describe("a save", () => {
     const kept = " · kept its own layout";
     expect(await formatting.layOut(doc, neat)).toBe(kept);
     expect(doc.model.getValue()).toBe("a   = 1;\nb=2;\n");
+    // An external formatter did not save this window's own layout.
+    expect(await formatting.savesAs(doc, "a = 1;\nb = 2;\n", neat)).toBe(false);
+    expect(await formatting.savesAs(doc, doc.model.getValue(), neat)).toBe(true);
 
     expect(await formatting.format(doc, neat)).toMatch(/^Formatted/);
     expect(doc.model.getValue()).toBe("a = 1;\nb = 2;\n");
@@ -75,6 +78,13 @@ describe("a save", () => {
     expect(doc.model.getValue()).toBe("a = 1;\nb = 2;\nc = 3;\n");
 
     // Undo as far as the layout it had: that is what the person wants.
+    while (doc.model.getValue() !== "a   = 1;\nb=2;\n") await step(doc, "undo");
+    // Redoing restores the explicit format so saving formats again.
+    await step(doc, "redo");
+    expect(doc.model.getValue()).toBe("a = 1;\nb = 2;\n");
+    type(doc, "r=9;\n");
+    expect(await formatting.layOut(doc, neat)).toBe("");
+    expect(doc.model.getValue()).toBe("a = 1;\nb = 2;\nr = 9;\n");
     while (doc.model.getValue() !== "a   = 1;\nb=2;\n") await step(doc, "undo");
     type(doc, "d=4;\n");
     expect(await formatting.layOut(doc, neat)).toBe(kept);
@@ -110,6 +120,12 @@ describe("a save", () => {
     expect(doc.model.getValue()).toBe("a = 1;\nb=2;\nc=3;\n");
     expect(await formatting.format(doc, slow)).toMatch(/^Not formatted/);
     expect(doc.model.getValue()).toBe("a = 1;\nb=2;\nc=3;\nc=3;\n");
+    const slowRefuse = async () => {
+      type(doc, "x=1;\n");
+      return { error: "stale syntax error" };
+    };
+    expect(await formatting.layOut(doc, slowRefuse)).toBe("");
+    expect(await formatting.format(doc, slowRefuse)).toBe("Not formatted: the text changed meanwhile");
     expect(await formatting.format(doc, refuse)).toBe("Format refused · it would lose a token");
     // Only Nitpick files are formatted.
     const notes = open.add("notes.md", "a=1\n", "1");

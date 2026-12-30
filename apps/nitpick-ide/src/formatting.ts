@@ -13,9 +13,7 @@ async function asked(doc: Document, formatter: Formatter) {
   const { model } = doc;
   const version = model.getVersionId();
   const answer = await formatter(model.getValue());
-  return "error" in answer || (!model.isDisposed() && model.getVersionId() === version)
-    ? answer
-    : null;
+  return !model.isDisposed() && model.getVersionId() === version ? answer : null;
 }
 
 function take(doc: Document, text: string): void {
@@ -55,6 +53,11 @@ export async function savesAs(
   formatter: Formatter = formatForSave,
 ): Promise<boolean> {
   if (!doc.path.endsWith(".npk")) return false;
+  if (doc.model.isDisposed()) return false;
+  if (doc.model.getValue() === text) return true;
+  // A save would keep this layout, even if the external text happens to
+  // equal the formatter's output.
+  if (doc.formattedSince === null) return false;
   const answer = await asked(doc, formatter);
   return !!answer && !("error" in answer) && answer.formattedText === text;
 }

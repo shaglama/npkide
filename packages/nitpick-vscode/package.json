@@ -132,7 +132,7 @@
         "nitpick.compilerDiagnostics": {
           "type": "boolean",
           "default": true,
-          "description": "Compile the file with npkc when it is opened or saved and show the compiler's diagnostics. Needs npkc on PATH."
+          "description": "Compile the file with npkc on open, on save, and after a pause while typing (toolchain.shadow_debounce_ms), and show the compiler's diagnostics. Needs npkc on PATH."
         }
       }
     }

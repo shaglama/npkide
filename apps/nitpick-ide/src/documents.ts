@@ -196,10 +196,20 @@ export class Documents {
       away: null,
       formattedSince: formattedFrom(formatted),
     };
-    model.onDidChangeContent(({ changes, isEolChange, isUndoing }) => {
+    let restorableFormat: number | null = null;
+    model.onDidChangeContent(({ changes, isEolChange, isUndoing, isRedoing }) => {
+      const alt = model.getAlternativeVersionId();
+      if (doc.formattedSince !== null && doc.formattedSince > 0) {
+        restorableFormat = doc.formattedSince;
+      }
       // Undone past the formatting that a person had asked for.
-      if (isUndoing && model.getAlternativeVersionId() < (doc.formattedSince ?? 0))
+      if (isUndoing && alt < (doc.formattedSince ?? 0)) {
         doc.formattedSince = null;
+      } else if (isRedoing && doc.formattedSince === null && restorableFormat !== null && alt >= restorableFormat) {
+        doc.formattedSince = restorableFormat;
+      } else if (!isUndoing && !isRedoing && doc.formattedSince === null) {
+        restorableFormat = null;
+      }
       // Other line endings count as a change of all the text. They move
       // nothing in it.
       const moving = isEolChange ? [] : changes;

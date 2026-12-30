@@ -86,10 +86,12 @@ pub fn manifest_entry(text: &str) -> Option<(String, std::ops::Range<usize>)> {
 
 /// A path as the value of a key, in the quotes that `written` has if it can be.
 pub fn manifest_string(path: &str, written: &str) -> String {
-    if written.starts_with('\'') && !path.contains('\'') {
+    let literal_ok =
+        !path.contains('\'') && !path.chars().any(|c| (c < ' ' && c != '\t') || c == '\x7f');
+    if written.starts_with('\'') && literal_ok {
         return format!("'{path}'");
     }
-    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    toml_edit::Value::from(path).to_string()
 }
 
 /// The formatter widths the settings accept. A width given with one format
@@ -1085,5 +1087,21 @@ mod tests {
         // Nothing staged is left behind in the folder either.
         assert_eq!(fs::read_dir(&cfg_dir)?.count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn manifest_string_escapes_control_characters() {
+        for written in ["'src/main.npk'", "\"src/main.npk\""] {
+            for path in ["src/a\nb.npk", "src/a\rb.npk", "src/a\x1bb.npk"] {
+                let encoded = manifest_string(path, written);
+                let toml_text = format!("[build]\nentry = {encoded}\n");
+                let parsed = manifest_entry(&toml_text);
+                assert_eq!(
+                    parsed.as_ref().map(|(s, _)| s.as_str()),
+                    Some(path),
+                    "encoded {encoded} failed to parse back for {written}"
+                );
+            }
+        }
     }
 }

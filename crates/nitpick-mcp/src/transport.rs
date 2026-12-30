@@ -682,7 +682,10 @@ pub(crate) fn list_ws_files(root: &Path, state_dir: &Path) -> (Vec<String>, Vec<
                 if matches!(kind, Some("npk" | "toml" | "md")) {
                     if files.len() - others >= MAX_LISTED_FILES {
                         truncated = true;
-                        break 'folders;
+                        if others >= MAX_LISTED_FILES && dirs.len() >= MAX_LISTED_DIRS {
+                            break 'folders;
+                        }
+                        continue;
                     }
                 } else if others < MAX_LISTED_FILES {
                     others += 1;

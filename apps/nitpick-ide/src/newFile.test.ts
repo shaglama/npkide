@@ -50,6 +50,15 @@ describe("the name of a folder", () => {
   const files = ["nitpick.toml", "src/main.npk"];
   const dirs = ["src", "src/math"];
 
+  it("treats a folder containing only a scratch file as occupied", () => {
+    const scratch = ["lib/a.npk"];
+    const move = { ignorePath: "src" };
+    expect(whyNotFolder("lib", scratch, dirs, move)).toMatch(/exists already/);
+    expect(whyNotNamed("lib", scratch, dirs)).toMatch(/exists already/);
+    expect(whyNotNamed("lib", scratch, [], { ignorePath: "lib/a.npk" })).toBeNull();
+    expect(whyNotFolder("library", scratch, dirs, move)).toBeNull();
+  });
+
   it("allows valid folder paths and rejects invalid, colliding, or self-nested ones", () => {
     expect(whyNotFolder("lib", files, dirs)).toBeNull();
     expect(whyNotFolder("src/core/util", files, dirs)).toBeNull();

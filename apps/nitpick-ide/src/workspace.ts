@@ -378,8 +378,18 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         if ((await load(doc.path)) && doc.sha256 !== same)
           status(`${doc.path} changed on disk · this is its text now`);
       } else if (!doc.overtaken) {
+        const beforePath = doc.path;
+        const beforeSha = doc.sha256;
+        const stale = () =>
+          savePending.current ||
+          doc.model.isDisposed() ||
+          documents.get(beforePath) !== doc ||
+          doc.sha256 !== beforeSha;
         const disk = await fetchFile(doc.path);
-        if (disk && (await savesAs(doc, disk.content))) {
+        if (stale()) return;
+        const matches = disk ? await savesAs(doc, disk.content) : false;
+        if (stale()) return;
+        if (disk && matches) {
           documents.replace(doc, disk);
           status(`${doc.path} was saved in another window`);
         } else {
@@ -465,9 +475,10 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
       }
       return false;
     }
+    const reconnected = fromLink || (was !== null && was !== "reached");
     contact.current = "reached";
     setOnline(true);
-    if (fromLink || (was && was !== "reached")) status("Connected to nitpickd");
+    if (reconnected) status("Connected to nitpickd");
     setWorkspaceRoot(result.workspaceRoot);
     setFilesTruncated(result.truncated === true);
     let restored: Awaited<ReturnType<typeof restore>> = null;
@@ -505,8 +516,8 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
       else status("Empty workspace · create a file or load an example from Docs");
       if (restored.said) status(restored.said);
     }
-    // What could not be stored or checked before may work now.
-    keeper.back();
+    // What could not be stored or checked while disconnected may work now.
+    if (reconnected) keeper.back();
     keeper.watch(documents.drafts());
     for (const [doc, sha256] of before) {
       const now = result.onDisk?.[doc.path];
@@ -517,7 +528,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
       if (doc.overtaken || now !== expected) await follow(doc, now);
     }
     others?.found(result.onDisk ?? {});
-    watcher.back();
+    if (reconnected) watcher.back();
     return true;
   }, [documents, follow, keeper, open, restore, status, watcher]);
 
@@ -750,9 +761,11 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
           .filter(
             (d) => d.path === relPath || (entryKind === "dir" && d.path.startsWith(prefix)),
           );
-        await Promise.all(affected.map((d) => keeper.pause(d)));
-
-        const res = await deletePath(relPath, recursive);
+        const known = await Promise.all(affected.map((d) => keeper.pause(d)));
+        const knownDrafts = Object.fromEntries(
+          known.filter((d) => d.sha256).map((d) => [d.relPath, d.sha256]),
+        );
+        const res = await deletePath(relPath, recursive, knownDrafts);
         if ("error" in res) {
           for (const d of affected) keeper.resume(d, false);
           status(res.error);

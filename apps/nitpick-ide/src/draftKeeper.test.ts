@@ -231,6 +231,31 @@ describe("DraftKeeper", () => {
     expect(said).toEqual(["b.npk: nitpickd does not answer", "b.npk is kept"]);
   });
 
+  it("warns on close when undo returns to a draft being replaced or dropped", async () => {
+    const store = new Store();
+    const { file, drafts } = page(store);
+    type(file, "b");
+    await pass(500);
+    for (const drop of [false, true]) {
+      store.slow = true;
+      if (drop) await undo(file);
+      else type(file, "c");
+      await pass(500);
+      if (drop) await (file.model as unknown as { redo(): void }).redo();
+      else await undo(file);
+      expect(file.model.getValue()).toBe("ab");
+      expect(store.kept.get("a.npk")?.content).not.toBe("ab");
+      drafts.flush();
+      expect(drafts.unkept().length).toBe(1);
+      expect(drafts.has(file, hash("ab"))).toBe(false);
+      store.slow = false;
+      store.go();
+      await pass(500);
+      expect(store.kept.get("a.npk")?.content).toBe("ab");
+      expect(drafts.unkept()).toEqual([]);
+    }
+  });
+
   it("stores the newest text after one that was on its way", async () => {
     const store = new Store();
     const { file } = page(store);
@@ -436,5 +461,42 @@ describe("DraftKeeper", () => {
     all.closeAll();
     await pass(60_000);
     expect(store.asked).toEqual([]);
+  });
+
+  it("clears saving on forget, retries unreachable drops, and persists scratch moves safely", async () => {
+    const store = new Store();
+    const { file, all, drafts } = page(store);
+    type(file, "b");
+    await pass(500);
+    expect(store.kept.has("a.npk")).toBe(true);
+
+    // Pause then forget while store is unreachable: back() must retry dropping.
+    await drafts.pause(file);
+    store.reachable = false;
+    drafts.forget(file);
+    await pass(0);
+    expect(store.kept.has("a.npk")).toBe(true);
+    store.reachable = true;
+    drafts.back();
+    await pass(500);
+    expect(store.kept.has("a.npk")).toBe(false);
+
+    // Scratch move keeps the old stored draft until the new path is stored.
+    const scratch = all.add("scratch.npk", "mod:scratch;\n", null);
+    drafts.watch(all.drafts());
+    await pass(500);
+    expect(store.kept.has("scratch.npk")).toBe(true);
+    store.reachable = false;
+    await drafts.pause(scratch);
+    all.move(scratch, "moved.npk");
+    drafts.moved(scratch, "moved.npk", false);
+    await pass(0);
+    // While nitpickd is unreachable, the old stored copy must still exist!
+    expect(store.kept.has("scratch.npk")).toBe(true);
+    store.reachable = true;
+    drafts.back();
+    await pass(500);
+    expect(store.kept.has("scratch.npk")).toBe(false);
+    expect(store.kept.get("moved.npk")?.content).toBe("mod:scratch;\n");
   });
 });

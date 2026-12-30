@@ -22,8 +22,8 @@ local function attach_buffer(bufnr, opts)
     name = "nitpickd",
     cmd = opts.cmd or { "nitpickd", "--lsp" },
     root_dir = resolve_root(bufnr),
-    -- Compiler diagnostics on open and save; `compiler_diagnostics = false` keeps
-    -- the server to lexical checks.
+    -- Compiler diagnostics on open, save, and while typing (shadow_debounce_ms);
+    -- `compiler_diagnostics = false` keeps the server to lexical checks.
     init_options = { compilerDiagnostics = opts.compiler_diagnostics ~= false },
   }, { bufnr = bufnr })
 end
