@@ -303,6 +303,7 @@ async fn run_http_server(
         }
         hello.push(format!("  Session file : {}", session.display()));
     }
+    let terminal_shutdown = state.terminal.clone();
     let router = build_router(state.clone());
     let http = async {
         let Some(listener) = tcp else {
@@ -325,6 +326,7 @@ async fn run_http_server(
         Ok(false) => Err(std::io::Error::other("stdout is closed; not serving")),
         Err(e) => Err(e),
     };
+    terminal_shutdown.shutdown_all();
     if let Some((path, session, secret)) = &session {
         remove_session_and_token_files(&workspace, path, session, secret);
     }

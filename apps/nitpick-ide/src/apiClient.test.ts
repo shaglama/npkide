@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adoptUiToken,
   analyzeCode,
+  attachTerminalSession,
   createFolder,
+  createTerminalSession,
   deletePath,
+  deleteTerminalSession,
   dropDraft,
   evalLimitSamples,
   fetchChat,
@@ -13,8 +16,10 @@ import {
   fetchOllamaModels,
   formatCode,
   keepDraft,
+  listTerminalSessions,
   renamePath,
   saveFile,
+  terminalWsUrl,
 } from "./apiClient.js";
 
 /** A tab's sessionStorage, address and history, as far as the client uses them. */
@@ -350,5 +355,40 @@ describe("filesystem explorer routes", () => {
     expect(await fetchFileResult("blob.bin")).toEqual({
       error: "blob.bin is binary (not UTF-8 text) and cannot be opened in the editor",
     });
+  });
+});
+
+describe("terminal routes", () => {
+  it("lists, creates, attaches, deletes sessions and builds WebSocket URLs", async () => {
+    const info = {
+      sessionId: "abc123",
+      shell: "/bin/bash",
+      cwd: "/ws",
+      cols: 100,
+      rows: 30,
+      exited: false,
+      exitCode: null,
+    };
+    answerWith(200, JSON.stringify({ sessions: [info] }), "application/json");
+    expect(await listTerminalSessions()).toEqual([info]);
+
+    answerWith(200, JSON.stringify({ ...info, ticket: "tok99" }), "application/json");
+    expect(await createTerminalSession(100, 30)).toEqual({ ...info, ticket: "tok99" });
+    const [url, init] = vi.mocked(fetch).mock.calls[0]!;
+    expect(url).toBe("/api/workbench/terminal/sessions");
+    expect(JSON.parse(String(init?.body))).toEqual({ cols: 100, rows: 30 });
+
+    answerWith(200, JSON.stringify({ ...info, ticket: "tok100" }), "application/json");
+    expect(await attachTerminalSession("abc123")).toEqual({ ...info, ticket: "tok100" });
+
+    stubTab("http://127.0.0.1:4317/");
+    vi.stubGlobal("location", { protocol: "http:", host: "127.0.0.1:4317" });
+    expect(terminalWsUrl("abc123", "tok100")).toBe(
+      "ws://127.0.0.1:4317/api/workbench/terminal/ws/abc123?ticket=tok100",
+    );
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
+    expect(await deleteTerminalSession("abc123")).toBe(true);
+    expect(vi.mocked(fetch).mock.calls[0]?.[1]?.keepalive).toBe(true);
   });
 });

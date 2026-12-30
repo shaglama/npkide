@@ -7,6 +7,7 @@ pub mod doctor;
 mod drafts;
 mod fs_ops;
 mod names;
+pub mod terminal;
 pub mod tools;
 pub mod transport;
 
@@ -16,6 +17,7 @@ pub use crate::auth::{
 };
 pub use crate::drafts::{Draft, DraftStore};
 pub use crate::names::Names;
+pub use crate::terminal::TerminalManager;
 pub use crate::transport::{build_router, workbench_link, AppState, UI_TOKEN_HEADER};
 pub use nitpick_hir::apply_user_toolchain;
 
@@ -1359,6 +1361,139 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{del}");
         assert!(!dir.path().join("src/math").exists());
         assert_eq!(del["files"], json!(["src/math/calc.npk"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_routes_enforce_workbench_auth_tickets_and_origin(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+
+        // MCP bearer / missing workbench token cannot create or list terminals.
+        let (st, _) = post_json(
+            &app,
+            "wrong-token",
+            "/api/workbench/terminal/sessions",
+            "{}".to_owned(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let unauth_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/workbench/terminal/sessions")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(unauth_list.status(), StatusCode::UNAUTHORIZED);
+
+        // Create a real PTY session with valid workbench token.
+        let (st, created) = post_json(
+            &app,
+            &token,
+            "/api/workbench/terminal/sessions",
+            json!({"cols": 90, "rows": 28}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{created}");
+        let session_id = created["sessionId"].as_str().unwrap_or("");
+        let ticket = created["ticket"].as_str().unwrap_or("");
+        assert!(!session_id.is_empty());
+        assert!(!ticket.is_empty());
+        assert_eq!(
+            created["cwd"].as_str(),
+            Some(dir.path().to_string_lossy().as_ref())
+        );
+        assert_eq!(created["cols"], 90);
+        assert_eq!(created["rows"], 28);
+
+        // WebSocket endpoint refuses missing/wrong ticket and cross-site Origin.
+        let missing_ticket = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/workbench/terminal/ws/{session_id}"))
+                    .header("host", "127.0.0.1:4317")
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(missing_ticket.status(), StatusCode::UNAUTHORIZED);
+
+        let evil_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/workbench/terminal/ws/{session_id}?ticket={ticket}"
+                    ))
+                    .header("host", "127.0.0.1:4317")
+                    .header("origin", "https://evil.example")
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+        // List sessions shows our active session.
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/workbench/terminal/sessions")
+                    .header(UI_TOKEN_HEADER, &token)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 1024 * 1024).await?,
+        )?;
+        assert_eq!(list_body["sessions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(list_body["sessions"][0]["sessionId"], session_id);
+
+        // Attach issues a fresh ticket.
+        let (st, attached) = post_json(
+            &app,
+            &token,
+            &format!("/api/workbench/terminal/sessions/{session_id}/attach"),
+            "{}".to_owned(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{attached}");
+        let ticket2 = attached["ticket"].as_str().unwrap_or("");
+        assert!(!ticket2.is_empty());
+        assert_ne!(ticket2, ticket);
+
+        // Deleting terminates and removes the session.
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/workbench/terminal/sessions/{session_id}"))
+                    .header(UI_TOKEN_HEADER, &token)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        // Subsequent attach returns 404.
+        let (st, _) = post_json(
+            &app,
+            &token,
+            &format!("/api/workbench/terminal/sessions/{session_id}/attach"),
+            "{}".to_owned(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::NOT_FOUND);
         Ok(())
     }
 }

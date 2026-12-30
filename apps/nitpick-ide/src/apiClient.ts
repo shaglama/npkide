@@ -785,3 +785,83 @@ export async function fetchReveal(): Promise<RevealRequest | null | undefined> {
     return undefined;
   }
 }
+
+export interface TerminalSessionInfo {
+  readonly sessionId: string;
+  readonly shell: string;
+  readonly cwd: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly exited: boolean;
+  readonly exitCode: number | null;
+}
+
+export interface TerminalTicket extends TerminalSessionInfo {
+  readonly ticket: string;
+}
+
+export async function listTerminalSessions(): Promise<
+  readonly TerminalSessionInfo[] | { readonly error: string }
+> {
+  try {
+    const res = await apiFetch("/api/workbench/terminal/sessions");
+    if (!res.ok) return { error: await refusal(res, "Could not list terminals") };
+    return ((await res.json()) as { sessions: TerminalSessionInfo[] }).sessions;
+  } catch {
+    return { error: "Could not reach nitpickd" };
+  }
+}
+
+export async function createTerminalSession(
+  cols?: number,
+  rows?: number,
+): Promise<TerminalTicket | { readonly error: string }> {
+  try {
+    const res = await apiFetch("/api/workbench/terminal/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...(cols !== undefined ? { cols } : {}),
+        ...(rows !== undefined ? { rows } : {}),
+      }),
+    });
+    if (!res.ok) return { error: await refusal(res, "Could not start terminal") };
+    return (await res.json()) as TerminalTicket;
+  } catch {
+    return { error: "Could not start terminal. Check your connection to nitpickd." };
+  }
+}
+
+export async function attachTerminalSession(
+  sessionId: string,
+): Promise<TerminalTicket | { readonly error: string }> {
+  try {
+    const res = await apiFetch(
+      `/api/workbench/terminal/sessions/${encodeURIComponent(sessionId)}/attach`,
+      { method: "POST" },
+    );
+    if (!res.ok) return { error: await refusal(res, "Could not attach to terminal") };
+    return (await res.json()) as TerminalTicket;
+  } catch {
+    return { error: "Could not reach nitpickd" };
+  }
+}
+
+export async function deleteTerminalSession(sessionId: string): Promise<boolean> {
+  try {
+    const res = await apiFetch(
+      `/api/workbench/terminal/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE", keepalive: true },
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function terminalWsUrl(sessionId: string, ticket: string): string {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const id = encodeURIComponent(sessionId);
+  const q = encodeURIComponent(ticket);
+  return `${proto}//${location.host}/api/workbench/terminal/ws/${id}?ticket=${q}`;
+}

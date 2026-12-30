@@ -1037,3 +1037,45 @@ body,
   color: var(--err);
   border-color: rgba(248, 113, 113, 0.5);
 }
+
+.npk-terminal-pane {
+  padding: 6px 8px 8px;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.npk-terminal-bar {
+  padding-bottom: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.npk-terminal-tabs,
+.npk-terminal-actions {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.npk-terminal-tab-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.npk-terminal-host {
+  flex: 1;
+  min-height: 80px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  padding: 4px 6px;
+}
+
+.npk-terminal-host .xterm {
+  height: 100%;
+}
+
+.npk-terminal-host .xterm-viewport {
+  overflow-y: auto !important;
+}
