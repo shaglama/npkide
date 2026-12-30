@@ -127,19 +127,17 @@ pub(crate) fn rename(state: &LspState, params: &Value) -> Result<Value, (i32, St
     // As it was typed: a blank around it is a slip and no part of the name.
     let new = params["newName"].as_str().unwrap_or_default().trim();
     let editor = state.editor(&at.folders);
-    let places = editor
-        .rename(&at.path, at.offset, new)
+    let files = editor
+        .rename_files(&at.path, at.offset, new, |path, text, places| {
+            let lines = LineIndex::new(text);
+            let edits = places
+                .iter()
+                .map(|p| json!({"range": range_in(&lines, &p.span), "newText": new}))
+                .collect();
+            (state.uri_for(path), Value::Array(edits))
+        })
         .map_err(|why| (REQUEST_FAILED, why))?;
-    let mut changes = serde_json::Map::new();
-    for (range, place) in ranges(&editor, &places).into_iter().zip(&places) {
-        let edits = changes
-            .entry(state.uri_for(&place.path))
-            .or_insert_with(|| json!([]));
-        if let Some(edits) = edits.as_array_mut() {
-            edits.push(json!({"range": range, "newText": new}));
-        }
-    }
-    Ok(state.workspace_edit(changes))
+    Ok(state.workspace_edit(files))
 }
 
 pub(crate) fn workspace_symbols(state: &LspState, query: &str) -> Vec<Value> {

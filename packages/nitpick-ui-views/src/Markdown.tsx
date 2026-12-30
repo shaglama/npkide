@@ -39,7 +39,7 @@ const NAMED: Readonly<Record<string, string>> = {
 function plain(text: string): string {
   return text.replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|(\w+));/gi, (all, dec, hex, name) => {
     const code = dec ? Number(dec) : hex ? Number.parseInt(hex, 16) : null;
-    if (code === null) return NAMED[name] ?? all;
+    if (code === null) return Object.hasOwn(NAMED, name) ? NAMED[name]! : all;
     return code <= 0x10ffff ? String.fromCodePoint(code) : all;
   });
 }
@@ -82,6 +82,7 @@ function read(text: string, message: boolean, inline: boolean): readonly Token[]
 interface Page {
   readonly message: boolean;
   readonly onFollow: MarkdownProps["onFollow"];
+  readonly inLink?: boolean;
 }
 
 function all(tokens: readonly Token[] | undefined, page: Page, depth: number): ReactNode[] {
@@ -99,7 +100,7 @@ function Link({
   onFollow: MarkdownProps["onFollow"];
   children: ReactNode;
 }) {
-  const target = plain(href);
+  const target = plain(href).replace(/^[\s\u0000-\u001f]+|[\s\u0000-\u001f]+$/g, "");
   if (/^https?:\/\//i.test(target)) {
     return (
       <a href={target} title={target} target="_blank" rel="noreferrer">
@@ -107,8 +108,12 @@ function Link({
       </a>
     );
   }
-  // Any other scheme, such as `javascript:`, is not a link.
-  if (!onFollow || /^[a-z][a-z\d+.-]*:/i.test(target)) return <>{children}</>;
+  // Any other scheme, such as `javascript:`, is not a link, while a top-level
+  // `file.ext:line(:col)` reference is allowed.
+  const isScheme =
+    /^[a-z][a-z\d+.-]*:/i.test(target) &&
+    !/^[^/\\:]+\.[a-z\d]+:\d+(?:[:-]\d+)*$/i.test(target);
+  if (!onFollow || !target || isScheme) return <>{children}</>;
   return (
     <button type="button" className="npk-link-btn" title={target} onClick={() => onFollow(target)}>
       {children}
@@ -149,7 +154,11 @@ function Part({ token, page, depth }: { token: MarkedToken; page: Page; depth: n
           )}
         </li>
       ));
-      return token.ordered ? <ol start={token.start || 1}>{items}</ol> : <ul>{items}</ul>;
+      return token.ordered ? (
+        <ol start={typeof token.start === "number" ? token.start : 1}>{items}</ol>
+      ) : (
+        <ul>{items}</ul>
+      );
     }
     case "table":
       return (
@@ -198,17 +207,20 @@ function Part({ token, page, depth }: { token: MarkedToken; page: Page; depth: n
       if (!token.text.trim()) return <>{token.raw}</>;
       return (
         <Link href={token.href} onFollow={page.onFollow}>
-          {inner(token.tokens)}
+          {all(token.tokens, { ...page, inLink: true }, depth)}
         </Link>
       );
-    case "image":
+    case "image": {
       // Never loaded: a picture in a message would tell its server that it
       // was read, and carry whatever its address holds.
+      const label = plain(token.text) || plain(token.href);
+      if (page.inLink) return <>{label}</>;
       return (
         <Link href={token.href} onFollow={undefined}>
-          {plain(token.text) || token.href}
+          {label}
         </Link>
       );
+    }
     case "html": {
       // `List<int32>` outside of code counts as HTML, so it shows as it is.
       if (/^<br\s*\/?>$/i.test(token.raw.trim())) return <br />;

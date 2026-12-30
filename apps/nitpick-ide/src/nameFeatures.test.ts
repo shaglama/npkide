@@ -103,7 +103,7 @@ describe("a rename", () => {
             { range: range(2, 1, 6), newText: newName },
           ],
         },
-        { relPath: "b.npk", edits: [{ range: range(1, 6, 11), newText: newName }] },
+        { relPath: "b.npk", sha256: "1", edits: [{ range: range(1, 6, 11), newText: newName }] },
       ],
     };
     const at = new monaco.Position(1, 6);
@@ -140,6 +140,23 @@ describe("a rename", () => {
     await rename("double");
     expect(text("a.npk")).toBe("raw twice(1);\ntwice");
     expect(said).toEqual(["b.npk changed meanwhile. Nothing was renamed; try again."]);
+  });
+
+  it("rejects a new disk revision even if the old ranges still spell the name", async () => {
+    documents.add("b.npk", "func:twice = 1;\nraw twice(2);", "2");
+    await rename("double");
+    expect(text("a.npk")).toBe("raw twice(1);\ntwice");
+    expect(documents.drafts()).toHaveLength(0);
+    expect(said[0]).toMatch(/b.npk changed meanwhile/);
+  });
+
+  it("changes nothing if a target tab was closed while waiting", async () => {
+    disk = { "b.npk": "func:twice = 1;" };
+    const pending = rename("double");
+    documents.close(documents.get("a.npk")!);
+    await pending;
+    expect(documents.drafts()).toHaveLength(0);
+    expect(said[0]).toMatch(/a.npk changed meanwhile/);
   });
 
   it("changes nothing when something was typed while it was worked out", async () => {

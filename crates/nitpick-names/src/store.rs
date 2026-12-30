@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use nitpick_hir::is_filled_by_tools;
-use nitpick_syntax::string_value;
+use nitpick_syntax::file_imports;
 
 use crate::editor::Kind;
 use crate::file::{DeclKind, FileNames, Span};
@@ -140,6 +140,8 @@ pub struct Listing {
     pub files: Vec<PathBuf>,
     /// There are more files than are looked at.
     pub incomplete: bool,
+    /// A directory or entry that could not be inspected.
+    pub unreadable: Option<PathBuf>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -166,9 +168,14 @@ impl Store {
     /// The Nitpick files below `folders`. What was found is good for a second:
     /// one keystroke asks several questions.
     pub fn list(&self, folders: &[PathBuf]) -> Arc<Listing> {
+        self.list_files(folders, false)
+    }
+
+    /// A rename must see even an unannounced file created since completion.
+    pub(crate) fn list_files(&self, folders: &[PathBuf], refresh: bool) -> Arc<Listing> {
         let mut listed = locked(&self.listed);
         if let Some(last) = listed.as_ref() {
-            if last.folders == folders && last.at.elapsed() < Duration::from_secs(1) {
+            if !refresh && last.folders == folders && last.at.elapsed() < Duration::from_secs(1) {
                 return Arc::clone(&last.found);
             }
         }
@@ -258,7 +265,8 @@ impl Store {
                 return Some(Arc::clone(imports));
             }
         }
-        let imports: Imports = may_import(path, self.body(path)?.1.text()).into();
+        let (stamp, body) = self.body(path)?;
+        let imports: Imports = may_import(path, body.text()).into();
         locked(&self.imports).insert(path.to_path_buf(), (stamp, Arc::clone(&imports)));
         Some(imports)
     }
@@ -272,7 +280,8 @@ impl Store {
         }
         // The names of every file of a project are not kept for this: they
         // would push out those of the program that is being worked on.
-        let symbols = match self.body(path)?.1 {
+        let (stamp, body) = self.body(path)?;
+        let symbols = match body {
             Body::Names(names) => symbols_of(&names),
             Body::Text(text) => symbols_of(&FileNames::read(&*text)),
         };
@@ -337,16 +346,22 @@ fn source_files(folders: &[PathBuf], max_files: usize) -> Listing {
     let mut open: VecDeque<PathBuf> = folders.iter().cloned().collect();
     while let Some(folder) = open.pop_front() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
+            found.unreadable.get_or_insert(folder);
             continue;
         };
         let mut below = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                found.unreadable.get_or_insert_with(|| folder.clone());
+                continue;
+            };
             if entries_left == 0 || found.files.len() >= max_files {
                 found.incomplete = true;
                 break;
             }
             entries_left -= 1;
             let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
+                found.unreadable.get_or_insert_with(|| entry.path());
                 continue;
             };
             if kind.is_dir() {
@@ -378,43 +393,16 @@ pub(crate) fn passed_over(parent: &Path, name: &str) -> Option<String> {
         .then(|| format!("lies in `{name}`, which other programs fill"))
 }
 
-/// The files that a text may import, found without reading its names. An import
-/// in a comment counts too: this only says where to look.
+/// The same import paths as compiler staging, including comments between
+/// tokens, escaped filenames and the empty body form of a sibling module.
 fn may_import(path: &Path, text: &str) -> Vec<PathBuf> {
     let Some(folder) = path.parent() else {
         return Vec::new();
     };
-    let of_word = |c: char| c.is_alphanumeric() || c == '_';
-    let words = |word: &'static str| {
-        let starts = text.match_indices(word).map(|(at, _)| at);
-        starts
-            .filter(move |&at| !text[..at].ends_with(of_word))
-            .map(move |at| text[at + word.len()..].trim_start())
-    };
-    let mut found = Vec::new();
-    // `use "./shapes.npk"…`
-    for behind in words("use") {
-        let quoted = behind
-            .strip_prefix('"')
-            .and_then(|rest| rest.find(['"', '\n']));
-        let written = quoted.and_then(|end| string_value(behind.get(..end + 2)?));
-        let Some(written) = written else { continue };
-        if ["./", "../", "/"].iter().any(|s| written.starts_with(s)) {
-            found.push(normalise(&folder.join(written)));
-        }
-    }
-    // `mod:shapes;` loads `shapes.npk` or `shapes/mod.npk`.
-    for behind in words("mod") {
-        let Some(named) = behind.strip_prefix(':').map(str::trim_start) else {
-            continue;
-        };
-        let end = named.find(|c| !of_word(c)).unwrap_or(named.len());
-        let (name, rest) = named.split_at(end);
-        if !name.is_empty() && rest.trim_start().starts_with(';') {
-            found.push(folder.join(format!("{name}.npk")));
-            found.push(folder.join(name).join("mod.npk"));
-        }
-    }
+    let mut found: Vec<_> = file_imports(text)
+        .into_iter()
+        .map(|written| normalise(&folder.join(written)))
+        .collect();
     found.sort_unstable();
     found.dedup();
     found
@@ -504,9 +492,20 @@ impl View<'_> {
         }
     }
 
-    /// Whether there is a file at `path`, open or on disk.
+    /// Whether there is a file at `path`, open or on disk, even if it is too
+    /// large or unreadable (so callers such as rename can detect that it could
+    /// not be read instead of silently ignoring it).
     pub(crate) fn exists(&self, path: &Path) -> bool {
-        self.open.text(path).is_some() || self.store.stamp(path).is_some()
+        if self.open.text(path).is_some() {
+            return true;
+        }
+        if !path.is_absolute() {
+            return false;
+        }
+        match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file(),
+            Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        }
     }
 
     /// What a file declares outside its functions.
@@ -687,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_are_found_at_a_glance() {
+    fn file_imports_skip_the_header_and_keep_relative_paths() {
         let text = "mod:main;\nuse \"./a.npk\".*; use\n  \"../lib/b.npk\" as b;\n\
                     pub use \"/abs/c.npk\".{x};\nmod:shapes ;\nmod : apart;\n\
                     mod:inline = { use \"./\\x64.npk\".*; };\n\
@@ -704,8 +703,6 @@ mod tests {
                 "/p/src/apart/mod.npk",
                 "/p/src/apart.npk",
                 "/p/src/d.npk",
-                "/p/src/main/mod.npk",
-                "/p/src/main.npk",
                 "/p/src/shapes/mod.npk",
                 "/p/src/shapes.npk",
             ]
@@ -761,6 +758,10 @@ mod tests {
         );
         // A local is in its own file.
         assert_eq!(renamed(1, "n)"), Ok(2));
+        // The name index cannot read the whole of this source file.
+        fs::File::create(tmp.path().join("other.npk"))?.set_len(MAX_FILE + 1)?;
+        assert!(renamed(2, "used").is_err_and(|why| why.contains("other.npk")));
+        assert_eq!(renamed(2, "n)"), Ok(2));
         Ok(())
     }
 }

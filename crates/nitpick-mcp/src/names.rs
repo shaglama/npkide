@@ -245,27 +245,22 @@ impl Asked {
 
     fn rename(&self, offset: usize, new: &str) -> Value {
         let editor = self.editor();
-        let places = match editor.rename(&self.path, offset, new) {
-            Ok(places) => places,
-            Err(why) => return json!({"refused": why}),
-        };
-        let edits = editor.at_each(
-            &places,
-            |_, lines, span| json!({"range": range(lines, span), "newText": new}),
-        );
-        let mut files: BTreeMap<&Path, Vec<Value>> = BTreeMap::new();
-        for (place, edit) in places.iter().zip(edits) {
-            // All of the places are changed or none of them.
-            let Some(edit) = edit else {
-                let path = self.shown(&place.path);
-                return json!({"refused": format!("{path} cannot be read any more.")});
-            };
-            files.entry(&place.path).or_default().push(edit);
+        let files = editor.rename_files(&self.path, offset, new, |path, text, places| {
+            let lines = LineIndex::new(text);
+            let edits: Vec<_> = places
+                .iter()
+                .map(|p| json!({"range": range(&lines, &p.span), "newText": new}))
+                .collect();
+            json!({
+                "relPath": self.shown(path),
+                "sha256": nitpick_wb_ipc::sha256_hex(text),
+                "edits": edits,
+            })
+        });
+        match files {
+            Ok(files) => json!({"files": files}),
+            Err(why) => json!({"refused": why}),
         }
-        let files = files
-            .into_iter()
-            .map(|(path, edits)| json!({"relPath": self.shown(path), "edits": edits}));
-        json!({"files": files.collect::<Vec<_>>()})
     }
 
     fn find(&self, query: &str) -> Value {

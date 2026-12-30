@@ -104,6 +104,8 @@ export interface FoundName {
 
 export interface FileEdits {
   readonly relPath: string;
+  /** Hash of the source the daemon used for these edits. */
+  readonly sha256: string;
   readonly edits: readonly TextEditHunk[];
 }
 

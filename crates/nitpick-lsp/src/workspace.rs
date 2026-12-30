@@ -118,6 +118,9 @@ pub struct Published {
     /// Latest text of every open document, by URI.
     texts: BTreeMap<String, String>,
     versions: BTreeMap<String, Value>,
+    /// Incremented whenever an already-open document's text changes, so
+    /// imported files opened and edited mid-compile drop stale disk diagnostics.
+    edit_gen: BTreeMap<String, u64>,
     /// Diagnostics by entry file, then target URI. Two open programs can
     /// report on the same imported module without clearing each other. A
     /// target whose text was edited since has none, and its entry stays.
@@ -420,7 +423,8 @@ impl Published {
     }
 
     /// What a run on the entry file `uri` found, by the file it is about.
-    /// `read` holds the versions of the open files whose text the run read.
+    /// `read` holds the versions of the open files whose text the run read,
+    /// and `read_gen` their edit generation at compile start.
     fn by_file(
         &self,
         root: &Path,
@@ -428,6 +432,7 @@ impl Published {
         uri: &str,
         found: &[CompilerDiagnostic],
         read: &BTreeMap<String, Value>,
+        read_gen: &BTreeMap<String, u64>,
     ) -> BTreeMap<String, Vec<Value>> {
         let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for diag in found {
@@ -444,11 +449,14 @@ impl Published {
                 on_disk.as_deref()
             };
             // A file that was typed in while the compiler ran is no longer
-            // the one it speaks of.
-            let edited = match (read.get(&target), self.versions.get(&target)) {
-                (Some(read), Some(now)) => read != now,
-                _ => false,
-            };
+            // the one it speaks of, including one opened and edited mid-run.
+            let gen_changed = read_gen.get(&target).copied().unwrap_or(0)
+                != self.edit_gen.get(&target).copied().unwrap_or(0);
+            let edited = gen_changed
+                || match (read.get(&target), self.versions.get(&target)) {
+                    (Some(read), Some(now)) => read != now,
+                    _ => false,
+                };
             let known = by_file.entry(target).or_default();
             if !edited {
                 known.push(compiler_diagnostic(diag, text));
@@ -558,6 +566,7 @@ impl SharedWorkspace {
             // What other programs reported in this file is about other text
             // now. A file that is only opened is as they read it.
             if before.is_some_and(|before| before != text) {
+                *state.edit_gen.entry(uri.to_owned()).or_default() += 1;
                 let others = state.reports.values_mut();
                 others.filter_map(|r| r.get_mut(uri)).for_each(Vec::clear);
             }
@@ -570,7 +579,6 @@ impl SharedWorkspace {
             // report would be published for a file that is not open.
             state.run_again.remove(uri);
         }
-        let closed = text.is_none();
         for other in stale.keys().filter(|o| o.as_str() != uri) {
             publish(&state, out, other)?;
         }
@@ -579,9 +587,7 @@ impl SharedWorkspace {
         }
         let published = publish(&state, out, uri);
         drop(state);
-        if closed {
-            self.debounce.cancel(uri);
-        }
+        self.debounce.cancel(uri);
         published
     }
 
@@ -643,7 +649,15 @@ impl SharedWorkspace {
         if discover_npkc(None).is_none() {
             return;
         }
-        let Some((run, stop)) = self.lock().begin_run(uri) else {
+        let started = {
+            let mut state = self.lock();
+            if state.texts.contains_key(uri) {
+                state.begin_run(uri)
+            } else {
+                None
+            }
+        };
+        let Some((run, stop)) = started else {
             return;
         };
         // Should the compiler run panic, or its thread never start, the file
@@ -698,7 +712,7 @@ impl RunGuard {
         // away, so it ends here without running the compiler; a save made
         // meanwhile gets its run now. Otherwise the open documents' text is
         // read now, not as it was when the run was queued.
-        let (versions, unsaved) = {
+        let (versions, edit_gen, unsaved) = {
             let mut state = shared.lock();
             if state.newest_run.get(&uri) != Some(&run) {
                 self.ended = true;
@@ -720,7 +734,7 @@ impl RunGuard {
                     Some((name, text.clone()))
                 })
                 .collect();
-            (state.versions.clone(), unsaved)
+            (state.versions.clone(), state.edit_gen.clone(), unsaved)
         };
         #[cfg(test)]
         shared
@@ -742,11 +756,13 @@ impl RunGuard {
         });
         let elapsed = started.elapsed();
         let mut state = shared.lock();
-        if stop.is_stopped() {
-            let before = state.last_duration.get(&uri).copied().unwrap_or_default();
-            state.last_duration.insert(uri.clone(), before.max(elapsed));
-        } else {
-            state.last_duration.insert(uri.clone(), elapsed);
+        if state.texts.contains_key(&uri) {
+            if stop.is_stopped() {
+                let before = state.last_duration.get(&uri).copied().unwrap_or_default();
+                state.last_duration.insert(uri.clone(), before.max(elapsed));
+            } else {
+                state.last_duration.insert(uri.clone(), elapsed);
+            }
         }
         self.ended = true;
         if state.finish_run(&uri) {
@@ -761,7 +777,14 @@ impl RunGuard {
         let mut fresh = BTreeMap::new();
         match outcome {
             Ok(bundle) => {
-                fresh = state.by_file(&root, entry_rel, &uri, &bundle.diagnostics, &versions);
+                fresh = state.by_file(
+                    &root,
+                    entry_rel,
+                    &uri,
+                    &bundle.diagnostics,
+                    &versions,
+                    &edit_gen,
+                );
                 state.bundles.insert(uri.clone(), bundle);
             }
             // The compiler stopped without a diagnostic it could place
@@ -874,7 +897,8 @@ mod tests {
         let reported = |read: &BTreeMap<String, Value>| {
             let mut state = workspace.lock();
             let found = [problem.clone()];
-            let found = state.by_file(Path::new("/ws"), "main.npk", main, &found, read);
+            let gen_snap = state.edit_gen.clone();
+            let found = state.by_file(Path::new("/ws"), "main.npk", main, &found, read, &gen_snap);
             let in_lib = found.get(lib).map(Vec::len);
             state.reports.insert(main.into(), found);
             in_lib
@@ -946,11 +970,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         let file = root.join("main.npk");
-        std::fs::write(
-            &file,
-            "mod:main;\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit 0i32;\n};\n\nfunc:failsafe = int32(Error:e) {\n    exit 99i32;\n};\n",
-        )?;
+        let text = "mod:main;\n\nfunc:main = int32(cstring[]:_~argv) {\n    exit 0i32;\n};\n\nfunc:failsafe = int32(Error:e) {\n    exit 99i32;\n};\n";
+        std::fs::write(&file, text)?;
         let uri = path_to_file_uri(&file);
+        workspace.document_changed(&client, &uri, Some(text), Some(json!(1)))?;
         {
             let mut state = workspace.lock();
             assert!(state.begin_run(&uri).is_some());
@@ -1294,6 +1317,64 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .pending
             .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn closed_doc_does_not_compile_and_stale_import_diag_is_dropped() -> Result<(), String> {
+        let workspace = SharedWorkspace::default();
+        let client = ClientSink::new(|_| Ok(()));
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = dir.path();
+        let main_path = root.join("main.npk");
+        let lib_path = root.join("lib.npk");
+        std::fs::write(&main_path, "mod:main;\n").map_err(|e| e.to_string())?;
+        std::fs::write(&lib_path, "mod:lib;\n").map_err(|e| e.to_string())?;
+        let main_uri = path_to_file_uri(&main_path);
+        let lib_uri = path_to_file_uri(&lib_path);
+
+        // Compile requested on a closed document must not register a run.
+        workspace.compile_in_background(&client, root, &main_uri);
+        assert!(
+            !workspace.lock().running.contains_key(&main_uri),
+            "closed document must not start a background compile"
+        );
+
+        // Imported file closed at compile start, then opened and edited during the run:
+        // stale diagnostics from disk must not be stamped onto the edited buffer.
+        workspace.document_changed(&client, &main_uri, Some("mod:main;\n"), Some(json!(1)))?;
+        let (versions, edit_gen) = {
+            let state = workspace.lock();
+            (state.versions.clone(), state.edit_gen.clone())
+        };
+        workspace.document_changed(&client, &lib_uri, Some("mod:lib;\n"), Some(json!(1)))?;
+        workspace.document_changed(
+            &client,
+            &lib_uri,
+            Some("mod:lib; // edited\n"),
+            Some(json!(2)),
+        )?;
+        let diag = CompilerDiagnostic {
+            code: "NITPICK-TYPE-001".to_owned(),
+            severity: "error".to_owned(),
+            message: "stale".to_owned(),
+            rel_path: "lib.npk".to_owned(),
+            range: nitpick_proto::domain::LineColRange {
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 4,
+            },
+        };
+        let by_file =
+            workspace
+                .lock()
+                .by_file(root, "main.npk", &main_uri, &[diag], &versions, &edit_gen);
+        assert!(
+            by_file.get(&lib_uri).is_none_or(Vec::is_empty),
+            "stale imported diagnostic must be suppressed after open+edit: {by_file:?}"
+        );
+        workspace.close();
         Ok(())
     }
 }

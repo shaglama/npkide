@@ -66,9 +66,25 @@ describe("Markdown", () => {
     const page = "[errors page](05_ERRORS.md#relay)";
     expect(draw(page)).toBe("<p>errors page</p>");
     expect(draw(page, { onFollow: () => undefined })).toContain("<button");
-    for (const link of ["javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,x", "file:///etc/passwd"]) {
+    for (const link of [
+      "javascript:alert(1)",
+      "JavaScript:alert(1)",
+      "data:text/html,x",
+      "file:///etc/passwd",
+      "&#x09;javascript:alert(1)",
+      "&#x01;file:///etc/passwd",
+    ]) {
       expect(draw(`[here](${link})`, { onFollow: () => undefined })).toBe("<p>here</p>");
     }
+    expect(draw("[main.npk:12](main.npk:12)", { onFollow: () => undefined })).toContain("<button");
+    expect(draw("Use &toString; and &constructor; and `&__proto__;`")).toBe(
+      '<p>Use &amp;toString; and &amp;constructor; and <code class="npk-code-inline">&amp;__proto__;</code></p>',
+    );
+    expect(draw("0. zero\n1. one")).toBe('<ol start="0"><li>zero</li><li>one</li></ol>');
+    const badge = draw("[![badge](https://example.invalid/b.png)](https://example.invalid)");
+    expect(badge).toBe(
+      '<p><a href="https://example.invalid" title="https://example.invalid" target="_blank" rel="noreferrer">badge</a></p>',
+    );
   });
 
   it("never loads a picture", () => {

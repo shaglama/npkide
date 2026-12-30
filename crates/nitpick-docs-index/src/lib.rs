@@ -57,10 +57,28 @@ fn excerpt(markdown: &str) -> String {
     let Some((end, _)) = markdown.char_indices().nth(EXCERPT_CHARS) else {
         return markdown.to_owned();
     };
-    match markdown[..end].rfind('\n').filter(|at| at * 2 > end) {
-        Some(at) => format!("{}\n…", markdown[..at].trim_end()),
-        None => cards::shortened(markdown, EXCERPT_CHARS),
+    let head = match markdown[..end].rfind('\n').filter(|at| at * 2 > end) {
+        Some(at) => markdown[..at].trim_end(),
+        None => return cards::shortened(markdown, EXCERPT_CHARS),
+    };
+    let open_fence = head
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count()
+        % 2
+        == 1;
+    if !open_fence {
+        return format!("{head}\n…");
     }
+    // Closing the fence adds `\n``` ` (4 chars) ahead of `\n…` (2 chars).
+    let mut kept = head;
+    while kept.chars().count() + 6 > EXCERPT_CHARS + 2 {
+        let Some(prev) = kept.rfind('\n') else {
+            break;
+        };
+        kept = kept[..prev].trim_end();
+    }
+    format!("{}\n…", cards::closed_fences(kept))
 }
 
 /// The name by which a link refers to a heading, by GitHub's rule: the words
@@ -649,6 +667,18 @@ mod tests {
             let text = hit.section_id.and_then(|id| idx.section(id));
             assert!(text.is_some_and(|text| text.markdown.contains("?!")));
         }
+        for query in ["$$m", "$$m claim", "$$i"] {
+            let hits = idx.search(query, 15)?;
+            assert!(!hits.is_empty());
+            for hit in hits {
+                let section = hit.section_id.and_then(|id| idx.section(id));
+                assert!(
+                    section.is_some_and(|s| s.markdown.contains(&query[..3])),
+                    "{query}: {}",
+                    hit.title
+                );
+            }
+        }
         // Characters that mean something to the full-text search do not.
         for query in [
             "\"", "*", "a OR", "NEAR(", "^x", "title:", "- -", "(", "x < y", "\"a b",
@@ -735,7 +765,32 @@ mod tests {
             let whole = section.markdown.chars().count() <= EXCERPT_CHARS;
             assert_eq!(shown == section.markdown, whole, "{}", section.title);
             assert!(whole || shown.ends_with('…'), "{}", section.title);
+            let fences = shown
+                .lines()
+                .filter(|line| line.trim_start().starts_with("```"))
+                .count();
+            assert_eq!(
+                fences % 2,
+                0,
+                "unclosed code fence in excerpt of {}: {shown}",
+                section.title
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sign_matching_checks_word_boundaries_and_ignores_table_pipes() -> ProtoResult<()> {
+        let bundle = serde_json::json!({
+            "entries": [
+                entry("docs/a.md", "Table", 1, "| A | B |\n|---|---|\n| x | y |\n\n$$mut x"),
+                entry("docs/b.md", "Bitwise", 1, "| Sign | Name |\n|---|---|\n| `\\|` | Bitwise OR |\n\n$$m x"),
+            ],
+            "examples": [],
+        });
+        let idx = OfflineDocsIndex::from_json(&bundle.to_string())?;
+        assert_eq!(found(&idx, "$$m", 5)?, ["Bitwise [docs/b.md]"]);
+        assert_eq!(found(&idx, "|", 5)?, ["Bitwise [docs/b.md]"]);
         Ok(())
     }
 

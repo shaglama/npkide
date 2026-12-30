@@ -440,10 +440,7 @@ impl FileNames {
 
     /// The scope in which a name on its own is looked for first.
     pub(crate) fn looked_up_from(&self, used: &Use) -> usize {
-        match used.role {
-            Role::Struct => self.module_of(used.scope),
-            _ => used.scope,
-        }
+        used.scope
     }
 
     /// The use whose name is the token `token`.
@@ -1734,7 +1731,9 @@ impl<'a> Reader<'a> {
             t.kind == SyntaxKind::Ident || (t.kind == SyntaxKind::Keyword && t.text == "Result")
         });
         let owner = self.at.saturating_sub(1);
-        if self.is_name(self.at + 1) && self.is(self.at + 2, SyntaxKind::Colon) {
+        if self.is(self.at + 1, SyntaxKind::RBrace)
+            || (self.is_name(self.at + 1) && self.is(self.at + 2, SyntaxKind::Colon))
+        {
             self.names_struct(owner);
         }
         self.at += 1;
