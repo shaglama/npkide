@@ -96,6 +96,11 @@ runs:
         fi
         # Re-check IR hash and compiler executability on cache hits too.
         echo "$NITPICK_IR_SHA256  build/npkc.ll" | sha256sum --check -
-        ./build/npkc --version
+        test -x ./build/npkc && test -f ./build/npkrt.o
+        usage="$(./build/npkc 2>&1 || true)"
+        echo "$usage" | grep -Fq "usage: npkc" || {
+          echo "unexpected npkc probe output: $usage" >&2
+          exit 1
+        }
         echo "$PWD/build" >> "$GITHUB_PATH"
         echo "NPKRT_O=$PWD/build/npkrt.o" >> "$GITHUB_ENV"
