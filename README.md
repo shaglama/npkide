@@ -4,7 +4,7 @@ Anvil is a local editor for the [Nitpick programming language](https://github.co
 
 [Download 0.1.1](https://github.com/shaglama/npkide/releases/tag/0.1.1) · [Editor integrations](#editor-integrations) · [Command-line tools](#command-line-tools) · [Build from source](#build-from-source) · [What changed in 0.1.1](meta/0.1.1.md) and [since then](meta/unreleased.md)
 
-![Anvil showing hello.npk, the compiler diagnostics panel and the reachable failsafe errors](docs/anvil.png)
+![Anvil showing the Files and Git sidebar, open editor tabs for src/hello.npk, the compiler diagnostics and Terminal dock, and reachable failsafe errors](docs/anvil.png)
 
 ## Quick start on Linux
 
