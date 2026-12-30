@@ -340,6 +340,7 @@ describe("filesystem explorer routes", () => {
       toRelPath: "src/b.npk",
       updateRefs: true,
       moduleDrafts: { "src/a.npk": "mod:a;\n" },
+      manifestDrafts: { "nitpick.toml": "[build]\n" },
     });
     expect(moved).toMatchObject({ ok: true, updatedFiles: ["src/main.npk"] });
     const [url, init] = vi.mocked(fetch).mock.calls[0]!;
@@ -349,6 +350,7 @@ describe("filesystem explorer routes", () => {
       toRelPath: "src/b.npk",
       updateRefs: true,
       moduleDrafts: { "src/a.npk": "mod:a;\n" },
+      manifestDrafts: { "nitpick.toml": "[build]\n" },
     });
 
     answerWith(409, '{"error":"Folder src/sub is not empty"}', "application/json");

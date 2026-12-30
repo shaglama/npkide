@@ -13,7 +13,7 @@ use nitpick_proto::domain::{
 };
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
 use nitpick_proto::ports::WorkspaceManifestPort;
-use toml_edit::{DocumentMut, TableLike};
+use toml_edit::{DocumentMut, ImDocument, TableLike};
 
 pub fn profile_defaults(profile: IdeProfile) -> LayeredIdeConfig {
     let (extra_picky, debounce, trigger, tier1_rlimit) = match profile {
@@ -74,6 +74,22 @@ pub fn is_filled_by_tools(name: &str, beside: impl Fn(&str) -> bool) -> bool {
         "target" | "build" | "dist" => PROJECT_TOP.iter().any(|top| beside(top)),
         _ => false,
     }
+}
+
+/// The `[build] entry` that a `nitpick.toml` names, and where its value stands
+/// in the text. `None` when there is none, or the text is not TOML.
+pub fn manifest_entry(text: &str) -> Option<(String, std::ops::Range<usize>)> {
+    let doc = ImDocument::parse(text).ok()?;
+    let entry = doc.get("build")?.get("entry")?;
+    Some((entry.as_str()?.to_owned(), entry.span()?))
+}
+
+/// A path as the value of a key, in the quotes that `written` has if it can be.
+pub fn manifest_string(path: &str, written: &str) -> String {
+    if written.starts_with('\'') && !path.contains('\'') {
+        return format!("'{path}'");
+    }
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// The formatter widths the settings accept. A width given with one format

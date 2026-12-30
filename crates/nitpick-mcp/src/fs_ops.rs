@@ -185,6 +185,60 @@ pub(crate) struct RenameReq {
     update_refs: bool,
     #[serde(default)]
     module_drafts: BTreeMap<String, String>,
+    /// The unsaved text of each `nitpick.toml`.
+    #[serde(default)]
+    manifest_drafts: BTreeMap<String, String>,
+}
+
+/// A change of one file: its path before and after the move, the text that the
+/// edits are for, and the edits.
+type Planned = (String, String, String, Vec<FileEdit>);
+
+/// Has the `[build] entry` of each `nitpick.toml` follow the file it names. The
+/// second list is of those where it left the folder of its `nitpick.toml`.
+fn plan_entries(
+    root: &Path,
+    state_dir: &Path,
+    moved: &BTreeMap<String, String>,
+    drafts: &BTreeMap<String, String>,
+) -> (Vec<Planned>, Vec<String>) {
+    let (mut planned, mut outside) = (Vec::new(), Vec::new());
+    let (files, _, _) = crate::transport::list_ws_files(root, state_dir);
+    for rel in files {
+        let Some(folder) = rel.strip_suffix("nitpick.toml") else {
+            continue;
+        };
+        if !(folder.is_empty() || folder.ends_with('/')) {
+            continue;
+        }
+        let Some(text) = drafts
+            .get(&rel)
+            .cloned()
+            .or_else(|| fs::read_to_string(root.join(&rel)).ok())
+        else {
+            continue;
+        };
+        let Some((entry, span)) = nitpick_hir::manifest_entry(&text) else {
+            continue;
+        };
+        let named = rel_string(root, &normalise(&root.join(folder).join(&entry)));
+        let Some(now) = named.and_then(|named| moved.get(&named)) else {
+            continue;
+        };
+        let new_rel = moved.get(&rel).unwrap_or(&rel).clone();
+        let new_folder = new_rel.strip_suffix("nitpick.toml").unwrap_or_default();
+        let Some(path) = now.strip_prefix(new_folder) else {
+            outside.push(new_rel);
+            continue;
+        };
+        let dot = if entry.starts_with("./") { "./" } else { "" };
+        let path = format!("{dot}{path}");
+        if path != entry {
+            let new_text = nitpick_hir::manifest_string(&path, &text[span.clone()]);
+            planned.push((rel, new_rel, text, vec![FileEdit { span, new_text }]));
+        }
+    }
+    (planned, outside)
 }
 
 pub(crate) async fn api_rename(
@@ -283,37 +337,46 @@ pub(crate) async fn api_rename(
             }
         }
 
-        let planned_with_sources: Vec<(String, String, String, Vec<FileEdit>)> =
-            if req.update_refs && !moved_npk.is_empty() {
-                if let Some(asked) = &asked {
-                    let planned = asked.plan_file_moves(&moved_npk);
-                    let mut items = Vec::with_capacity(planned.len());
-                    for (post_abs, edits) in planned {
-                        let Some(post_rel) = rel_string(&root, &post_abs) else {
-                            continue;
-                        };
-                        let pre_rel = new_to_old_rel
-                            .get(&post_rel)
-                            .cloned()
-                            .unwrap_or_else(|| post_rel.clone());
-                        let pre_abs = normalise(&root.join(&pre_rel));
-                        let Some(source) = req
-                            .module_drafts
-                            .get(&pre_rel)
-                            .cloned()
-                            .or_else(|| asked.text_of(&pre_abs))
-                        else {
-                            continue;
-                        };
-                        items.push((pre_rel, post_rel, source, edits));
-                    }
-                    items
-                } else {
-                    Vec::new()
+        let mut planned_with_sources: Vec<Planned> = if req.update_refs && !moved_npk.is_empty() {
+            if let Some(asked) = &asked {
+                let planned = asked.plan_file_moves(&moved_npk);
+                let mut items = Vec::with_capacity(planned.len());
+                for (post_abs, edits) in planned {
+                    let Some(post_rel) = rel_string(&root, &post_abs) else {
+                        continue;
+                    };
+                    let pre_rel = new_to_old_rel
+                        .get(&post_rel)
+                        .cloned()
+                        .unwrap_or_else(|| post_rel.clone());
+                    let pre_abs = normalise(&root.join(&pre_rel));
+                    let Some(source) = req
+                        .module_drafts
+                        .get(&pre_rel)
+                        .cloned()
+                        .or_else(|| asked.text_of(&pre_abs))
+                    else {
+                        continue;
+                    };
+                    items.push((pre_rel, post_rel, source, edits));
                 }
+                items
             } else {
                 Vec::new()
-            };
+            }
+        } else {
+            Vec::new()
+        };
+
+        // These still name a file by its old path once it is moved.
+        let mut not_updated: Vec<String> = Vec::new();
+        if req.update_refs {
+            let moved: BTreeMap<String, String> = moved_pairs.iter().cloned().collect();
+            let (entries, outside) =
+                plan_entries(&root, &state_bg.state_dir, &moved, &req.manifest_drafts);
+            planned_with_sources.extend(entries);
+            not_updated.extend(outside);
+        }
 
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)
@@ -333,11 +396,11 @@ pub(crate) async fn api_rename(
         }
 
         let mut updated_files: Vec<String> = Vec::new();
-        // The file was moved, and these still name it by its old path.
-        let mut not_updated: Vec<String> = Vec::new();
         let mut draft_edits: serde_json::Map<String, Value> = serde_json::Map::new();
         for (pre_rel, post_rel, pre_source, edits) in planned_with_sources {
-            if req.module_drafts.contains_key(&pre_rel) {
+            if req.module_drafts.contains_key(&pre_rel)
+                || req.manifest_drafts.contains_key(&pre_rel)
+            {
                 let lines = LineIndex::new(&pre_source);
                 let hunks: Vec<Value> = edits
                     .iter()

@@ -258,7 +258,7 @@ export interface RenameResult {
   readonly isDir: boolean;
   readonly moved: readonly { readonly from: string; readonly to: string }[];
   readonly updatedFiles: readonly string[];
-  /** Files that import a moved one and could not be changed. */
+  /** Files that name a moved one and could not be changed. */
   readonly notUpdated: readonly string[];
   readonly draftEdits: Readonly<Record<string, readonly TextEditHunk[]>>;
 }
@@ -307,6 +307,7 @@ export async function renamePath(opts: {
   readonly toRelPath: string;
   readonly updateRefs?: boolean;
   readonly moduleDrafts?: Readonly<Record<string, string>>;
+  readonly manifestDrafts?: Readonly<Record<string, string>>;
 }): Promise<RenameResult | { readonly error: string }> {
   try {
     const res = await apiFetch("/api/workbench/fs/rename", {
@@ -317,6 +318,7 @@ export async function renamePath(opts: {
         toRelPath: opts.toRelPath,
         updateRefs: opts.updateRefs ?? true,
         moduleDrafts: opts.moduleDrafts ?? {},
+        manifestDrafts: opts.manifestDrafts ?? {},
       }),
     });
     if (!res.ok) return { error: await refusal(res, `Could not rename ${opts.fromRelPath}`) };

@@ -1409,6 +1409,69 @@ mod tests {
         Ok(())
     }
 
+    /// The program begins in a file that `nitpick.toml` names, and its other
+    /// lines stay as they are written.
+    #[tokio::test]
+    async fn the_entry_of_a_project_follows_its_file() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let root = dir.path();
+        let toml = |entry: &str| {
+            format!("# mine\n[project]\nname   = 'x'\n\n[build]  # how\nentry={entry} # first\n")
+        };
+        let ask = |from: &str, to: &str, more: Value| {
+            let mut body = json!({"fromRelPath": from, "toRelPath": to});
+            if let (Some(body), Some(more)) = (body.as_object_mut(), more.as_object()) {
+                body.extend(more.clone());
+            }
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, "/api/workbench/fs/rename", body.to_string()).await }
+        };
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel));
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::create_dir_all(root.join("sub/src"))?;
+        std::fs::write(root.join("nitpick.toml"), toml("'src/main.npk'"))?;
+        std::fs::write(root.join("src/main.npk"), "mod:main;\n")?;
+        std::fs::write(root.join("sub/nitpick.toml"), toml("\"./src/main.npk\""))?;
+        std::fs::write(root.join("sub/src/main.npk"), "mod:main;\n")?;
+
+        // The file itself, then a folder that holds it.
+        let (_, moved) = ask("src/main.npk", "src/app.npk", json!({})).await?;
+        assert_eq!(
+            moved["updatedFiles"],
+            json!(["nitpick.toml", "src/app.npk"])
+        );
+        assert_eq!(read("nitpick.toml")?, toml("'src/app.npk'"));
+        ask("src", "code/it's", json!({})).await?;
+        assert_eq!(read("nitpick.toml")?, toml("\"code/it's/app.npk\""));
+        // Each project has its own entry, from its own folder.
+        assert_eq!(read("sub/nitpick.toml")?, toml("\"./src/main.npk\""));
+        ask("sub/src", "sub/lib", json!({})).await?;
+        assert_eq!(read("sub/nitpick.toml")?, toml("\"./lib/main.npk\""));
+        ask("sub", "part", json!({})).await?;
+        assert_eq!(read("part/nitpick.toml")?, toml("\"./lib/main.npk\""));
+
+        // Unsaved text is changed in the page, at its own place.
+        let draft = format!("# more\n{}", toml("\"code/it's/app.npk\""));
+        let drafts = json!({"manifestDrafts": {"nitpick.toml": draft}});
+        let (_, moved) = ask("code/it's/app.npk", "code/app.npk", drafts).await?;
+        assert_eq!(
+            moved["draftEdits"]["nitpick.toml"],
+            json!([{
+                "range": {"startLine": 7, "startCol": 7, "endLine": 7, "endCol": 26},
+                "newText": "\"code/app.npk\""
+            }])
+        );
+        assert_eq!(read("nitpick.toml")?, toml("\"code/it's/app.npk\""));
+        // Left as it is when the person wants it so, and named when the file
+        // is outside the project from then on.
+        std::fs::write(root.join("nitpick.toml"), toml("'code/app.npk'"))?;
+        ask("code/app.npk", "code/b.npk", json!({"updateRefs": false})).await?;
+        assert_eq!(read("nitpick.toml")?, toml("'code/app.npk'"));
+        let (_, moved) = ask("part/lib/main.npk", "code/main.npk", json!({})).await?;
+        assert_eq!(moved["notUpdated"], json!(["part/nitpick.toml"]));
+        Ok(())
+    }
+
     /// The move is done by then, so the person has to know what still names the
     /// old path.
     #[cfg(unix)]

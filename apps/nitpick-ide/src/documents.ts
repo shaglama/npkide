@@ -165,6 +165,15 @@ export class Documents {
     );
   }
 
+  /** The unsaved text of every `nitpick.toml`. */
+  manifestDrafts(): Record<string, string> {
+    return Object.fromEntries(
+      this.drafts()
+        .filter((doc) => doc.path.split("/").at(-1) === "nitpick.toml")
+        .map((doc) => [doc.path, doc.model.getValue()]),
+    );
+  }
+
   /** Opens a file: its text on disk, or a new one that is not there yet. */
   add(
     path: string,

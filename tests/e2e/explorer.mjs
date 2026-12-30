@@ -16,7 +16,10 @@ await writeFile(
   join(root, ".nitpick/ide.toml"),
   '[toolchain]\nshadow_debounce_ms = 0\n\n[verify]\ntrigger = "manual"\n',
 );
-await writeFile(join(root, "nitpick.toml"), 'name = "explorer_demo"\n');
+await writeFile(
+  join(root, "nitpick.toml"),
+  '[project]\nname = "explorer_demo"\n\n[build]\nentry = "src/main.npk" # starts here\n',
+);
 await writeFile(join(root, "README.md"), "# Explorer Demo\n");
 await writeFile(join(root, "notes.txt"), "hello notes from plain text\n");
 await writeFile(join(root, "blob.bin"), Buffer.from([0x00, 0xff, 0xfe, 0x80, 0x01]));
@@ -251,10 +254,23 @@ try {
   await button("Rename / Move").click();
   await typeAtTop("// two, and a longer line\n");
   goOn();
-  await status.filter({ hasText: "change the imports in src/main.npk yourself" }).waitFor();
+  await status.filter({ hasText: "change the old path in src/main.npk yourself" }).waitFor();
   await page.unroute("**/api/workbench/fs/rename");
   assert.match(await text(), /^\/\/ two, and a longer line\s*\/\/ one\s*mod:main;/);
   await waitForText('use "./lib/math.npk" as util;');
+
+  // The entry in nitpick.toml follows the main file, here in unsaved text.
+  await row("nitpick.toml").click();
+  await waitForText('entry = "src/main.npk"');
+  await typeAtTop("# mine\n");
+  await row("src/main.npk").hover();
+  await page.getByRole("button", { name: "Rename or move src/main.npk", exact: true }).click();
+  await page.getByLabel("New path relative to this workspace").fill("src/app.npk");
+  await button("Rename / Move").click();
+  await status.filter({ hasText: "Renamed src/main.npk to src/app.npk" }).waitFor();
+  await waitForText('entry = "src/app.npk" # starts here');
+  assert.match(await text(), /# mine/);
+  assert.match(await readFile(join(root, "nitpick.toml"), "utf8"), /"src\/main\.npk"/);
 
   // Delete non-empty folder src/moved (confirmation names contents).
   let deletePrompt = "";

@@ -1978,7 +1978,7 @@ export function App() {
               (dialog.entryKind === "dir" || dialog.path.endsWith(".npk")) && (
                 <label className="npk-checkbox-row">
                   <input type="checkbox" name="updateRefs" defaultChecked />
-                  <span>Update mod: and use lines in Nitpick files</span>
+                  <span>Update mod: and use lines in Nitpick files, and the entry in nitpick.toml</span>
                 </label>
               )}
             <div className="anvil-toolbar-group">

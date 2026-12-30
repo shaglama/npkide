@@ -598,7 +598,14 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
 
         const moduleDrafts = documents.moduleDrafts(null);
         const asked = new Map(documents.drafts().map((d) => [d, d.model.getVersionId()]));
-        const res = await renamePath({ fromRelPath, toRelPath, updateRefs, moduleDrafts });
+        const manifestDrafts = documents.manifestDrafts();
+        const res = await renamePath({
+          fromRelPath,
+          toRelPath,
+          updateRefs,
+          moduleDrafts,
+          manifestDrafts,
+        });
         if ("error" in res) {
           for (const d of affected) keeper.resume(d, false);
           status(res.error);
@@ -686,7 +693,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
             ? ` · updated ${totalUpdated} ${totalUpdated === 1 ? "file" : "files"}`
             : "";
         const left = notUpdated.length
-          ? ` · change the imports in ${notUpdated.join(", ")} yourself`
+          ? ` · change the old path in ${notUpdated.join(", ")} yourself`
           : "";
         status(`${verb} ${fromRelPath} to ${toRelPath}${suffix}${left}`);
       });
