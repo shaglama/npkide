@@ -17,7 +17,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "verify:contracts": "python3 -Werror -B check_phase0_seeds.py",
-    "test:browser": "node tests/e2e/browser.mjs && node tests/e2e/editing.mjs && node tests/e2e/drafts.mjs && node tests/e2e/checks.mjs && node tests/e2e/chat.mjs && node tests/e2e/explorer.mjs && node tests/e2e/terminal.mjs && node tests/e2e/git.mjs"
+    "test:browser": "node tests/e2e/browser.mjs && node tests/e2e/editing.mjs && node tests/e2e/drafts.mjs && node tests/e2e/checks.mjs && node tests/e2e/chat.mjs && node tests/e2e/explorer.mjs && node tests/e2e/terminal.mjs && node tests/e2e/git.mjs && node tests/e2e/search.mjs"
   },
   "devDependencies": {
     "typescript": "5.7.2",

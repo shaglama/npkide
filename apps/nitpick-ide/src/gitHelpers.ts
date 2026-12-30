@@ -47,3 +47,14 @@ export function splitFilePath(relPath: string): { readonly name: string; readonl
   if (cut < 0) return { name: relPath, dir: "" };
   return { name: relPath.slice(cut + 1), dir: relPath.slice(0, cut) };
 }
+
+/** Highest-priority single-character Git status badge per file for the Explorer tree. */
+export function gitFileStatusMap(status: GitStatus | null): Readonly<Record<string, string>> {
+  if (!status || !status.isRepo) return {};
+  const map: Record<string, string> = {};
+  for (const item of status.untracked) map[item.relPath] = "?";
+  for (const item of status.staged) map[item.relPath] = item.status.slice(0, 1) || "M";
+  for (const item of status.unstaged) map[item.relPath] = item.status.slice(0, 1) || "M";
+  for (const item of status.conflicts) map[item.relPath] = "!";
+  return map;
+}

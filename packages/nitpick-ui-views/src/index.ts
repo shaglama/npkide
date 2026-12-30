@@ -25,7 +25,13 @@ export {
   type FileDiagnosticCount,
   type TreeNode,
 } from "./fileTree.js";
-export { FindPane, type FindGroup, type FindPaneProps, type FindRow } from "./FindPane.js";
+export {
+  FindPane,
+  type FindGroup,
+  type FindMode,
+  type FindPaneProps,
+  type FindRow,
+} from "./FindPane.js";
 export { SettingsPane, type DoctorEntry, type SettingsPaneProps } from "./SettingsPane.js";
 export {
   InvertedChatDock,

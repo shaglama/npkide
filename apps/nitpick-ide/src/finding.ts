@@ -68,3 +68,29 @@ export function searchGroups(files: readonly string[], names: readonly FoundName
     { title: "Names", rows: nameRows },
   ].filter((group) => group.rows.length);
 }
+
+export interface TextMatch {
+  readonly relPath: string;
+  readonly line: number;
+  readonly col: number;
+  readonly endCol: number;
+  readonly lineText: string;
+}
+
+/** Workspace full-text search matches, grouped by file with marked spans. */
+export function textSearchGroups(matches: readonly TextMatch[]): FindGroup[] {
+  const files = new Map<string, FindRow[]>();
+  for (const { relPath, line, col, endCol, lineText } of matches) {
+    const rows = files.get(relPath) ?? [];
+    files.set(relPath, rows);
+    rows.push({
+      relPath,
+      line,
+      col,
+      label: lineText,
+      mark: [col - 1, endCol - 1],
+      detail: `line ${line}`,
+    });
+  }
+  return [...files].map(([title, rows]) => ({ title, rows }));
+}

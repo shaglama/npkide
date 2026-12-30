@@ -61,6 +61,9 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
   const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [drafts, setDrafts] = useState<string[]>([]);
   const [scratchPaths, setScratchPaths] = useState<string[]>([]);
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const openTabsRef = useRef<string[]>([]);
+  openTabsRef.current = openTabs;
   const [online, setOnline] = useState(false);
   // What came of the last question to the daemon; null before the first.
   const contact = useRef<"reached" | "refused" | "unreachable" | "elsewhere" | null>(null);
@@ -212,6 +215,10 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
       current.current = doc;
       watcher.opened(jumped);
       documents.used(doc);
+      setOpenTabs((prev) => {
+        const live = prev.filter((p) => documents.get(p) !== undefined);
+        return live.includes(path) ? live : [...live, path];
+      });
       setActive(doc);
       setFiles((list) => (list.includes(path) ? list : [...list, path].sort()));
       updateDrafts();
@@ -256,6 +263,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
           const oldPath = doc.path;
           const wasNew = !doc.sha256;
           documents.move(doc, path);
+          setOpenTabs((prev) => [...new Set(prev.map((p) => (p === oldPath ? path : p)))]);
           setFiles((list) => [
             ...new Set([...list.filter((p) => !wasNew || p !== oldPath), path]),
           ].sort());
@@ -325,6 +333,11 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
 
   const front = useCallback(() => current.current, []);
   const documentAt = useCallback((path: string) => documents.get(path) ?? null, [documents]);
+  const allDraftContents = useCallback(
+    (): Record<string, string> =>
+      Object.fromEntries(documents.drafts().map((doc) => [doc.path, doc.model.getValue()])),
+    [documents],
+  );
 
   /** What a question about a file is asked with. */
   const texts = useCallback(
@@ -412,6 +425,11 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
       return [doc];
     });
     if (!docs.length) return { docs };
+    setOpenTabs((prev) => {
+      const next = [...prev];
+      for (const d of docs) if (!next.includes(d.path)) next.push(d.path);
+      return next;
+    });
     const what = docs.length === 1 ? docs[0]!.path : `${docs.length} files`;
     return { docs, said: `Restored your unsaved changes to ${what}` };
   }, [documents, keeper]);
@@ -546,6 +564,9 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
             documents.move(scratch, toRelPath);
             keeper.moved(scratch, toRelPath, false);
             if (previousPath.current === fromRelPath) previousPath.current = toRelPath;
+            setOpenTabs((prev) => [
+              ...new Set(prev.map((p) => (p === fromRelPath ? toRelPath : p))),
+            ]);
             setFiles((list) =>
               [...new Set([...list.filter((p) => p !== fromRelPath), toRelPath])].sort(),
             );
@@ -585,7 +606,9 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         ok = true;
 
         const movedDocs = new Set<Document>();
+        const renamedMap = new Map<string, string>();
         for (const { from, to } of res.moved) {
+          renamedMap.set(from, to);
           const doc = documents.get(from);
           if (doc) {
             documents.move(doc, to);
@@ -600,9 +623,13 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
           const oldPath = doc.path;
           const nextPath =
             oldPath === fromRelPath ? toRelPath : `${toRelPath}/${oldPath.slice(prefix.length)}`;
+          renamedMap.set(oldPath, nextPath);
           documents.move(doc, nextPath);
           keeper.moved(doc, nextPath, false);
           if (previousPath.current === oldPath) previousPath.current = nextPath;
+        }
+        if (renamedMap.size > 0) {
+          setOpenTabs((prev) => [...new Set(prev.map((p) => renamedMap.get(p) ?? p))]);
         }
 
         // Apply planned ref updates to dirty Nitpick drafts as a single undoable edit.
@@ -673,6 +700,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
             }
             keeper.forget(scratch);
             documents.close(scratch);
+            setOpenTabs((prev) => prev.filter((p) => p !== relPath));
             updateDrafts();
             setFiles((list) => list.filter((p) => p !== relPath));
             if (wasActive) watcher.opened(false);
@@ -735,6 +763,14 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
               !(entryKind === "dir" && p.startsWith(prefix)),
           ),
         );
+        setOpenTabs((prev) =>
+          prev.filter(
+            (p) =>
+              p !== relPath &&
+              !deletedSet.has(p) &&
+              !(entryKind === "dir" && p.startsWith(prefix)),
+          ),
+        );
         if (entryKind === "dir") {
           setDirs((list) => list.filter((d) => d !== relPath && !d.startsWith(prefix)));
         }
@@ -777,6 +813,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
     watcher.opened(false);
     keeper.forget(doc);
     documents.close(doc);
+    setOpenTabs((prev) => prev.filter((path) => path !== doc.path));
     updateDrafts();
     setFiles((list) => list.filter((path) => path !== doc.path));
     status(`Discarded ${doc.path}`);
@@ -788,6 +825,52 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
     // Another program might have created a real file at the same path.
     void refreshFiles();
   }
+
+  const closeTab = useCallback(
+    (relPath: string) => {
+      if (savePending.current) return;
+      const doc = documents.get(relPath);
+      if (!doc) {
+        setOpenTabs((prev) => prev.filter((p) => p !== relPath));
+        return;
+      }
+      const isDirty = changed(doc);
+      if (isDirty && !window.confirm(`Close ${relPath} and discard unsaved changes?`)) return;
+      ++loading.current;
+      const wasActive = current.current === doc;
+      const isScratch = !doc.sha256 && !doc.away;
+      const tabs = openTabsRef.current;
+      const idx = tabs.indexOf(relPath);
+      const remaining = tabs.filter((p) => p !== relPath && documents.get(p) !== undefined);
+      const nextPath =
+        remaining.length > 0
+          ? remaining[Math.min(Math.max(idx, 0), remaining.length - 1)]!
+          : null;
+      if (wasActive && !doc.model.isDisposed()) {
+        monaco.editor.setModelMarkers(doc.model, "nitpickd", []);
+      }
+      if (isDirty) keeper.forget(doc);
+      documents.close(doc);
+      if (previousPath.current === relPath) previousPath.current = null;
+      if (isScratch) setFiles((list) => list.filter((p) => p !== relPath));
+      setOpenTabs(remaining);
+      updateDrafts();
+      if (wasActive) {
+        const nextDoc = nextPath ? (documents.get(nextPath) ?? null) : null;
+        current.current = nextDoc;
+        setActive(nextDoc);
+        if (nextDoc) {
+          documents.used(nextDoc);
+          watcher.opened(false);
+          status(changed(nextDoc) ? "Unsaved changes" : "Ready");
+        } else {
+          watcher.opened(false);
+          status("No open files");
+        }
+      }
+    },
+    [documents, keeper, status, updateDrafts, watcher],
+  );
 
   useEffect(() => {
     void refreshFiles();
@@ -861,15 +944,18 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
     workspaceRoot,
     drafts,
     scratchPaths,
+    openTabs,
     unkept,
     front,
     documentAt,
+    allDraftContents,
     texts,
     documentOf,
     load,
     online,
     saving,
     open,
+    closeTab,
     save,
     saveAll,
     discardDraft,

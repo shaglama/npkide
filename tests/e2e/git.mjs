@@ -67,7 +67,7 @@ try {
   const { errors } = opened;
 
   await page.goto(link);
-  const { status, filesListed } = parts(page);
+  const { status, filesListed, tab } = parts(page);
   await filesListed();
 
   // Status bar shows the current Git branch and opens the Git pane on click.
@@ -89,6 +89,20 @@ try {
     gitPane.locator(`[data-git-row][data-path="${p}"][data-section="${section}"]`);
   await gitRow("src/hello.npk", "unstaged").waitFor();
   await gitRow("notes.txt", "untracked").waitFor();
+
+  // File Explorer tree displays matching Git status badges (M and ?).
+  await tab("Files").click();
+  const tree = page.getByRole("tree", { name: "File explorer" });
+  await tree
+    .locator('[data-tree-row][data-path="src/hello.npk"] .npk-tree-git')
+    .filter({ hasText: "M" })
+    .waitFor();
+  await tree
+    .locator('[data-tree-row][data-path="notes.txt"] .npk-tree-git')
+    .filter({ hasText: "?" })
+    .waitFor();
+  await tab("Git").click();
+  await gitRow("src/hello.npk", "unstaged").waitFor();
 
   // Clicking a changed file opens a side-by-side Monaco DiffEditor tab.
   await gitRow("src/hello.npk", "unstaged").click();
@@ -138,6 +152,16 @@ try {
   await gitPane.getByRole("button", { name: "Commit (2)", exact: true }).click();
   await status.filter({ hasText: /^Committed / }).waitFor();
   await gitPane.getByText("Working tree clean.", { exact: true }).waitFor();
+
+  // Recent Commits lists both the new commit and the initial commit, and can collapse.
+  const commitsList = gitPane.getByRole("list", { name: "Recent commits" });
+  await commitsList.getByText("Update hello and add notes", { exact: true }).waitFor();
+  await commitsList.getByText("Initial commit", { exact: true }).waitFor();
+  const commitsToggle = gitPane.getByRole("button", { name: /Recent Commits \(2\)/ });
+  await commitsToggle.click();
+  assert.equal(await commitsList.count(), 0);
+  await commitsToggle.click();
+  await commitsList.waitFor();
 
   // Push the new commit to the local bare remote.
   await gitPane.getByRole("button", { name: "Push ↑1", exact: true }).waitFor();

@@ -1272,3 +1272,214 @@ body,
   border: 1px solid var(--border);
   border-radius: 5px;
 }
+
+.npk-find-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.npk-find-modes,
+.npk-find-opts {
+  gap: 4px;
+}
+
+.npk-find-opt-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.npk-tree-git {
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  min-width: 12px;
+  text-align: center;
+}
+
+.npk-tree-git-add {
+  color: var(--ok);
+}
+
+.npk-tree-git-mod {
+  color: var(--warn);
+}
+
+.npk-tree-git-del,
+.npk-tree-git-conflict {
+  color: var(--err);
+}
+
+.npk-tree-git-dot {
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.npk-git-commits {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.npk-git-commits-toggle {
+  text-decoration: none;
+  padding: 0;
+}
+
+.npk-git-commits-toggle:hover {
+  text-decoration: underline;
+}
+
+.npk-git-commit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.npk-git-commit-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 3px 4px;
+  border-radius: 4px;
+}
+
+.npk-git-commit-row:hover {
+  background: var(--bg-card);
+}
+
+.npk-git-commit-oid {
+  font-size: 10px;
+  color: var(--accent);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 4px;
+  flex-shrink: 0;
+}
+
+.npk-git-commit-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.npk-git-commit-subject {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.npk-git-commit-meta {
+  font-size: 10px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.npk-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+.npk-editor-wrap .anvil-monaco-host {
+  flex: 1;
+  min-height: 0;
+}
+
+.npk-editor-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 3px 6px 0;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+  scrollbar-width: thin;
+}
+
+.npk-editor-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 4px 6px 4px 9px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 5px 5px 0 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.npk-editor-tab:hover {
+  background: var(--bg-card);
+  color: var(--fg);
+}
+
+.npk-editor-tab:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.npk-editor-tab-active {
+  background: var(--bg-panel);
+  color: var(--fg);
+  border-color: var(--border);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.npk-editor-tab-dirty {
+  color: var(--warn);
+  font-size: 9px;
+  flex-shrink: 0;
+}
+
+.npk-editor-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.npk-editor-tab-dir {
+  font-size: 10px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.npk-editor-tab-close {
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  color: var(--fg-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 3px;
+  flex-shrink: 0;
+}
+
+.npk-editor-tab-close:hover:not(:disabled),
+.npk-editor-tab-close:focus-visible {
+  background: var(--bg-card);
+  color: var(--fg);
+  outline: none;
+}

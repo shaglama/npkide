@@ -265,6 +265,15 @@ pub(crate) struct GitBranchInfo {
     behind: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommitSummary {
+    oid: String,
+    subject: String,
+    author: String,
+    relative_time: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GitStatusPayload {
@@ -284,6 +293,7 @@ pub(crate) struct GitStatusPayload {
     untracked: Vec<GitFileChange>,
     conflicts: Vec<GitFileChange>,
     branches: Vec<GitBranchInfo>,
+    recent_commits: Vec<GitCommitSummary>,
 }
 
 fn empty_status(available: bool) -> GitStatusPayload {
@@ -304,6 +314,7 @@ fn empty_status(available: bool) -> GitStatusPayload {
         untracked: Vec::new(),
         conflicts: Vec::new(),
         branches: Vec::new(),
+        recent_commits: Vec::new(),
     }
 }
 
@@ -476,7 +487,7 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
     };
 
     let ws = state.wb.workspace_root();
-    let (status_out, branches_out, remotes_out) = tokio::join!(
+    let (status_out, branches_out, remotes_out, log_out) = tokio::join!(
         run_git(
             ws,
             &[
@@ -503,6 +514,12 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
             LOCAL_GIT_TIMEOUT,
         ),
         run_git(&repo.repo_root, &["remote"], None, LOCAL_GIT_TIMEOUT),
+        run_git(
+            &repo.repo_root,
+            &["log", "-n", "12", "--no-color", "--format=%h%x09%s%x09%an%x09%cr"],
+            None,
+            LOCAL_GIT_TIMEOUT,
+        ),
     );
 
     let status_out = status_out?;
@@ -559,6 +576,30 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
         .ok()
         .is_some_and(|r| r.ok() && !r.stdout_str().trim().is_empty());
 
+    let mut recent_commits = Vec::new();
+    if let Ok(log) = log_out {
+        if log.ok() {
+            for line in log.stdout_str().lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.splitn(4, '\t');
+                let Some(oid) = parts.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let subject = parts.next().unwrap_or("").to_owned();
+                let author = parts.next().unwrap_or("").to_owned();
+                let relative_time = parts.next().unwrap_or("").to_owned();
+                recent_commits.push(GitCommitSummary {
+                    oid: oid.to_owned(),
+                    subject,
+                    author,
+                    relative_time,
+                });
+            }
+        }
+    }
+
     Ok(GitStatusPayload {
         available: true,
         is_repo: true,
@@ -576,6 +617,7 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
         untracked: parsed.untracked,
         conflicts: parsed.conflicts,
         branches,
+        recent_commits,
     })
 }
 
