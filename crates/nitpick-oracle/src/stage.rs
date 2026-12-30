@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use nitpick_proto::error::{NitpickProtoError, ProtoResult};
-use nitpick_syntax::{lex, string_value, SyntaxKind};
+use nitpick_syntax::{lex, SyntaxKind};
 
 /// The file whose folder npkc writes paths relative to, and which marks where
 /// one package ends and the next begins. Only its presence is read.
@@ -24,7 +24,7 @@ const MANIFEST: &str = "nitpick.toml";
 
 /// Collapses `.`, `..` and doubled slashes without looking at the disk, which
 /// is how npkc turns an import into a path.
-pub(crate) fn normalise(path: &Path) -> PathBuf {
+pub fn normalise(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -50,50 +50,13 @@ struct Import {
 /// The files `source` imports, as the compiler would look for them from
 /// `folder`, in the order the source names them.
 fn imports(source: &str, folder: &Path) -> Vec<Import> {
-    let (tokens, _) = lex(source);
-    let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
-    let mut found = Vec::new();
-    // A file's first item is its own name (`mod:main;`), which loads nothing.
-    let mut in_first_item = true;
-    for (i, token) in code.iter().enumerate() {
-        let is = |at: usize, kind: SyntaxKind| code.get(at).is_some_and(|t| t.kind == kind);
-        if token.kind == SyntaxKind::Keyword && token.text == "use" {
-            // `use std.math.*;` names no file.
-            if let Some(path) = code
-                .get(i + 1)
-                .filter(|t| t.kind == SyntaxKind::StringLit)
-                .and_then(|t| string_value(t.text))
-            {
-                let absolute = Path::new(&path).is_absolute();
-                if absolute || path.starts_with("./") || path.starts_with("../") {
-                    found.push(Import {
-                        path: normalise(&folder.join(&path)),
-                        absolute,
-                    });
-                }
-            }
-        }
-        if token.kind == SyntaxKind::Keyword && token.text == "mod" && is(i + 1, SyntaxKind::Colon)
-        {
-            // A module without members is the file of that name.
-            let empty = is(i + 3, SyntaxKind::Semi)
-                || (is(i + 3, SyntaxKind::Eq)
-                    && is(i + 4, SyntaxKind::LBrace)
-                    && is(i + 5, SyntaxKind::RBrace));
-            if let Some(name) = code.get(i + 2).filter(|_| empty && !in_first_item) {
-                let beside = |rest: String| Import {
-                    path: folder.join(rest),
-                    absolute: false,
-                };
-                found.push(beside(format!("{}.npk", name.text)));
-                found.push(beside(format!("{}/mod.npk", name.text)));
-            }
-        }
-        if matches!(token.kind, SyntaxKind::Semi | SyntaxKind::LBrace) {
-            in_first_item = false;
-        }
-    }
-    found
+    nitpick_syntax::file_imports(source)
+        .into_iter()
+        .map(|path| Import {
+            absolute: path.is_absolute(),
+            path: normalise(&folder.join(path)),
+        })
+        .collect()
 }
 
 /// True when the file declares a function called `name`.
@@ -117,9 +80,21 @@ fn io_error(what: &str, path: &Path, e: &std::io::Error) -> NitpickProtoError {
 /// Only source is ever read, and only from a regular file: a pipe would never
 /// end.
 fn read_source(path: &Path) -> Option<Vec<u8>> {
-    let is_source = path.extension().is_some_and(|e| e == "npk")
-        && fs::metadata(path).is_ok_and(|m| m.is_file());
-    is_source.then(|| fs::read(path).ok()).flatten()
+    if path.extension().is_some_and(|e| e != "npk") || !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    // A quoted import can name an extensionless module. Only include it
+    // when it has a module header, so unrelated files stay out of the copy.
+    if path.extension().is_none() {
+        let source = String::from_utf8_lossy(&bytes);
+        let (tokens, _) = lex(&source);
+        let mut code = tokens.iter().filter(|t| !t.kind.is_trivia());
+        if code.next()?.text != "mod" || code.next()?.kind != SyntaxKind::Colon {
+            return None;
+        }
+    }
+    Some(bytes)
 }
 
 /// A file of a program, as it is on disk.
@@ -267,7 +242,15 @@ impl Stage {
                     queue.push_back(next);
                 }
             }
-            if let Some(stem) = file.real.file_stem() {
+            let module = if file.real.file_name().and_then(|n| n.to_str()) == Some("mod.npk") {
+                file.real
+                    .parent()
+                    .and_then(Path::file_name)
+                    .or_else(|| file.real.file_stem())
+            } else {
+                file.real.file_stem()
+            };
+            if let Some(stem) = module {
                 self.modules
                     .entry(stem.to_string_lossy().into_owned())
                     .or_default()
@@ -348,8 +331,9 @@ impl Stage {
         if let ([file], true) = (files.as_slice(), module != "prelude") {
             return Some(self.editor_name(&file.at));
         }
-        // `Type:Trait.method<int32>`: the last name before the type arguments.
-        let name = function.split('<').next()?.rsplit('.').next()?;
+        // `Type<A>:Trait.method<int32>`: strip type arguments before taking the last name.
+        let plain = without_type_arguments(function);
+        let name = plain.rsplit('.').next()?;
         let mut fitting = files.iter().filter(|file| {
             fs::read(&file.at)
                 .is_ok_and(|text| declares_function(&String::from_utf8_lossy(&text), name))
@@ -359,6 +343,24 @@ impl Stage {
             _ => None,
         }
     }
+}
+
+/// `Map<string, List<T>>:Show.text<int32>` as `Map:Show.text`.
+fn without_type_arguments(name: &str) -> String {
+    let mut depth = 0usize;
+    name.chars()
+        .filter(|c| {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0
+        })
+        .collect()
 }
 
 /// Where a real path is kept in the copy.
@@ -576,6 +578,48 @@ mod:inner = {
         assert_eq!(file("@\"npk.prelude.list_init<int8>\""), None);
         assert_eq!(file("@\"npk.prelude.mine\""), at("b/prelude.npk"));
         assert_eq!(file("@\"npk.derived.f\""), None);
+        Ok(())
+    }
+
+    #[test]
+    fn file_of_resolves_directory_modules_and_generic_receiver_methods() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        put(
+            dir.path(),
+            &[
+                (
+                    "src/main.npk",
+                    "mod:main;\nmod:part;\nuse \"./a/x.npk\".*;\nuse \"./b/x.npk\".*;\n",
+                ),
+                (
+                    "src/part/mod.npk",
+                    "mod:part;\npub func:f = int32() { pass 1i32; };\n",
+                ),
+                (
+                    "src/a/x.npk",
+                    "mod:x;\nimpl:Box<int32> = { func:get = int32() { pass 1i32; }; };\n",
+                ),
+                (
+                    "src/b/x.npk",
+                    "mod:x;\nimpl:Map<string, int32>:Show = { func:text = string() { pass \"\"; }; };\n",
+                ),
+            ],
+        )?;
+        let stage = Stage::new(dir.path(), "src/main.npk", &BTreeMap::new())?;
+        assert_eq!(
+            stage.file_of("@\"npk.part.f\"").as_deref(),
+            Some("src/part/mod.npk")
+        );
+        assert_eq!(
+            stage.file_of("@\"npk.x.Box<int32>.get\"").as_deref(),
+            Some("src/a/x.npk")
+        );
+        assert_eq!(
+            stage
+                .file_of("@\"npk.x.Map<string, int32>:Show.text\"")
+                .as_deref(),
+            Some("src/b/x.npk")
+        );
         Ok(())
     }
 

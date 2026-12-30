@@ -236,3 +236,28 @@ fn line_ends_are_the_files_own() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn refuses_file_without_owner_write_permission() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::tempdir()?;
+    let user = scratch.path().join("config");
+    let file = scratch.path().join("a.npk");
+    std::fs::write(&file, SOURCE)?;
+    // Owner read-only, group writable: permissions().readonly() is false on Unix.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o464))?;
+    let out = npkfmt(&["a.npk"], scratch.path(), &user)?;
+    let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+    // Root bypasses owner write checks.
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open("/etc/passwd")
+        .is_ok()
+    {
+        return Ok(());
+    }
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&file)?, SOURCE);
+    Ok(())
+}

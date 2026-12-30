@@ -172,13 +172,14 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(
             "INSERT INTO chat_messages
                 (seq, msg_id, thread_id, role, agent_badge, markdown, correlation_id,
-                 chunk_index, diff_proposal_id, timestamp_utc, stream_final)
+                 chunk_index, diff_proposal_id, timestamp_utc, stream_final, first_seq)
              SELECT MAX(seq),
                     CASE WHEN COUNT(*) = 1 THEN msg_id ELSE correlation_id || '_0' END,
                     thread_id, role, agent_badge,
                     group_concat(markdown, '' ORDER BY chunk_index),
                     correlation_id, MAX(chunk_index), diff_proposal_id, MIN(timestamp_utc),
-                    CASE WHEN MAX(chunk_index) > 0 THEN 1 END
+                    CASE WHEN MAX(chunk_index) > 0 THEN 1 END,
+                    CASE WHEN COUNT(*) > 1 THEN MIN(seq) END
              FROM chat_messages_legacy GROUP BY thread_id, correlation_id;
              DROP TABLE chat_messages_legacy;",
         )?;
@@ -406,8 +407,11 @@ impl SqliteChatStore {
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(u64::from(timeout_sec.min(55)));
         loop {
-            // Subscribe before reading so a reply cannot slip between query and wait.
+            // Subscribe and register before reading so a reply cannot slip
+            // between query and wait.
             let notified = self.reply_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let reply = self
                 .connection()?
                 .query_row(
@@ -694,6 +698,40 @@ mod tests {
         assert_eq!(other.len(), 2);
         assert_eq!(other[0].msg_id, "user_0");
         assert_eq!(other[1].markdown, "new text");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_keeps_first_seq_for_interleaved_stream() -> ProtoResult<()> {
+        let tmp = tempfile::tempdir().map_err(storage_error)?;
+        let path = tmp.path().join("chat.sqlite3");
+        let raw = Connection::open(&path).map_err(storage_error)?;
+        raw.execute_batch(
+            "CREATE TABLE chat_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id TEXT NOT NULL UNIQUE,
+                thread_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                agent_badge TEXT NOT NULL,
+                markdown TEXT NOT NULL,
+                correlation_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                diff_proposal_id TEXT,
+                timestamp_utc TEXT NOT NULL,
+                UNIQUE(correlation_id, chunk_index)
+            );
+            INSERT INTO chat_messages VALUES
+                (3, 's_0', 'a', 'assistant', 'A', 'first ', 's', 0, NULL, 'epoch:10'),
+                (4, 'u_0', 'a', 'user', 'User', 'interleaved', 'u', 0, NULL, 'epoch:11'),
+                (5, 's_1', 'a', 'assistant', 'A', 'second', 's', 1, NULL, 'epoch:12');",
+        )
+        .map_err(storage_error)?;
+        drop(raw);
+        let store = SqliteChatStore::open_file(&path)?;
+        let msgs = store.read_latest("a", 10).await?;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].markdown, "first second");
+        assert_eq!(msgs[1].markdown, "interleaved");
         Ok(())
     }
 

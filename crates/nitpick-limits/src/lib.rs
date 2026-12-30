@@ -171,16 +171,21 @@ fn conjuncts(clause: &str) -> Vec<String> {
 }
 
 fn parse_nitpick_float(raw: &str) -> Option<f64> {
-    let cleaned = raw.trim().replace('_', "");
-    if !cleaned.contains('.') {
-        return None;
-    }
+    let toks = code_tokens(raw);
+    let (sign, lit) = match toks.as_slice() {
+        [t] if t.kind == SyntaxKind::FloatLit => (1.0, t.text),
+        [s, t] if s.kind == SyntaxKind::Minus && t.kind == SyntaxKind::FloatLit => (-1.0, t.text),
+        [s, t] if s.kind == SyntaxKind::Plus && t.kind == SyntaxKind::FloatLit => (1.0, t.text),
+        _ => return None,
+    };
+    let cleaned = lit.replace('_', "");
     let num_end = cleaned
         .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
         .unwrap_or(cleaned.len());
     cleaned[..num_end]
         .parse::<f64>()
         .ok()
+        .map(|v| sign * v)
         .filter(|v| v.is_finite())
 }
 
@@ -618,15 +623,38 @@ fn parse_raw_rules(root: &nitpick_syntax::SyntaxNode) -> Vec<RawRule> {
             if toks[i].kind == SyntaxKind::LAngle && rule_name.is_none() {
                 let mut ty = String::new();
                 let mut j = i + 1;
-                while j < toks.len() && toks[j].kind != SyntaxKind::RAngle {
-                    ty.push_str(toks[j].text);
+                let mut depth = 1usize;
+                while j < toks.len() && depth > 0 {
+                    match toks[j].kind {
+                        SyntaxKind::LAngle => {
+                            depth += 1;
+                            ty.push_str(toks[j].text);
+                        }
+                        SyntaxKind::RAngle => {
+                            depth -= 1;
+                            if depth > 0 {
+                                ty.push('>');
+                            }
+                        }
+                        SyntaxKind::Shr => {
+                            for _ in 0..2 {
+                                if depth > 0 {
+                                    depth -= 1;
+                                    if depth > 0 {
+                                        ty.push('>');
+                                    }
+                                }
+                            }
+                        }
+                        _ => ty.push_str(toks[j].text),
+                    }
                     j += 1;
                 }
                 if !ty.is_empty() {
                     target_type = ty;
                 }
                 // The name follows the `:` after the closing angle.
-                let mut k = j + 1;
+                let mut k = j;
                 if toks.get(k).is_some_and(|t| t.kind == SyntaxKind::Colon) {
                     k += 1;
                     if let Some(n) = toks.get(k).filter(|t| is_name(t)) {
@@ -1089,6 +1117,7 @@ impl LimitRuleAnalyzer {
                                 t.kind,
                                 SyntaxKind::Semi
                                     | SyntaxKind::Comma
+                                    | SyntaxKind::LParen
                                     | SyntaxKind::RParen
                                     | SyntaxKind::Eq
                                     | SyntaxKind::LBrace
@@ -1298,16 +1327,22 @@ impl LimitRulePort for LimitRuleAnalyzer {
                 detail: format!("unknown rule: {super_rule}"),
             });
         };
-        // `sub_rule` holds only values of its type, so its hull stops at
-        // the type's range and a counterexample is always one of them.
-        let sub_type = self.known_target_types.get(sub_rule).map_or(
-            IntInterval {
-                min: None,
-                max: None,
-            },
-            |t| type_range(t),
-        );
+        // Each rule holds only values of its type, so both hulls stop at
+        // their type's range and a counterexample is always valid for sub.
+        let open = IntInterval {
+            min: None,
+            max: None,
+        };
+        let sub_type = self
+            .known_target_types
+            .get(sub_rule)
+            .map_or(open, |t| type_range(t));
+        let sup_type = self
+            .known_target_types
+            .get(super_rule)
+            .map_or(open, |t| type_range(t));
         let sub = sub.intersect(sub_type);
+        let sup = sup.intersect(sup_type);
         let cannot_decide = |why: &str| NitpickProtoError::StorageOrIo {
             detail: format!("cannot decide whether {sub_rule} is subsumed by {super_rule}: {why}"),
         };
@@ -1353,7 +1388,11 @@ impl LimitRulePort for LimitRuleAnalyzer {
             if !sub_type.contains(v) {
                 return Some(false);
             }
-            let in_super = eval_rule_value(&self.known_clauses, super_rule, v);
+            let in_super = if !sup_type.contains(v) {
+                Some(false)
+            } else {
+                eval_rule_value(&self.known_clauses, super_rule, v)
+            };
             if in_super == Some(true) {
                 return Some(false);
             }
@@ -2050,6 +2089,77 @@ func:main = int32() {
                 .await;
             assert!(!matches!(got, Ok(None)), "{src}{got:?}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn float_parser_rejects_compound_and_disjunctive_clauses() {
+        let int_src = "Rules<int32>:r_sub = { $ >= 5i32, $ <= 100i32 };\n\
+            Rules<int32>:r_sup = { $ >= 5i32 && $ <= 10i32 || $ == mod.ZERO };\n";
+        let got = LimitRuleAnalyzer::from_source(int_src)
+            .check_rule_subsumption("r_sub", "r_sup")
+            .await;
+        assert!(
+            !matches!(got, Ok(None)),
+            "disjunctive clause with dot must not be proved subsumed: {got:?}"
+        );
+
+        let flt_src = "Rules<flt64>:r_sub = { $ >= 0.0f64, $ <= 5.0f64 };\n\
+            Rules<flt64>:r_sup = { $ >= 10.0f64 || $ >= 0.0f64 };\n";
+        let got = LimitRuleAnalyzer::from_source(flt_src)
+            .check_rule_subsumption("r_sub", "r_sup")
+            .await;
+        assert!(
+            !matches!(got, Ok(Some(_))),
+            "disjunctive float clause must not produce false counterexample: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subsumption_respects_super_rule_target_type_bounds() -> ProtoResult<()> {
+        let src = "Rules<int32>:r_sub = { $ >= -5i32, $ <= 5i32 };\n\
+            Rules<uint8>:r_sup = { $ <= 10u8 };\n";
+        let got = LimitRuleAnalyzer::from_source(src)
+            .check_rule_subsumption("r_sub", "r_sup")
+            .await?;
+        assert!(
+            got.is_some(),
+            "negative int32 values are outside uint8 bounds: {got:?}"
+        );
+
+        let src2 = "Rules<int32>:r_sub = { $ >= 0i32, $ <= 1000i32 };\n\
+            Rules<uint8>:r_sup = { $ >= 0u8, $ != 3u8 };\n";
+        let got2 = LimitRuleAnalyzer::from_source(src2)
+            .check_rule_subsumption("r_sub", "r_sup")
+            .await?;
+        assert!(got2.is_some(), "values > 255 are outside uint8: {got2:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn rules_with_generic_target_types_and_limit_return_types() -> ProtoResult<()> {
+        let src = "Rules<List<int32>>:non_empty = { $.len > 0i64 };\n\
+            Rules<int32>:r_pos = { $ > 0i32 };\n\
+            func:make = limit<r_pos> int32(int32:x) {\n\
+                int32->:p = @x;\n\
+                pass <-p;\n\
+            };\n";
+        let analyzer = LimitRuleAnalyzer::from_source(src);
+        let report =
+            analyzer.analyze_rules_sync(&SyntaxEngine::new().parse_cst(src), &empty_bundle())?;
+        assert!(
+            report
+                .rules
+                .iter()
+                .any(|r| r.rule_name == "non_empty" && r.target_type == "List<int32>"),
+            "missing generic target rule: {:?}",
+            report.rules
+        );
+        assert!(
+            report.address_taken_violations.is_empty(),
+            "limit return type must not taint ordinary parameter x: {:?}",
+            report.address_taken_violations
+        );
         Ok(())
     }
 }

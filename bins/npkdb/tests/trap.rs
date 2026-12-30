@@ -46,6 +46,17 @@ fn trap_refuses_a_line_break_in_an_argument() -> std::io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn format_value_rejects_underscore_only_hex() -> std::io::Result<()> {
+    for bad in ["_", "0x___", "0X_"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_npkdb"))
+            .args(["--format-value", bad, "int8"])
+            .output()?;
+        assert_eq!(out.status.code(), Some(2), "{bad}: {out:?}");
+    }
+    Ok(())
+}
+
 /// The user's `extra_picky_no_wildx` setting reaches the compiler.
 #[test]
 fn trap_passes_the_no_wildx_setting_on() -> Result<(), Box<dyn std::error::Error>> {

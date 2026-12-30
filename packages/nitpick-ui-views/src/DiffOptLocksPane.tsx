@@ -37,6 +37,20 @@ export function firstDifferentLine(
   return null;
 }
 
+/** Show the same columns on both sides, including the first difference. */
+function excerpts(a: string | null, b: string | null): [string, string] {
+  const left = Array.from(a ?? "");
+  const right = Array.from(b ?? "");
+  let column = 0;
+  while (column < left.length && left[column] === right[column]) column++;
+  const start = Math.max(0, column - 200);
+  const excerpt = (line: string[]) =>
+    (start ? "…" : "") +
+    line.slice(start, start + 400).join("") +
+    (line.length > start + 400 ? "…" : "");
+  return [a === null ? "(ended)" : excerpt(left), b === null ? "(ended)" : excerpt(right)];
+}
+
 /** Where the outputs part ways, for each stream in which they do. */
 function outputDifferences(diffOpt: DualOptDiffResponse) {
   return diffOpt.differsIn
@@ -50,6 +64,7 @@ function outputDifferences(diffOpt: DualOptDiffResponse) {
             are not text.
           </div>
         );
+      const [left, right] = excerpts(at.a, at.b);
       return (
         <div key={stream}>
           <div className="npk-section-label">
@@ -57,10 +72,10 @@ function outputDifferences(diffOpt: DualOptDiffResponse) {
           </div>
           <pre className="npk-pre">
             <span className="npk-diff-del" style={{ display: "block" }}>
-              -O0 {at.a === null ? "(ended)" : at.a.slice(0, 400)}
+              -O0 {left}
             </span>
             <span className="npk-diff-add" style={{ display: "block" }}>
-              -O2 {at.b === null ? "(ended)" : at.b.slice(0, 400)}
+              -O2 {right}
             </span>
           </pre>
         </div>

@@ -81,7 +81,7 @@ impl SExpr {
 /// symbols keep their bars for the caller to strip, and strings their quotes.
 fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
     let mut i = start;
-    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
     if i >= bytes.len() {
@@ -91,7 +91,7 @@ fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
         i += 1;
         let mut items = Vec::new();
         loop {
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
             if i >= bytes.len() {
@@ -108,17 +108,29 @@ fn parse_sexpr(bytes: &[u8], start: usize) -> Option<(SExpr, usize)> {
         None
     } else {
         let s = i;
-        if matches!(bytes[i], b'|' | b'"') {
-            let close = bytes[i];
+        if bytes[i] == b'"' {
             i += 1;
-            // `""` inside a string is a quote, and reads as two strings.
-            while i < bytes.len() && bytes[i] != close {
+            // In SMT-LIB 2 strings, `""` is an escaped quote inside one string.
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'|' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'|' {
                 i += 1;
             }
             i = (i + 1).min(bytes.len());
         } else {
             while i < bytes.len()
-                && !(bytes[i] as char).is_whitespace()
+                && !bytes[i].is_ascii_whitespace()
                 && bytes[i] != b'('
                 && bytes[i] != b')'
             {
@@ -910,5 +922,20 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(())
+    }
+
+    #[test]
+    fn parse_simple_model_handles_escaped_quotes_and_utf8_symbols() {
+        let model = "sat\n(\n\
+            (define-fun s1 () String \"a\"\"b\")\n\
+            (define-fun s2 () String \"\"\"hello\")\n\
+            (define-fun x\u{00e0}b () Int 1)\n\
+            (define-fun x\u{00c5}b () Int 2)\n\
+        )\n";
+        let got = parse_simple_model(model);
+        assert_eq!(got.get("s1").map(String::as_str), Some("\"a\"\"b\""));
+        assert_eq!(got.get("s2").map(String::as_str), Some("\"\"\"hello\""));
+        assert_eq!(got.get("x\u{00e0}b").map(String::as_str), Some("1"));
+        assert_eq!(got.get("x\u{00c5}b").map(String::as_str), Some("2"));
     }
 }

@@ -145,7 +145,7 @@ impl Program {
     /// The place of an error site. `None` for a site of the runtime's own.
     pub(crate) fn step(&self, site: usize) -> Option<ErrorStep> {
         let (name, line) = self.sites.get(site).filter(|(_, line)| *line > 0)?;
-        let path = self.names_from.join(name);
+        let path = nitpick_oracle::normalise(&self.names_from.join(name));
         let file = self.files.iter().find(|f| f.path == path);
         let source = file.and_then(|f| f.text.lines().nth(usize::try_from(line - 1).ok()?));
         Some(ErrorStep {
@@ -375,6 +375,42 @@ impl:<T>:List<T> = {
         assert_eq!(program.error_name(-4118).as_deref(), Some("StackExhausted"));
         assert_eq!(program.error_name(7), None);
         assert_eq!(program.error_name(-9), None);
+        Ok(())
+    }
+
+    #[test]
+    fn step_normalises_parent_directory_paths() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("src"))?;
+        std::fs::create_dir(dir.path().join("lib"))?;
+        let main = dir.path().join("src/main.npk");
+        let input = dir.path().join("lib/input.npk");
+        std::fs::write(
+            &main,
+            "mod:main;\nuse \"../lib/input.npk\".*;\nfunc:main = int32() { pass raw f(); };\n",
+        )?;
+        std::fs::write(
+            &input,
+            "mod:input;\nerror:EBad;\npub func:f = int32() { fail EBad; };\n",
+        )?;
+        let ir = "@npk.sitep.0 = internal constant [16 x i8] c\"../lib/input.npk\"\n\
+@npk.site.lines = internal constant [2 x i32] [i32 0, i32 3]\n\
+@npk.site.paths = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } { ptr null, i64 0 }, { ptr, i64 } { ptr @npk.sitep.0, i64 16 }]\n";
+        let program = Program::read(&main, ir);
+        let step = program
+            .step(1)
+            .ok_or_else(|| std::io::Error::other("missing error step"))?;
+        assert!(
+            step.file
+                .as_deref()
+                .is_some_and(|f| f.ends_with("lib/input.npk")),
+            "expected lib/input.npk, got {:?}",
+            step.file
+        );
+        assert_eq!(
+            step.source.as_deref(),
+            Some("pub func:f = int32() { fail EBad; };")
+        );
         Ok(())
     }
 

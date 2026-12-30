@@ -416,7 +416,8 @@ pub async fn trap_backtrace(
                 None => Ok(0),
             }
         };
-        let (status, out, err) = tokio::join!(child.wait(), read_out, read_err);
+        let (out, err) = tokio::join!(read_out, read_err);
+        let status = child.wait().await;
         status.and(out).and(err)
     };
     match tokio::time::timeout(TRAP_RUN_LIMIT, run).await {
