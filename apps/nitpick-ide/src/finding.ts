@@ -75,12 +75,13 @@ export interface TextMatch {
   readonly col: number;
   readonly endCol: number;
   readonly lineText: string;
+  readonly mark: readonly [number, number];
 }
 
 /** Workspace full-text search matches, grouped by file with marked spans. */
 export function textSearchGroups(matches: readonly TextMatch[]): FindGroup[] {
   const files = new Map<string, FindRow[]>();
-  for (const { relPath, line, col, endCol, lineText } of matches) {
+  for (const { relPath, line, col, lineText, mark } of matches) {
     const rows = files.get(relPath) ?? [];
     files.set(relPath, rows);
     rows.push({
@@ -88,7 +89,7 @@ export function textSearchGroups(matches: readonly TextMatch[]): FindGroup[] {
       line,
       col,
       label: lineText,
-      mark: [col - 1, endCol - 1],
+      mark,
       detail: `line ${line}`,
     });
   }

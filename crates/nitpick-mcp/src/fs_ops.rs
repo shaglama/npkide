@@ -333,6 +333,8 @@ pub(crate) async fn api_rename(
         }
 
         let mut updated_files: Vec<String> = Vec::new();
+        // The file was moved, and these still name it by its old path.
+        let mut not_updated: Vec<String> = Vec::new();
         let mut draft_edits: serde_json::Map<String, Value> = serde_json::Map::new();
         for (pre_rel, post_rel, pre_source, edits) in planned_with_sources {
             if req.module_drafts.contains_key(&pre_rel) {
@@ -358,11 +360,14 @@ pub(crate) async fn api_rename(
                     {
                         state_bg.names.forget(&root.join(&post_rel));
                         updated_files.push(post_rel);
+                    } else {
+                        not_updated.push(post_rel);
                     }
                 }
             }
         }
         updated_files.sort();
+        not_updated.sort();
 
         let moved_json: Vec<Value> = moved_pairs
             .iter()
@@ -376,6 +381,7 @@ pub(crate) async fn api_rename(
             "isDir": is_dir,
             "moved": moved_json,
             "updatedFiles": updated_files,
+            "notUpdated": not_updated,
             "draftEdits": Value::Object(draft_edits),
         }))
     })

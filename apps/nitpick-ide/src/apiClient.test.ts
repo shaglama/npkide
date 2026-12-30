@@ -330,6 +330,7 @@ describe("filesystem explorer routes", () => {
         isDir: false,
         moved: [{ from: "src/a.npk", to: "src/b.npk" }],
         updatedFiles: ["src/main.npk"],
+        notUpdated: [],
         draftEdits: {},
       }),
       "application/json",

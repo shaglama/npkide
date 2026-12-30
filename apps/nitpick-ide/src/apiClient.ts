@@ -258,6 +258,8 @@ export interface RenameResult {
   readonly isDir: boolean;
   readonly moved: readonly { readonly from: string; readonly to: string }[];
   readonly updatedFiles: readonly string[];
+  /** Files that import a moved one and could not be changed. */
+  readonly notUpdated: readonly string[];
   readonly draftEdits: Readonly<Record<string, readonly TextEditHunk[]>>;
 }
 
@@ -871,13 +873,18 @@ export interface TextSearchMatch {
   readonly line: number;
   readonly col: number;
   readonly endCol: number;
+  /** The line, or the part of a long one that has the match. */
   readonly lineText: string;
+  /** Where the match is in `lineText`. */
+  readonly mark: readonly [number, number];
 }
 
 export interface TextSearchResponse {
   readonly matches: readonly TextSearchMatch[];
   readonly truncated: boolean;
   readonly searchedFiles: number;
+  /** Files were left out: there are too many, or they are too large. */
+  readonly incomplete: boolean;
 }
 
 export async function searchWorkspaceText(opts: {

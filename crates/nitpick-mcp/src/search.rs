@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path};
 
 use axum::extract::State;
@@ -26,6 +27,8 @@ const MAX_QUERY_BYTES: usize = 2048;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 500;
 const MAX_LINE_PREVIEW_BYTES: usize = 1024;
+/// What is shown before a match far to the right in a long line.
+const PREVIEW_BEFORE_BYTES: usize = 80;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,7 +49,10 @@ pub(crate) struct TextSearchMatch {
     line: u32,
     col: u32,
     end_col: u32,
+    /// The line, or the part of a long one that has the match.
     line_text: String,
+    /// Where the match is in `line_text`, in UTF-16 units from 0.
+    mark: (u32, u32),
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +61,8 @@ pub(crate) struct SearchResponse {
     matches: Vec<TextSearchMatch>,
     truncated: bool,
     searched_files: usize,
+    /// Files were left out: there are too many, or they are too large.
+    incomplete: bool,
 }
 
 fn is_safe_draft_key(rel_path: &str) -> bool {
@@ -93,19 +101,41 @@ fn whole_word_ok(line: &str, start: usize, end: usize) -> bool {
     left_ok && right_ok
 }
 
-fn preview_line(line: &str, match_end: usize) -> String {
-    if line.len() <= MAX_LINE_PREVIEW_BYTES {
-        return line.to_owned();
+fn utf16_len(text: &str) -> u32 {
+    u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)
+}
+
+/// The last place at or before `at` where a character begins.
+fn boundary(line: &str, at: usize) -> usize {
+    (0..=at.min(line.len()))
+        .rev()
+        .find(|&i| line.is_char_boundary(i))
+        .unwrap_or(0)
+}
+
+/// What is shown of a line, and where the match is in it.
+fn preview_line(line: &str, start: usize, end: usize) -> (String, (u32, u32)) {
+    let from = if line.len() <= MAX_LINE_PREVIEW_BYTES || end <= MAX_LINE_PREVIEW_BYTES {
+        0
+    } else {
+        boundary(line, start.saturating_sub(PREVIEW_BEFORE_BYTES))
+    };
+    let to = boundary(line, (from + MAX_LINE_PREVIEW_BYTES).max(end));
+    let lead = if from > 0 { "\u{2026}" } else { "" };
+    let begin = utf16_len(lead) + utf16_len(&line[from..start]);
+    (
+        format!("{lead}{}", &line[from..to]),
+        (begin, begin + utf16_len(&line[start..end])),
+    )
+}
+
+/// Where to look on after a match. A part of one that is no whole word can be
+/// the beginning of one that is.
+fn after(text: &str, start: usize, end: usize, taken: bool) -> usize {
+    if taken {
+        return end;
     }
-    let limit = match_end
-        .saturating_add(120)
-        .clamp(MAX_LINE_PREVIEW_BYTES, 2048)
-        .min(line.len());
-    let mut cut = limit;
-    while cut > 0 && !line.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    line[..cut].to_owned()
+    start + text[start..].chars().next().map_or(1, char::len_utf8)
 }
 
 fn find_line_spans(
@@ -124,10 +154,11 @@ fn find_line_spans(
         while let Some(rel) = line[cursor..].find(query) {
             let start = cursor + rel;
             let end = start + query.len();
-            if !whole_word || whole_word_ok(line, start, end) {
+            let taken = !whole_word || whole_word_ok(line, start, end);
+            if taken {
                 spans.push((start, end));
             }
-            cursor = end;
+            cursor = after(line, start, end, taken);
         }
         return spans;
     }
@@ -138,10 +169,11 @@ fn find_line_spans(
         while let Some(rel) = folded[cursor..].find(query_lower) {
             let start = cursor + rel;
             let end = start + query_lower.len();
-            if !whole_word || whole_word_ok(line, start, end) {
+            let taken = !whole_word || whole_word_ok(line, start, end);
+            if taken {
                 spans.push((start, end));
             }
-            cursor = end;
+            cursor = after(line, start, end, taken);
         }
         return spans;
     }
@@ -164,6 +196,7 @@ fn find_line_spans(
     while let Some(rel) = folded[cursor..].find(query_lower) {
         let start = cursor + rel;
         let end = start + query_lower.len();
+        let mut taken = false;
         if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
             orig_map.get(start),
             end.checked_sub(1).and_then(|i| orig_map.get(i)),
@@ -173,9 +206,10 @@ fn find_line_spans(
                 && (!whole_word || whole_word_ok(line, orig_start, orig_end))
             {
                 spans.push((orig_start, orig_end));
+                taken = true;
             }
         }
-        cursor = end;
+        cursor = after(&folded, start, end, taken);
     }
     spans
 }
@@ -200,22 +234,29 @@ fn search_text_content(
             if matches.len() >= MAX_SEARCH_MATCHES {
                 return true;
             }
-            let col = 1u32.saturating_add(
-                u32::try_from(line[..start].encode_utf16().count()).unwrap_or(u32::MAX),
-            );
-            let end_col = 1u32.saturating_add(
-                u32::try_from(line[..end].encode_utf16().count()).unwrap_or(u32::MAX),
-            );
+            let col = utf16_len(&line[..start]).saturating_add(1);
+            let end_col = utf16_len(&line[..end]).saturating_add(1);
+            let (line_text, mark) = preview_line(line, start, end);
             matches.push(TextSearchMatch {
                 rel_path: rel_path.to_owned(),
                 line: line_no,
                 col,
                 end_col,
-                line_text: preview_line(line, end),
+                line_text,
+                mark,
             });
         }
     }
     false
+}
+
+/// Whether a file that is too large to be read is one that a search is about.
+fn looks_like_text(path: &Path) -> bool {
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(8192).read_to_end(&mut head))
+        .is_ok()
+        && !head.contains(&0)
 }
 
 fn run_workspace_search(root: &Path, state_dir: &Path, req: SearchRequest) -> SearchResponse {
@@ -224,10 +265,11 @@ fn run_workspace_search(root: &Path, state_dir: &Path, req: SearchRequest) -> Se
             matches: Vec::new(),
             truncated: false,
             searched_files: 0,
+            incomplete: false,
         };
     }
 
-    let (disk_files, _, _) = list_ws_files(root, state_dir);
+    let (disk_files, _, mut incomplete) = list_ws_files(root, state_dir);
     let mut all_paths: BTreeSet<String> = disk_files.into_iter().collect();
     for key in req.drafts.keys() {
         if is_safe_draft_key(key) {
@@ -249,8 +291,11 @@ fn run_workspace_search(root: &Path, state_dir: &Path, req: SearchRequest) -> Se
 
     for rel_path in all_paths {
         if let Some(draft_text) = req.drafts.get(&rel_path) {
-            if draft_text.len() as u64 > MAX_SEARCH_FILE_BYTES || draft_text.as_bytes().contains(&0)
-            {
+            if draft_text.as_bytes().contains(&0) {
+                continue;
+            }
+            if draft_text.len() as u64 > MAX_SEARCH_FILE_BYTES {
+                incomplete = true;
                 continue;
             }
             searched_files += 1;
@@ -273,7 +318,11 @@ fn run_workspace_search(root: &Path, state_dir: &Path, req: SearchRequest) -> Se
         let Ok(meta) = fs::symlink_metadata(&full) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_SEARCH_FILE_BYTES {
+            incomplete |= looks_like_text(&full);
             continue;
         }
         let Ok(bytes) = fs::read(&full) else {
@@ -304,6 +353,7 @@ fn run_workspace_search(root: &Path, state_dir: &Path, req: SearchRequest) -> Se
         matches,
         truncated,
         searched_files,
+        incomplete,
     }
 }
 
@@ -343,6 +393,27 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].line, out[0].col, out[0].end_col), (1, 1, 6));
         assert_eq!((out[1].line, out[1].col, out[1].end_col), (1, 7, 12));
+
+        // `a-a` in `xa-a-a` is only a word of its own the second time.
+        for (line, query) in [("xa-a-a", "a-a"), ("xé-é-é", "é-é")] {
+            for case_sensitive in [false, true] {
+                let mut late = Vec::new();
+                search_text_content("a", line, query, query, case_sensitive, true, &mut late);
+                let cols: Vec<_> = late.iter().map(|m| (m.col, m.end_col)).collect();
+                assert_eq!(cols, [(4, 7)], "{line} {case_sensitive}");
+            }
+        }
+
+        // A match far to the right is in what is shown of its line.
+        let long = format!("{}é needle {}", "ü".repeat(4000), "x".repeat(4000));
+        let mut far = Vec::new();
+        search_text_content("a", &long, "needle", "needle", false, false, &mut far);
+        let (from, to) = far[0].mark;
+        let shown: Vec<u16> = far[0].line_text.encode_utf16().collect();
+        let marked = &shown[from as usize..to as usize];
+        assert_eq!(String::from_utf16_lossy(marked), "needle");
+        assert_eq!(far[0].col, 4003);
+        assert!(far[0].line_text.len() < 1200);
 
         let mut unicode = Vec::new();
         search_text_content("a.txt", text, "café", "café", false, false, &mut unicode);

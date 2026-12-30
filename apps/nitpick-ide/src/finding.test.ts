@@ -63,9 +63,10 @@ describe("the find pane's lists", () => {
 
   it("groups workspace text search matches by file with exact mark spans", () => {
     const groups = textSearchGroups([
-      { relPath: "src/a.npk", line: 2, col: 5, endCol: 10, lineText: "    hello world" },
-      { relPath: "src/a.npk", line: 9, col: 1, endCol: 6, lineText: "HELLO" },
-      { relPath: "README.md", line: 1, col: 3, endCol: 8, lineText: "# hello" },
+      { relPath: "src/a.npk", line: 2, col: 5, endCol: 10, lineText: "    hello world", mark: [4, 9] },
+      { relPath: "src/a.npk", line: 9, col: 1, endCol: 6, lineText: "HELLO", mark: [0, 5] },
+      // The part of a long line that has the match.
+      { relPath: "README.md", line: 1, col: 3000, endCol: 3005, lineText: "… hello", mark: [2, 7] },
     ]);
     expect(groups.map((g) => [g.title, g.rows.length])).toEqual([
       ["src/a.npk", 2],
@@ -73,6 +74,8 @@ describe("the find pane's lists", () => {
     ]);
     const [first] = groups[0]!.rows;
     expect(first?.label.slice(...first.mark!)).toBe("hello");
+    const [far] = groups[1]!.rows;
+    expect([far?.label.slice(...far.mark!), far?.col]).toEqual(["hello", 3000]);
     expect([first?.line, first?.col, first?.detail]).toEqual([2, 5, "line 2"]);
   });
 });

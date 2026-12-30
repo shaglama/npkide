@@ -228,18 +228,46 @@ try {
   assert.equal(await row("empty_dir").count(), 0);
   await assert.rejects(stat(join(root, "empty_dir")), { code: "ENOENT" });
 
-  // Delete non-empty folder src/lib (confirmation names contents).
-  let deletePrompt = "";
+  // What is typed while a move is under way stays as typed: the changes of the
+  // imports were worked out for the text before it.
+  await row("src/main.npk").click();
+  await waitForText('use "./lib/math.npk" as util;');
+  const typeAtTop = async (words) => {
+    await page.locator(".monaco-editor .view-lines").click();
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.insertText(words);
+  };
+  await typeAtTop("// one\n");
+  let goOn;
+  const typed = new Promise((next) => (goOn = next));
+  await page.route("**/api/workbench/fs/rename", async (route) => {
+    const response = await route.fetch();
+    await typed;
+    await route.fulfill({ response });
+  });
   await row("src/lib").hover();
+  await page.getByRole("button", { name: "Rename or move src/lib", exact: true }).click();
+  await page.getByLabel("New path relative to this workspace").fill("src/moved");
+  await button("Rename / Move").click();
+  await typeAtTop("// two, and a longer line\n");
+  goOn();
+  await status.filter({ hasText: "change the imports in src/main.npk yourself" }).waitFor();
+  await page.unroute("**/api/workbench/fs/rename");
+  assert.match(await text(), /^\/\/ two, and a longer line\s*\/\/ one\s*mod:main;/);
+  await waitForText('use "./lib/math.npk" as util;');
+
+  // Delete non-empty folder src/moved (confirmation names contents).
+  let deletePrompt = "";
+  await row("src/moved").hover();
   page.once("dialog", (d) => {
     deletePrompt = d.message();
     return d.accept();
   });
-  await page.getByRole("button", { name: "Delete src/lib", exact: true }).click();
-  await status.filter({ hasText: "Deleted src/lib" }).waitFor();
+  await page.getByRole("button", { name: "Delete src/moved", exact: true }).click();
+  await status.filter({ hasText: "Deleted src/moved" }).waitFor();
   assert.match(deletePrompt, /all of its contents/);
-  assert.equal(await row("src/lib").count(), 0);
-  await assert.rejects(stat(join(root, "src/lib")), { code: "ENOENT" });
+  assert.equal(await row("src/moved").count(), 0);
+  await assert.rejects(stat(join(root, "src/moved")), { code: "ENOENT" });
 
   assert.deepEqual(errors, []);
   console.log("Explorer checks passed");

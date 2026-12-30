@@ -980,12 +980,15 @@ export function App() {
         return;
       }
       const groups = textSearchGroups(res.matches);
+      const gaps = res.incomplete
+        ? " Some files were not searched: there are too many, or they are larger than 2 MiB."
+        : "";
       setFinding({
         query,
         groups,
         summary: !res.matches.length
-          ? `No matches for "${query}" across ${res.searchedFiles} ${res.searchedFiles === 1 ? "file" : "files"}.`
-          : `${res.matches.length}${res.truncated ? "+" : ""} ${res.matches.length === 1 ? "match" : "matches"} in ${groups.length} ${groups.length === 1 ? "file" : "files"}${res.truncated ? " (first 500 shown)" : ""}.`,
+          ? `No matches for "${query}" across ${res.searchedFiles} ${res.searchedFiles === 1 ? "file" : "files"}.${gaps}`
+          : `${res.matches.length}${res.truncated ? "+" : ""} ${res.matches.length === 1 ? "match" : "matches"} in ${groups.length} ${groups.length === 1 ? "file" : "files"}${res.truncated ? " (first 500 shown)" : ""}.${gaps}`,
       });
       return;
     }

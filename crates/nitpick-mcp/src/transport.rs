@@ -603,7 +603,8 @@ fn tool_report() -> Json<Value> {
     Json(Value::Object(report))
 }
 
-/// Most files the workbench's file list holds.
+/// Most files the workbench's file list holds: as many of the project's own
+/// kinds, and as many others.
 pub(crate) const MAX_LISTED_FILES: usize = 4_000;
 
 /// Most folders the workbench's file list holds.
@@ -616,11 +617,14 @@ const MAX_EDITOR_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// some out.
 ///
 /// Folders near the top are read first and hidden ones last, so what a limit
-/// leaves out is deep down or in a cache, not `src/main.npk`.
+/// leaves out is deep down or in a cache, not `src/main.npk`. Nor do pictures
+/// and data files, of which there can be thousands, take the place of a
+/// `.npk`, `.toml` or `.md` file.
 pub(crate) fn list_ws_files(root: &Path, state_dir: &Path) -> (Vec<String>, Vec<String>, bool) {
     const MAX_VISITED: usize = 20_000;
     const MAX_DEPTH: usize = 24;
     let mut files = Vec::new();
+    let mut others = 0usize;
     let mut dirs = Vec::new();
     let mut visited = 0usize;
     let mut truncated = false;
@@ -674,9 +678,17 @@ pub(crate) fn list_ws_files(root: &Path, state_dir: &Path) -> (Vec<String>, Vec<
                     folders.push_back((path, depth + 1));
                 }
             } else if kind.is_file() {
-                if files.len() >= MAX_LISTED_FILES {
+                let kind = path.extension().and_then(|s| s.to_str());
+                if matches!(kind, Some("npk" | "toml" | "md")) {
+                    if files.len() - others >= MAX_LISTED_FILES {
+                        truncated = true;
+                        break 'folders;
+                    }
+                } else if others < MAX_LISTED_FILES {
+                    others += 1;
+                } else {
                     truncated = true;
-                    break 'folders;
+                    continue;
                 }
                 if let Ok(rel) = path.strip_prefix(root) {
                     files.push(rel.to_string_lossy().replace('\\', "/"));

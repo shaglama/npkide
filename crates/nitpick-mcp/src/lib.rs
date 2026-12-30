@@ -961,6 +961,42 @@ mod tests {
         Ok(())
     }
 
+    /// Pictures and data come before `src` in the alphabet, and thousands of
+    /// them took the place of the program.
+    #[tokio::test]
+    async fn other_files_do_not_crowd_out_the_program() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets)?;
+        for n in 0..=transport::MAX_LISTED_FILES {
+            std::fs::write(assets.join(format!("{n}.png")), "")?;
+        }
+        std::fs::create_dir(dir.path().join("src"))?;
+        std::fs::write(dir.path().join("src/main.npk"), "mod:main;\n")?;
+        let (_, list) = get_json(&app, &token, "/api/workbench/files").await?;
+        assert_eq!(list["truncated"], true);
+        let files = list["files"].as_array().ok_or("no files")?;
+        assert_eq!(files.len(), transport::MAX_LISTED_FILES + 1);
+        assert!(files.contains(&json!("src/main.npk")));
+
+        // A search says that it did not look everywhere.
+        let ask = |query: &str| {
+            let body = json!({ "query": query }).to_string();
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, "/api/workbench/search", body).await }
+        };
+        let (_, found) = ask("mod:main").await?;
+        assert_eq!(found["matches"][0]["relPath"], "src/main.npk");
+        assert_eq!(found["incomplete"], true);
+        std::fs::remove_dir_all(&assets)?;
+        assert_eq!(ask("mod:main").await?.1["incomplete"], false);
+        std::fs::write(dir.path().join("log.txt"), "line\n".repeat(500_000))?;
+        assert_eq!(ask("mod:main").await?.1["incomplete"], true);
+        std::fs::write(dir.path().join("log.txt"), vec![0; 2_500_000])?;
+        assert_eq!(ask("mod:main").await?.1["incomplete"], false);
+        Ok(())
+    }
+
     /// What builds and package managers write is left out, and a folder of the
     /// project that is only called `build` is not.
     #[tokio::test]
@@ -1370,6 +1406,40 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{del}");
         assert!(!dir.path().join("src/math").exists());
         assert_eq!(del["files"], json!(["src/math/calc.npk"]));
+        Ok(())
+    }
+
+    /// The move is done by then, so the person has to know what still names the
+    /// old path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_move_names_the_files_it_could_not_change() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let root = dir.path();
+        let locked = root.join("locked");
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::create_dir(&locked)?;
+        std::fs::write(root.join("src/util.npk"), "mod:util;\n")?;
+        let user = "mod:user;\nuse \"../src/util.npk\".*;\n";
+        std::fs::write(locked.join("user.npk"), user)?;
+        let allow = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode))
+        };
+        allow(0o555)?;
+        // Nothing is locked for root.
+        if std::fs::write(locked.join("probe"), "").is_ok() {
+            return Ok(());
+        }
+        let body = json!({"fromRelPath": "src/util.npk", "toRelPath": "src/tool.npk"});
+        let uri = "/api/workbench/fs/rename";
+        let answer = post_json(&app, &token, uri, body.to_string()).await;
+        allow(0o755)?;
+        let (st, moved) = answer?;
+        assert_eq!(st, StatusCode::OK, "{moved}");
+        assert_eq!(moved["updatedFiles"], json!(["src/tool.npk"]));
+        assert_eq!(moved["notUpdated"], json!(["locked/user.npk"]));
         Ok(())
     }
 

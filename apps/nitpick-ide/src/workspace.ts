@@ -597,6 +597,7 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         await Promise.all(affected.map((d) => keeper.pause(d)));
 
         const moduleDrafts = documents.moduleDrafts(null);
+        const asked = new Map(documents.drafts().map((d) => [d, d.model.getVersionId()]));
         const res = await renamePath({ fromRelPath, toRelPath, updateRefs, moduleDrafts });
         if ("error" in res) {
           for (const d of affected) keeper.resume(d, false);
@@ -633,10 +634,17 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
         }
 
         // Apply planned ref updates to dirty Nitpick drafts as a single undoable edit.
+        // They are of the text that was asked about: what was typed since has
+        // moved it, and they would change something else.
         let updatedDraftCount = 0;
+        const notUpdated = [...res.notUpdated];
         for (const [postRel, edits] of Object.entries(res.draftEdits)) {
           const doc = documents.get(postRel);
           if (!doc || !edits.length || doc.model.isDisposed()) continue;
+          if (doc.model.getVersionId() !== asked.get(doc)) {
+            notUpdated.push(postRel);
+            continue;
+          }
           doc.model.pushStackElement();
           doc.model.pushEditOperations(
             [],
@@ -677,7 +685,10 @@ export function useWorkspace(status: (message: string) => void, watcher: Watcher
           totalUpdated > 0
             ? ` · updated ${totalUpdated} ${totalUpdated === 1 ? "file" : "files"}`
             : "";
-        status(`${verb} ${fromRelPath} to ${toRelPath}${suffix}`);
+        const left = notUpdated.length
+          ? ` · change the imports in ${notUpdated.join(", ")} yourself`
+          : "";
+        status(`${verb} ${fromRelPath} to ${toRelPath}${suffix}${left}`);
       });
 
       if (ok) await refreshFiles();
