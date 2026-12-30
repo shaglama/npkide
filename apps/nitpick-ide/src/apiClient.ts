@@ -865,3 +865,140 @@ export function terminalWsUrl(sessionId: string, ticket: string): string {
   const q = encodeURIComponent(ticket);
   return `${proto}//${location.host}/api/workbench/terminal/ws/${id}?ticket=${q}`;
 }
+
+export interface GitFileChange {
+  readonly relPath: string;
+  readonly status: string;
+  readonly origPath: string | null;
+}
+
+export interface GitBranchInfo {
+  readonly name: string;
+  readonly current: boolean;
+  readonly upstream: string | null;
+  readonly ahead: number;
+  readonly behind: number;
+}
+
+export interface GitStatus {
+  readonly available: boolean;
+  readonly isRepo: boolean;
+  readonly repoRoot: string | null;
+  readonly branch: string | null;
+  readonly headOid: string | null;
+  readonly detached: boolean;
+  readonly unborn: boolean;
+  readonly upstream: string | null;
+  readonly ahead: number;
+  readonly behind: number;
+  readonly hasRemote: boolean;
+  readonly staged: readonly GitFileChange[];
+  readonly unstaged: readonly GitFileChange[];
+  readonly untracked: readonly GitFileChange[];
+  readonly conflicts: readonly GitFileChange[];
+  readonly branches: readonly GitBranchInfo[];
+}
+
+export interface GitDiffPayload {
+  readonly relPath: string;
+  readonly staged: boolean;
+  readonly originalLabel: string;
+  readonly modifiedLabel: string;
+  readonly original: string;
+  readonly modified: string;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+}
+
+export async function fetchGitStatus(): Promise<GitStatus | { readonly error: string }> {
+  try {
+    const res = await apiFetch("/api/workbench/git/status");
+    if (!res.ok) return { error: await refusal(res, "Could not read Git status") };
+    return (await res.json()) as GitStatus;
+  } catch {
+    return { error: "Could not reach nitpickd" };
+  }
+}
+
+export async function fetchGitDiff(
+  relPath: string,
+  staged: boolean,
+): Promise<GitDiffPayload | { readonly error: string }> {
+  try {
+    const q = new URLSearchParams({ relPath, staged: String(staged) });
+    const res = await apiFetch(`/api/workbench/git/diff?${q}`);
+    if (!res.ok) return { error: await refusal(res, `Could not load diff for ${relPath}`) };
+    return (await res.json()) as GitDiffPayload;
+  } catch {
+    return { error: "Could not load diff. Check your connection to nitpickd." };
+  }
+}
+
+async function postGit<T>(
+  subpath: string,
+  body: object,
+  what: string,
+  timeoutMs = 30_000,
+): Promise<T | { readonly error: string }> {
+  try {
+    const res = await apiFetch(
+      `/api/workbench/git/${subpath}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      timeoutMs,
+    );
+    if (!res.ok) return { error: await refusal(res, what) };
+    return (await res.json()) as T;
+  } catch {
+    return { error: `${what}. Check your connection to nitpickd.` };
+  }
+}
+
+export const gitStage = (opts: { readonly relPaths?: readonly string[]; readonly all?: boolean }) =>
+  postGit<{ readonly ok: true; readonly status: GitStatus }>("stage", opts, "Stage failed");
+
+export const gitUnstage = (opts: {
+  readonly relPaths?: readonly string[];
+  readonly all?: boolean;
+}) => postGit<{ readonly ok: true; readonly status: GitStatus }>("unstage", opts, "Unstage failed");
+
+export const gitDiscard = (relPath: string, untracked: boolean) =>
+  postGit<{ readonly ok: true; readonly status: GitStatus }>(
+    "discard",
+    { relPath, untracked },
+    `Discard ${relPath} failed`,
+  );
+
+export const gitCommit = (message: string) =>
+  postGit<{
+    readonly ok: true;
+    readonly oid: string | null;
+    readonly summary: string;
+    readonly status: GitStatus;
+  }>("commit", { message }, "Commit failed");
+
+export const gitSwitchBranch = (branch: string, create = false) =>
+  postGit<{ readonly ok: true; readonly branch: string; readonly status: GitStatus }>(
+    "branch/switch",
+    { branch, create },
+    create ? `Create branch ${branch} failed` : `Switch to ${branch} failed`,
+  );
+
+export const gitPull = () =>
+  postGit<{ readonly ok: true; readonly output: string; readonly status: GitStatus }>(
+    "pull",
+    {},
+    "Git pull failed",
+    70_000,
+  );
+
+export const gitPush = (setUpstream = false) =>
+  postGit<{ readonly ok: true; readonly output: string; readonly status: GitStatus }>(
+    "push",
+    { setUpstream },
+    "Git push failed",
+    70_000,
+  );

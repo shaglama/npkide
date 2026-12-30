@@ -358,6 +358,39 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/workbench/terminal/sessions/:id",
                 axum::routing::delete(crate::terminal::api_delete_session),
             )
+            .route(
+                "/api/workbench/git/status",
+                get(crate::git_ops::api_git_status),
+            )
+            .route("/api/workbench/git/diff", get(crate::git_ops::api_git_diff))
+            .route(
+                "/api/workbench/git/stage",
+                post(crate::git_ops::api_git_stage),
+            )
+            .route(
+                "/api/workbench/git/unstage",
+                post(crate::git_ops::api_git_unstage),
+            )
+            .route(
+                "/api/workbench/git/discard",
+                post(crate::git_ops::api_git_discard),
+            )
+            .route(
+                "/api/workbench/git/commit",
+                post(crate::git_ops::api_git_commit),
+            )
+            .route(
+                "/api/workbench/git/branch/switch",
+                post(crate::git_ops::api_git_switch_branch),
+            )
+            .route(
+                "/api/workbench/git/pull",
+                post(crate::git_ops::api_git_pull),
+            )
+            .route(
+                "/api/workbench/git/push",
+                post(crate::git_ops::api_git_push),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 check_page,

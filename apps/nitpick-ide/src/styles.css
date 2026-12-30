@@ -1079,3 +1079,196 @@ body,
 .npk-terminal-host .xterm-viewport {
   overflow-y: auto !important;
 }
+
+.anvil-git-branch {
+  flex-shrink: 0;
+  text-decoration: none;
+}
+
+.anvil-git-branch:hover {
+  text-decoration: underline;
+}
+
+.npk-git-pane {
+  padding: 8px;
+  gap: 8px;
+}
+
+.npk-git-header {
+  padding-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.npk-git-header-actions {
+  gap: 4px;
+}
+
+.npk-git-branch-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.npk-git-branch-select {
+  flex: 1;
+  min-width: 90px;
+}
+
+.npk-git-new-branch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.npk-git-commit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.npk-git-commit-msg {
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+  font-family: inherit;
+  line-height: 1.4;
+}
+
+.npk-git-lists {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.npk-git-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.npk-git-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.npk-git-row:hover {
+  background: var(--bg-card);
+}
+
+.npk-git-row-active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.npk-git-badge {
+  width: 18px;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 3px;
+  padding: 1px 0;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+
+.npk-git-badge-mod {
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.npk-git-badge-add {
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+.npk-git-badge-del {
+  color: var(--err);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.npk-git-badge-conflict {
+  color: var(--err);
+  background: rgba(248, 113, 113, 0.16);
+  border-color: var(--err);
+}
+
+.npk-git-file {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.npk-git-filename {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.npk-git-dir {
+  font-size: 10px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.npk-git-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 80ms ease;
+}
+
+.npk-git-row:hover .npk-git-row-actions,
+.npk-git-row:focus-within .npk-git-row-actions,
+.npk-git-row-active .npk-git-row-actions {
+  opacity: 1;
+}
+
+.npk-git-diff-pane {
+  padding: 6px 8px 8px;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.npk-git-diff-header {
+  padding-bottom: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.npk-git-diff-title {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.npk-git-diff-actions {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.npk-git-diff-host {
+  flex: 1;
+  min-height: 120px;
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}

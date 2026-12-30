@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod doctor;
 mod drafts;
 mod fs_ops;
+mod git_ops;
 mod names;
 pub mod terminal;
 pub mod tools;
@@ -1494,6 +1495,258 @@ mod tests {
         )
         .await?;
         assert_eq!(st, StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_routes_cover_status_diff_stage_commit_branch_pull_push_and_auth(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+        let root = dir.path();
+        let git =
+            |cwd: &std::path::Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .env("GIT_AUTHOR_NAME", "Test User")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Test User")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                    .output()?;
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok(())
+            };
+
+        // Missing workbench token is refused.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/workbench/git/status")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-repo returns available: true, isRepo: false cleanly (200).
+        let get_json = |uri: String| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(UI_TOKEN_HEADER, &token)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await?;
+                let body: Value = serde_json::from_slice(&bytes)?;
+                Ok::<_, Box<dyn std::error::Error>>((st, body))
+            }
+        };
+        let (st, non_repo) = get_json("/api/workbench/git/status".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(non_repo["available"], true);
+        assert_eq!(non_repo["isRepo"], false);
+
+        // Initialize repo + local bare remote so pull and push work offline.
+        let remote_dir = tempfile::tempdir()?;
+        git(remote_dir.path(), &["init", "--bare", "-b", "main"])?;
+        git(root, &["init", "-b", "main"])?;
+        git(root, &["config", "user.name", "Test User"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        git(root, &["config", "commit.gpgsign", "false"])?;
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &remote_dir.path().to_string_lossy(),
+            ],
+        )?;
+        std::fs::write(root.join("hello.npk"), "mod:hello;\n")?;
+        std::fs::write(root.join("blob.bin"), [0u8, 0xff, 0xfe, 1u8])?;
+
+        // Unborn HEAD status lists untracked files and initial branch.
+        let (st, unborn) = get_json("/api/workbench/git/status".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK, "{unborn}");
+        assert_eq!(unborn["isRepo"], true);
+        assert_eq!(unborn["branch"], "main");
+        assert_eq!(unborn["unborn"], true);
+        assert_eq!(unborn["untracked"].as_array().map(Vec::len), Some(2));
+
+        // Stage + unstage on unborn HEAD works via git rm --cached.
+        let (st, staged_unborn) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/stage",
+            json!({"relPaths": ["hello.npk"]}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{staged_unborn}");
+        assert_eq!(staged_unborn["status"]["staged"][0]["relPath"], "hello.npk");
+        let (st, unstaged_unborn) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/unstage",
+            json!({"relPaths": ["hello.npk"]}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{unstaged_unborn}");
+        assert_eq!(
+            unstaged_unborn["status"]["staged"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        // Binary diff flags binary: true cleanly.
+        let (st, bin_diff) =
+            get_json("/api/workbench/git/diff?relPath=blob.bin&staged=false".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK, "{bin_diff}");
+        assert_eq!(bin_diff["binary"], true);
+
+        // Stage hello.npk and commit initial snapshot.
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/stage",
+            json!({"relPaths": ["hello.npk"]}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK);
+        let (st, committed) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/commit",
+            json!({"message": "Initial commit"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{committed}");
+        assert_eq!(committed["status"]["unborn"], false);
+
+        // Modify hello.npk -> check working diff, stage, check staged diff, push to bare remote.
+        std::fs::write(root.join("hello.npk"), "mod:hello;\n// v2\n")?;
+        let (st, wt_diff) =
+            get_json("/api/workbench/git/diff?relPath=hello.npk&staged=false".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK, "{wt_diff}");
+        assert_eq!(wt_diff["original"], "mod:hello;\n");
+        assert_eq!(wt_diff["modified"], "mod:hello;\n// v2\n");
+
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/stage",
+            json!({"relPaths": ["hello.npk"]}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK);
+        let (st, idx_diff) =
+            get_json("/api/workbench/git/diff?relPath=hello.npk&staged=true".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK, "{idx_diff}");
+        assert_eq!(idx_diff["original"], "mod:hello;\n");
+        assert_eq!(idx_diff["modified"], "mod:hello;\n// v2\n");
+
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/commit",
+            json!({"message": "Add v2 comment"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK);
+
+        // Push sets upstream and publishes to local bare remote.
+        let (st, pushed) =
+            post_json(&app, &token, "/api/workbench/git/push", "{}".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK, "{pushed}");
+        assert_eq!(pushed["status"]["upstream"], "origin/main");
+
+        // Switch to a new branch, then back to main.
+        let (st, created_br) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/branch/switch",
+            json!({"branch": "feature/demo", "create": true}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{created_br}");
+        assert_eq!(created_br["status"]["branch"], "feature/demo");
+
+        let (st, back) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/branch/switch",
+            json!({"branch": "main", "create": false}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{back}");
+        assert_eq!(back["status"]["branch"], "main");
+
+        // Another clone pushes a commit to remote -> pull brings it into workspace.
+        let peer = tempfile::tempdir()?;
+        git(
+            peer.path(),
+            &["clone", &remote_dir.path().to_string_lossy(), "."],
+        )?;
+        git(peer.path(), &["config", "user.name", "Peer"])?;
+        git(
+            peer.path(),
+            &["config", "user.email", "peer@example.invalid"],
+        )?;
+        git(peer.path(), &["config", "commit.gpgsign", "false"])?;
+        std::fs::write(peer.path().join("from_remote.txt"), "remote line\n")?;
+        git(peer.path(), &["add", "from_remote.txt"])?;
+        git(peer.path(), &["commit", "-m", "Remote commit"])?;
+        git(peer.path(), &["push", "origin", "main"])?;
+
+        let (st, pulled) =
+            post_json(&app, &token, "/api/workbench/git/pull", "{}".to_owned()).await?;
+        assert_eq!(st, StatusCode::OK, "{pulled}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("from_remote.txt"))?,
+            "remote line\n"
+        );
+
+        // Discard unstaged edit reverts working tree file cleanly.
+        std::fs::write(root.join("hello.npk"), "mod:hello;\n// throwaway\n")?;
+        let (st, discarded) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/discard",
+            json!({"relPath": "hello.npk", "untracked": false}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{discarded}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("hello.npk"))?,
+            "mod:hello;\n// v2\n"
+        );
+
+        // Invalid branch name and unsafe path are rejected.
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/branch/switch",
+            json!({"branch": "--evil", "create": true}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/stage",
+            json!({"relPaths": ["../outside.txt"]}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
         Ok(())
     }
 }
