@@ -793,6 +793,7 @@ dependencies = [
  "nitpick-wb-ipc",
  "nitpick-z3",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -93,6 +93,8 @@ export function encodeTerminalResize(cols: number, rows: number): string {
 
 export type TerminalControlEvent =
   | { readonly type: "exit"; readonly code: number | null }
+  /** The next bytes are all that was printed so far, from the beginning. */
+  | { readonly type: "replay" }
   | { readonly type: "pong" };
 
 export function parseTerminalControl(raw: string): TerminalControlEvent | null {
@@ -104,6 +106,7 @@ export function parseTerminalControl(raw: string): TerminalControlEvent | null {
         code: typeof parsed.code === "number" ? parsed.code : null,
       };
     }
+    if (parsed.type === "replay") return { type: "replay" };
     if (parsed.type === "pong") return { type: "pong" };
   } catch {
     return null;

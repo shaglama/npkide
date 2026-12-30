@@ -33,6 +33,7 @@ describe("terminal helpers", () => {
       code: null,
     });
     expect(parseTerminalControl('{"type":"pong"}')).toEqual({ type: "pong" });
+    expect(parseTerminalControl('{"type":"replay"}')).toEqual({ type: "replay" });
     expect(parseTerminalControl("not json")).toBeNull();
   });
 });

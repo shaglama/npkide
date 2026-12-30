@@ -9,12 +9,15 @@
 //!   behind `loopback_only` (validating Host and Origin) and authenticates with
 //!   a constant-time verified, single-use, 30-second TTL ticket issued by the
 //!   authenticated POST routes.
+//!
+//! A shell runs until it ends, the person kills it or `nitpickd` stops. The
+//! page shows one at a time, and the others go on with what they were told.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc as sync_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -34,8 +37,12 @@ use crate::transport::AppState;
 const MAX_SESSIONS: usize = 8;
 const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
 const TICKET_TTL: Duration = Duration::from_secs(30);
-const DETACHED_TTL: Duration = Duration::from_secs(300);
+/// How long a shell that has ended is listed once its end was shown.
 const EXITED_DETACHED_TTL: Duration = Duration::from_secs(60);
+/// What a program has to end by itself when its shell is killed.
+const HANGUP_GRACE: Duration = Duration::from_millis(400);
+/// What a shell that has ended may still have written.
+const LAST_OUTPUT: Duration = Duration::from_millis(250);
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 
@@ -89,6 +96,12 @@ struct TerminalSession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     input_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    /// The shell, which leads its own process group.
+    pid: Option<u32>,
+    /// The shell has ended, and its number may be another program's by now.
+    ended: AtomicBool,
+    /// A page was told that it has ended.
+    end_shown: AtomicBool,
     output: Mutex<OutputState>,
     output_tx: broadcast::Sender<TerminalEvent>,
     ticket: Mutex<Option<PendingTicket>>,
@@ -171,6 +184,7 @@ impl TerminalSession {
         }
     }
 
+    /// What was printed so far, whether the shell has ended, and what follows.
     fn subscribe_with_backlog(
         &self,
     ) -> (
@@ -184,6 +198,13 @@ impl TerminalSession {
                 let (a, b) = out.scrollback.as_slices();
                 buf.extend_from_slice(a);
                 buf.extend_from_slice(b);
+                // Its beginning was dropped, maybe in the middle of a character
+                // or of a control sequence.
+                if buf.len() >= MAX_SCROLLBACK_BYTES {
+                    if let Some(end) = buf.iter().position(|&b| b == b'\n') {
+                        buf.drain(..=end);
+                    }
+                }
                 (Bytes::from(buf), out.exited, self.output_tx.subscribe())
             }
             Err(_) => (Bytes::new(), None, self.output_tx.subscribe()),
@@ -196,20 +217,60 @@ impl TerminalSession {
 
     fn is_expired(&self, now: Instant) -> bool {
         let detached = self.detached_since.lock().ok().and_then(|g| *g);
-        let Some(since) = detached else {
-            return false;
-        };
-        let exited = self
-            .output
+        detached.is_some_and(|since| {
+            self.end_shown.load(Ordering::SeqCst)
+                && now.saturating_duration_since(since) >= EXITED_DETACHED_TTL
+        })
+    }
+
+    /// The process groups of the shell and of the program in front, which has
+    /// one of its own.
+    #[cfg(unix)]
+    fn groups(&self) -> Vec<rustix::process::Pid> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let shell = self.pid.and_then(|pid| i32::try_from(pid).ok());
+        let front = self
+            .master
             .lock()
-            .map(|o| o.exited.is_some())
-            .unwrap_or(false);
-        let limit = if exited {
-            EXITED_DETACHED_TTL
-        } else {
-            DETACHED_TTL
-        };
-        now.saturating_duration_since(since) >= limit
+            .ok()
+            .and_then(|m| m.process_group_leader());
+        let mut groups: Vec<_> = [front, shell]
+            .into_iter()
+            .flatten()
+            .filter_map(rustix::process::Pid::from_raw)
+            .collect();
+        groups.dedup();
+        groups
+    }
+
+    /// Hangs up, as a terminal window that is closed does, and ends what does
+    /// not mind that after a moment. A job that was sent to the background with
+    /// `nohup` goes on.
+    fn kill(session: &Arc<Self>) {
+        #[cfg(unix)]
+        {
+            use rustix::process::{kill_process_group, Signal};
+            let groups = session.groups();
+            for group in &groups {
+                let _ = kill_process_group(*group, Signal::HUP);
+            }
+            session.terminate();
+            if groups.is_empty() {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("pty-end".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(HANGUP_GRACE);
+                    for group in &groups {
+                        let _ = kill_process_group(*group, Signal::KILL);
+                    }
+                });
+        }
+        #[cfg(not(unix))]
+        session.terminate();
     }
 
     fn terminate(&self) {
@@ -261,7 +322,8 @@ impl TerminalManager {
         }
     }
 
-    /// Terminates every running shell immediately (called on daemon shutdown).
+    /// Ends every running shell, and returns once they have (called on daemon
+    /// shutdown).
     pub fn shutdown_all(&self) {
         let all: Vec<Arc<TerminalSession>> = self
             .sessions
@@ -272,6 +334,27 @@ impl TerminalManager {
                 drained
             })
             .unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use rustix::process::{kill_process_group, Signal};
+            let groups: Vec<_> = all.iter().flat_map(|s| s.groups()).collect();
+            for group in &groups {
+                let _ = kill_process_group(*group, Signal::HUP);
+            }
+            // A group is gone when there is nobody in it to send a signal to.
+            let left = || {
+                groups
+                    .iter()
+                    .any(|group| rustix::process::test_kill_process_group(*group).is_ok())
+            };
+            let since = Instant::now();
+            while left() && since.elapsed() < HANGUP_GRACE {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for group in &groups {
+                let _ = kill_process_group(*group, Signal::KILL);
+            }
+        }
         for session in all {
             session.terminate();
         }
@@ -357,6 +440,7 @@ impl TerminalManager {
         drop(pair.slave);
 
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader().map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -384,6 +468,9 @@ impl TerminalManager {
             master: Mutex::new(pair.master),
             input_tx: Mutex::new(Some(input_tx)),
             killer: Mutex::new(Some(killer)),
+            pid,
+            ended: AtomicBool::new(false),
+            end_shown: AtomicBool::new(false),
             output: Mutex::new(OutputState {
                 scrollback: VecDeque::new(),
                 exited: None,
@@ -410,12 +497,15 @@ impl TerminalManager {
                 }
             });
 
-        // Dedicated reader + reaper thread: pushes bytes into scrollback and
-        // live broadcast under one lock so attach never drops or duplicates data.
+        // Dedicated reader thread: pushes bytes into scrollback and live
+        // broadcast under one lock so attach never drops or duplicates data.
+        // It drops `all_read` when nobody has the terminal open any more.
+        let (all_read, read_up) = sync_mpsc::channel::<()>();
         let session_bg = Arc::clone(&session);
         let _ = std::thread::Builder::new()
             .name(format!("pty-out-{}", &id[..8]))
             .spawn(move || {
+                let _all_read = all_read;
                 let mut buf = [0u8; 4096];
                 loop {
                     match reader.read(&mut buf) {
@@ -434,10 +524,20 @@ impl TerminalManager {
                         }
                     }
                 }
+            });
+
+        // A job that the shell left in the background can have the terminal
+        // open for long, so the end of the output is not the end of the shell.
+        let session_bg = Arc::clone(&session);
+        let _ = std::thread::Builder::new()
+            .name(format!("pty-wait-{}", &id[..8]))
+            .spawn(move || {
                 let exit_code = child
                     .wait()
                     .ok()
                     .and_then(|st| i32::try_from(st.exit_code()).ok());
+                session_bg.ended.store(true, Ordering::SeqCst);
+                let _ = read_up.recv_timeout(LAST_OUTPUT);
                 if let Ok(mut killer) = session_bg.killer.lock() {
                     *killer = None;
                 }
@@ -452,7 +552,7 @@ impl TerminalManager {
 
         if let Ok(mut map) = self.sessions.lock() {
             if map.len() >= MAX_SESSIONS {
-                session.terminate();
+                TerminalSession::kill(&session);
                 return Err((
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("At most {MAX_SESSIONS} terminal sessions may be open at once."),
@@ -468,7 +568,7 @@ impl TerminalManager {
         let removed = self.sessions.lock().ok().and_then(|mut map| map.remove(id));
         match removed {
             Some(session) => {
-                session.terminate();
+                TerminalSession::kill(&session);
                 true
             }
             None => false,
@@ -605,6 +705,34 @@ pub(crate) async fn api_terminal_ws(
     }
 }
 
+/// Sends all that was printed so far, for a page that begins anew: when it
+/// attaches, and when it could not keep up. The page must not let a question in
+/// it, such as one for the place of the cursor, be answered a second time.
+async fn replay(
+    socket: &mut WebSocket,
+    session: &TerminalSession,
+) -> Result<broadcast::Receiver<TerminalEvent>, axum::Error> {
+    let (backlog, exited, rx) = session.subscribe_with_backlog();
+    let note = json!({ "type": "replay" }).to_string();
+    socket.send(Message::Text(note)).await?;
+    socket.send(Message::Binary(backlog.to_vec())).await?;
+    if let Some(code) = exited {
+        send_exit(socket, session, code).await?;
+    }
+    Ok(rx)
+}
+
+async fn send_exit(
+    socket: &mut WebSocket,
+    session: &TerminalSession,
+    code: Option<i32>,
+) -> Result<(), axum::Error> {
+    let note = json!({ "type": "exit", "code": code }).to_string();
+    socket.send(Message::Text(note)).await?;
+    session.end_shown.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 async fn drive_terminal_ws(mut socket: WebSocket, session: Arc<TerminalSession>) {
     let my_seq = session.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = session.output_tx.send(TerminalEvent::Superseded(my_seq));
@@ -612,20 +740,10 @@ async fn drive_terminal_ws(mut socket: WebSocket, session: Arc<TerminalSession>)
         *det = None;
     }
 
-    let (backlog, already_exited, mut rx) = session.subscribe_with_backlog();
-    if !backlog.is_empty()
-        && socket
-            .send(Message::Binary(backlog.to_vec()))
-            .await
-            .is_err()
-    {
+    let Ok(mut rx) = replay(&mut socket, &session).await else {
         mark_detached(&session, my_seq);
         return;
-    }
-    if let Some(code) = already_exited {
-        let msg = json!({ "type": "exit", "code": code }).to_string();
-        let _ = socket.send(Message::Text(msg)).await;
-    }
+    };
 
     let input_tx = session.input_sender();
 
@@ -639,8 +757,9 @@ async fn drive_terminal_ws(mut socket: WebSocket, session: Arc<TerminalSession>)
                         }
                     }
                     Ok(TerminalEvent::Exit(code)) => {
-                        let msg = json!({ "type": "exit", "code": code }).to_string();
-                        let _ = socket.send(Message::Text(msg)).await;
+                        if send_exit(&mut socket, &session, code).await.is_err() {
+                            break;
+                        }
                     }
                     Ok(TerminalEvent::Superseded(seq)) => {
                         if seq > my_seq {
@@ -649,7 +768,15 @@ async fn drive_terminal_ws(mut socket: WebSocket, session: Arc<TerminalSession>)
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Continue streaming live output if the client fell behind.
+                        // What it missed may also say that another page took over.
+                        if session.conn_seq.load(Ordering::SeqCst) > my_seq {
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                        match replay(&mut socket, &session).await {
+                            Ok(newer) => rx = newer,
+                            Err(_) => break,
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -766,6 +893,116 @@ mod tests {
 
         mgr.shutdown_all();
         assert!(mgr.list().is_empty());
+        Ok(())
+    }
+
+    type Tested = Result<(), Box<dyn std::error::Error>>;
+
+    fn started(mgr: &TerminalManager) -> Result<Arc<TerminalSession>, Box<dyn std::error::Error>> {
+        let (info, _) = mgr
+            .create(80, 24)
+            .map_err(|(st, msg)| format!("{st}: {msg}"))?;
+        Ok(mgr.get(&info.session_id).ok_or("no session")?)
+    }
+
+    /// Types a command and waits until the shell has printed `sign`, which must
+    /// not be in the command as it is typed.
+    async fn run(session: &TerminalSession, command: &str, sign: &str) -> Tested {
+        let (_, _, mut rx) = session.subscribe_with_backlog();
+        let tx = session.input_sender().ok_or("no input")?;
+        tx.send(format!("{command}\n").into_bytes()).await?;
+        let mut seen = Vec::new();
+        timeout(Duration::from_secs(20), async {
+            while !String::from_utf8_lossy(&seen).contains(sign) {
+                if let Ok(TerminalEvent::Data(bytes)) = rx.recv().await {
+                    seen.extend_from_slice(&bytes);
+                }
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Only one shell is shown at a time. The others went five minutes after
+    /// they were left, with whatever ran in them.
+    #[tokio::test]
+    async fn a_shell_out_of_view_goes_on() -> Tested {
+        let dir = tempfile::tempdir()?;
+        let mgr = TerminalManager::new(dir.path().canonicalize()?);
+        let session = started(&mgr)?;
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(3600))
+            .ok_or("this machine was just started")?;
+        let leave = || {
+            if let Ok(mut since) = session.detached_since.lock() {
+                *since = Some(long_ago);
+            }
+        };
+        leave();
+        assert_eq!(mgr.list().len(), 1);
+
+        // One that ended meanwhile is there until its end was shown.
+        let (_, _, mut rx) = session.subscribe_with_backlog();
+        let tx = session.input_sender().ok_or("no input")?;
+        tx.send(b"exit 3\n".to_vec()).await?;
+        timeout(Duration::from_secs(20), async {
+            while !matches!(rx.recv().await, Ok(TerminalEvent::Exit(Some(3)))) {}
+        })
+        .await?;
+        leave();
+        assert_eq!(mgr.list().len(), 1);
+        session.end_shown.store(true, Ordering::SeqCst);
+        assert_eq!(mgr.list().len(), 0);
+        Ok(())
+    }
+
+    /// The end of the shell was told only once every job had closed the
+    /// terminal.
+    #[tokio::test]
+    async fn a_shell_ends_though_a_job_goes_on() -> Tested {
+        let dir = tempfile::tempdir()?;
+        let mgr = TerminalManager::new(dir.path().canonicalize()?);
+        let session = started(&mgr)?;
+        let (_, _, mut rx) = session.subscribe_with_backlog();
+        let tx = session.input_sender().ok_or("no input")?;
+        let begun = Instant::now();
+        tx.send(b"nohup sleep 30 2>&1 & exit 5\n".to_vec()).await?;
+        timeout(Duration::from_secs(20), async {
+            while !matches!(rx.recv().await, Ok(TerminalEvent::Exit(Some(5)))) {}
+        })
+        .await
+        .map_err(|_| format!("no end after {:?}", begun.elapsed()))?;
+        Ok(())
+    }
+
+    /// A program that does not mind a hangup outlived Kill, and `nitpickd`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_program_in_front_outlives_its_shell() -> Tested {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let mgr = TerminalManager::new(root.clone());
+        let stubborn = "sh -c 'trap \"\" HUP; echo $$ > pid; echo rea\"\"dy; sleep 60; sleep 60'";
+        for by_shutdown in [false, true] {
+            let session = started(&mgr)?;
+            run(&session, stubborn, "ready").await?;
+            let pid: i32 = std::fs::read_to_string(root.join("pid"))?.trim().parse()?;
+            let pid = rustix::process::Pid::from_raw(pid).ok_or("no pid")?;
+            assert!(rustix::process::test_kill_process(pid).is_ok());
+            if by_shutdown {
+                mgr.shutdown_all();
+            } else {
+                assert!(mgr.delete(&session.id));
+            }
+            let since = Instant::now();
+            while rustix::process::test_kill_process(pid).is_ok() {
+                assert!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "still there, by_shutdown: {by_shutdown}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         Ok(())
     }
 }

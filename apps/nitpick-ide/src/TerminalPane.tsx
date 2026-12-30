@@ -43,6 +43,10 @@ export function TerminalPane({
   const wsRef = useRef<WebSocket | null>(null);
   const connectingRef = useRef(0);
   const bootstrappedRef = useRef(false);
+  // While what was printed earlier is shown again, xterm answers the questions
+  // in it (where the cursor is, what terminal this is) once more. The program
+  // that asked is gone, and the shell would take the answer for typed text.
+  const replayingRef = useRef(false);
   const themeRef = useRef(theme);
   themeRef.current = theme;
 
@@ -91,6 +95,9 @@ export function TerminalPane({
       setErrorMsg(null);
       setConnState(ticketInfo.exited ? "exited" : "connecting");
 
+      let exited = false;
+      let replayNext = false;
+      replayingRef.current = false;
       const ws = new WebSocket(terminalWsUrl(ticketInfo.sessionId, ticketInfo.ticket));
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
@@ -109,12 +116,25 @@ export function TerminalPane({
       ws.onmessage = (event) => {
         if (seq !== connectingRef.current) return;
         if (event.data instanceof ArrayBuffer) {
-          termRef.current?.write(new Uint8Array(event.data));
+          const bytes = new Uint8Array(event.data);
+          if (!replayNext) {
+            termRef.current?.write(bytes);
+            return;
+          }
+          replayNext = false;
+          replayingRef.current = true;
+          termRef.current?.write(bytes, () => {
+            if (seq === connectingRef.current) replayingRef.current = false;
+          });
           return;
         }
         if (typeof event.data === "string") {
           const ctrl = parseTerminalControl(event.data);
-          if (ctrl?.type === "exit") {
+          if (ctrl?.type === "replay") {
+            replayNext = true;
+            termRef.current?.reset();
+          } else if (ctrl?.type === "exit") {
+            exited = true;
             setConnState("exited");
             setSessions((prev) =>
               prev.map((s) =>
@@ -139,6 +159,11 @@ export function TerminalPane({
         if (seq !== connectingRef.current) return;
         if (wsRef.current === ws) wsRef.current = null;
         setConnState((prev) => (prev === "exited" || prev === "error" ? prev : "idle"));
+        if (!ticketInfo.exited && !exited) {
+          termRef.current?.write(
+            "\r\n\x1b[90m[Disconnected. Click the shell's tab to connect again.]\x1b[0m\r\n",
+          );
+        }
       };
     },
     [closeSocket, measureSize],
@@ -152,7 +177,7 @@ export function TerminalPane({
       const { cols, rows } = measureSize();
       const created = await createTerminalSession(cols, rows);
       if ("error" in created) {
-        setConnState("error");
+        if (!wsRef.current) setConnState("error");
         setErrorMsg(created.error);
         onStatus?.(created.error);
         return;
@@ -177,6 +202,9 @@ export function TerminalPane({
         if ("error" in ticket) {
           setConnState("error");
           setErrorMsg(ticket.error);
+          // nitpickd may have been started again, without the shells of before.
+          const running = await listTerminalSessions();
+          if (!("error" in running)) setSessions(running);
           return;
         }
         setSessions((prev) => {
@@ -267,7 +295,7 @@ export function TerminalPane({
 
     const dataSub = term.onData((data) => {
       const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (!replayingRef.current && ws && ws.readyState === WebSocket.OPEN) {
         ws.send(encodeTerminalInput(data));
       }
     });
@@ -364,7 +392,9 @@ export function TerminalPane({
             }
           : connState === "error"
             ? { label: "Error", cls: "npk-badge-err" }
-            : { label: "Idle", cls: "npk-badge-muted" };
+            : activeSession
+              ? { label: "Disconnected", cls: "npk-badge-warn" }
+              : { label: "Idle", cls: "npk-badge-muted" };
 
   return (
     <div className="npk-pane npk-terminal-pane">
@@ -380,7 +410,8 @@ export function TerminalPane({
                 disabled={busy}
                 title={`${s.shell} in ${s.cwd}`}
                 onClick={() => {
-                  if (s.sessionId !== activeId) void attachExisting(s.sessionId);
+                  const attached = connState !== "idle" && connState !== "error";
+                  if (s.sessionId !== activeId || !attached) void attachExisting(s.sessionId);
                   else termRef.current?.focus();
                 }}
               >
