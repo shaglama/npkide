@@ -419,6 +419,8 @@ describe("git routes", () => {
       unstaged: [],
       untracked: [],
       conflicts: [],
+      stagedOutside: [],
+      merging: false,
       branches: [],
     };
     answerWith(200, JSON.stringify(emptyStatus), "application/json");

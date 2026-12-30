@@ -28,6 +28,8 @@ const BASE: GitStatus = {
   ],
   untracked: [{ relPath: "notes.txt", status: "?", origPath: null }],
   conflicts: [],
+  stagedOutside: [],
+  merging: false,
   branches: [],
   recentCommits: [],
 };

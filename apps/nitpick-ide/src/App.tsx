@@ -1311,6 +1311,8 @@ export function App() {
       if ("error" in res) {
         setGitError(res.error);
         setStatus(res.error);
+        // It may have done a part: a pull that stops on a conflict has.
+        await Promise.all([refreshGit(), refreshFiles()]);
         return false;
       }
       setGitStatus(res.status);
@@ -1441,17 +1443,25 @@ export function App() {
           )
         }
         onDiscard={(relPath, untracked) => void discardGitFile(relPath, untracked)}
-        onCommit={(msg) =>
-          runGitAction(
-            () => gitCommit(msg),
+        onCommit={async (msg) => {
+          const outside = gitStatus?.stagedOutside ?? [];
+          if (
+            outside.length > 0 &&
+            !window.confirm(
+              `Commit these staged files outside this folder too?\n\n${outside.join("\n")}`,
+            )
+          )
+            return false;
+          return runGitAction(
+            () => gitCommit(msg, outside.length > 0),
             (res) => {
               setStatus(res.oid ? `Committed ${res.oid}` : res.summary);
               if (gitDiffTarget) {
                 void loadGitDiff(gitDiffTarget.relPath, gitDiffTarget.staged, false);
               }
             },
-          )
-        }
+          );
+        }}
         onSwitchBranch={(branch, create) =>
           runGitAction(
             () => gitSwitchBranch(branch, create),

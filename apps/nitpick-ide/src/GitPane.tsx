@@ -75,7 +75,12 @@ export function GitPane({
   }
 
   const total = totalGitChanges(status);
-  const canCommit = status.staged.length > 0 && message.trim().length > 0 && !busy;
+  const outside = status.stagedOutside.length;
+  // A merge can end with this branch's own text, and then nothing is staged.
+  const canCommit =
+    (status.staged.length > 0 || (status.merging && status.conflicts.length === 0)) &&
+    message.trim().length > 0 &&
+    !busy;
 
   async function submitCommit() {
     if (!canCommit) return;
@@ -149,6 +154,18 @@ export function GitPane({
               onClick={() => onUnstage(item.relPath)}
             >
               −
+            </button>
+          )}
+          {kind === "conflict" && (
+            <button
+              type="button"
+              className="npk-tree-action"
+              aria-label={`Mark ${item.relPath} resolved`}
+              title={`Mark ${item.relPath} resolved (stage it as it is saved)`}
+              disabled={busy}
+              onClick={() => onStage(item.relPath)}
+            >
+              +
             </button>
           )}
           {(kind === "unstaged" || kind === "untracked") && (
@@ -307,6 +324,19 @@ export function GitPane({
         >
           Commit{status.staged.length > 0 ? ` (${status.staged.length})` : ""}
         </button>
+        {status.merging && (
+          <div className="npk-sub">
+            {status.conflicts.length > 0
+              ? "A merge has conflicts. Edit and save each file below, then mark it resolved with +."
+              : "Commit to finish the merge."}
+          </div>
+        )}
+        {outside > 0 && (
+          <div className="npk-sub" title={status.stagedOutside.join("\n")}>
+            {outside} staged {outside === 1 ? "file" : "files"} outside this folder will be committed
+            too.
+          </div>
+        )}
         {unsavedDraftCount > 0 && (
           <div className="npk-sub">
             {unsavedDraftCount} open {unsavedDraftCount === 1 ? "file has" : "files have"} unsaved
@@ -364,7 +394,7 @@ export function GitPane({
           {status.untracked.map((item) => renderRow(item, "untracked"))}
         </div>
 
-        {total === 0 && <div className="npk-sub npk-explorer-empty">Working tree clean.</div>}
+        {total === 0 && !status.merging && <div className="npk-sub npk-explorer-empty">Working tree clean.</div>}
 
         {status.recentCommits.length > 0 && (
           <div className="npk-section npk-git-commits">

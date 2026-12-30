@@ -8,6 +8,8 @@
 //!   never through a shell, with `GIT_TERMINAL_PROMPT=0`, `NITPICKD_UI_TOKEN`
 //!   removed, `--` separating file paths, strict path and branch validation,
 //!   and bounded timeouts.
+//! - A path that the page names is that one file, never a pattern: Git would
+//!   otherwise take `data[1].txt` for `data1.txt` as well.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -27,7 +29,10 @@ use tokio::process::Command;
 use crate::transport::AppState;
 
 const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(15);
-const NETWORK_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// A commit, pull or push can run the project's hooks or move a lot of data.
+const LONG_GIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Makes every path of a command stand for itself.
+const LITERAL: &str = "--literal-pathspecs";
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -71,6 +76,9 @@ async fn run_git(
         .env("GIT_PAGER", "cat")
         .env("LC_ALL", "C")
         .env("GCM_INTERACTIVE", "never")
+        // The page asks for the status every few seconds. That must not take
+        // the index from a command that runs in a terminal.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("NITPICKD_UI_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -103,6 +111,29 @@ async fn run_git(
         }),
         Ok(Err(e)) => Err(GitExecError::Io(e.to_string())),
         Err(_) => Err(GitExecError::Timeout),
+    }
+}
+
+/// Options for a command that talks to a remote. `ssh` asks for a passphrase or
+/// about an unknown host on the terminal that `nitpickd` was started from,
+/// where nobody looks. It fails with its reason instead, unless the person has
+/// set a command of their own.
+async fn remote_options(repo_root: &Path) -> Vec<&'static str> {
+    let own = ["GIT_SSH_COMMAND", "GIT_SSH"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        || run_git(
+            repo_root,
+            &["config", "--get", "core.sshCommand"],
+            None,
+            LOCAL_GIT_TIMEOUT,
+        )
+        .await
+        .is_ok_and(|out| out.ok());
+    if own {
+        Vec::new()
+    } else {
+        vec!["-c", "core.sshCommand=ssh -o BatchMode=yes"]
     }
 }
 
@@ -292,6 +323,11 @@ pub(crate) struct GitStatusPayload {
     unstaged: Vec<GitFileChange>,
     untracked: Vec<GitFileChange>,
     conflicts: Vec<GitFileChange>,
+    /// Staged files outside the folder that is served, from the top of the
+    /// repository. A commit takes them too.
+    staged_outside: Vec<String>,
+    /// A merge waits to be committed.
+    merging: bool,
     branches: Vec<GitBranchInfo>,
     recent_commits: Vec<GitCommitSummary>,
 }
@@ -313,6 +349,8 @@ fn empty_status(available: bool) -> GitStatusPayload {
         unstaged: Vec::new(),
         untracked: Vec::new(),
         conflicts: Vec::new(),
+        staged_outside: Vec::new(),
+        merging: false,
         branches: Vec::new(),
         recent_commits: Vec::new(),
     }
@@ -478,6 +516,54 @@ fn parse_porcelain_v2_z(raw: &[u8], repo: &RepoContext) -> ParsedStatus {
     parsed
 }
 
+/// What is staged outside the folder that is served.
+async fn staged_outside(repo: &RepoContext) -> Result<Vec<String>, GitExecError> {
+    if repo.prefix.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = run_git(
+        &repo.repo_root,
+        &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+        None,
+        LOCAL_GIT_TIMEOUT,
+    )
+    .await?;
+    if !out.ok() {
+        return Err(GitExecError::Io(out.stderr_str()));
+    }
+    Ok(out
+        .stdout_str()
+        .split('\0')
+        .filter(|path| !path.is_empty() && !path.starts_with(&repo.prefix))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Where a staged file was before it was renamed or copied, from the top of
+/// the repository, with the letter for which of the two it was.
+async fn staged_origin(
+    repo: &RepoContext,
+    repo_rel: &str,
+) -> Result<Option<(char, String)>, GitExecError> {
+    let out = run_git(
+        &repo.repo_root,
+        &["diff", "--cached", "--name-status", "-M", "-z"],
+        None,
+        LOCAL_GIT_TIMEOUT,
+    )
+    .await?;
+    let text = out.stdout_str();
+    let mut fields = text.split('\0');
+    while let (Some(kind), Some(path)) = (fields.next(), fields.next()) {
+        if let Some(letter) = kind.chars().next().filter(|c| matches!(c, 'R' | 'C')) {
+            if fields.next() == Some(repo_rel) {
+                return Ok(Some((letter, path.to_owned())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecError> {
     let repo = match detect_repo(state).await {
         Ok(Some(r)) => r,
@@ -487,7 +573,7 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
     };
 
     let ws = state.wb.workspace_root();
-    let (status_out, branches_out, remotes_out, log_out) = tokio::join!(
+    let (status_out, branches_out, remotes_out, log_out, outside, merge_head) = tokio::join!(
         run_git(
             ws,
             &[
@@ -516,7 +602,22 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
         run_git(&repo.repo_root, &["remote"], None, LOCAL_GIT_TIMEOUT),
         run_git(
             &repo.repo_root,
-            &["log", "-n", "12", "--no-color", "--format=%h%x09%s%x09%an%x09%cr"],
+            &[
+                "-c",
+                "log.showSignature=false",
+                "log",
+                "-n",
+                "12",
+                "--no-color",
+                "--format=%h%x09%s%x09%an%x09%cr",
+            ],
+            None,
+            LOCAL_GIT_TIMEOUT,
+        ),
+        staged_outside(&repo),
+        run_git(
+            &repo.repo_root,
+            &["rev-parse", "--quiet", "--verify", "MERGE_HEAD"],
             None,
             LOCAL_GIT_TIMEOUT,
         ),
@@ -616,6 +717,8 @@ async fn collect_status(state: &AppState) -> Result<GitStatusPayload, GitExecErr
         unstaged: parsed.unstaged,
         untracked: parsed.untracked,
         conflicts: parsed.conflicts,
+        staged_outside: outside?,
+        merging: merge_head.is_ok_and(|out| out.ok()),
         branches,
         recent_commits,
     })
@@ -691,7 +794,18 @@ pub(crate) async fn api_git_diff(
             git_show_blob(&repo.repo_root, &idx_spec),
         );
         let orig = match head_res {
-            Ok(v) => v.unwrap_or_default(),
+            Ok(Some(bytes)) => bytes,
+            // It is new under this name, but what it was before may be known.
+            Ok(None) => match staged_origin(&repo, &repo_rel).await {
+                Ok(Some((_, from))) => {
+                    match git_show_blob(&repo.repo_root, &format!("HEAD:{from}")).await {
+                        Ok(v) => v.unwrap_or_default(),
+                        Err(e) => return exec_err_response(e),
+                    }
+                }
+                Ok(None) => Vec::new(),
+                Err(e) => return exec_err_response(e),
+            },
             Err(e) => return exec_err_response(e),
         };
         let modi = match idx_res {
@@ -705,12 +819,15 @@ pub(crate) async fn api_git_diff(
             Ok(v) => v,
             Err(e) => return exec_err_response(e),
         };
-        let orig_label = if idx.is_some() {
-            "Index (staged)"
-        } else {
-            "Untracked"
+        let (orig, orig_label) = match idx {
+            Some(bytes) => (bytes, "Index (staged)"),
+            // A file in conflict has this branch's text beside the other's.
+            None => match git_show_blob(&repo.repo_root, &format!(":2:{repo_rel}")).await {
+                Ok(Some(bytes)) => (bytes, "This branch"),
+                Ok(None) => (Vec::new(), "Untracked"),
+                Err(e) => return exec_err_response(e),
+            },
         };
-        let orig = idx.unwrap_or_default();
         let modi = match tokio::fs::metadata(&full).await {
             Ok(m) if m.is_file() => {
                 if usize::try_from(m.len()).unwrap_or(usize::MAX) > MAX_DIFF_BYTES {
@@ -799,7 +916,7 @@ pub(crate) async fn api_git_stage(
                 return resp;
             }
         }
-        let mut args: Vec<&str> = vec!["add", "--"];
+        let mut args: Vec<&str> = vec![LITERAL, "add", "--"];
         args.extend(req.rel_paths.iter().map(String::as_str));
         run_git(ws, &args, None, LOCAL_GIT_TIMEOUT).await
     };
@@ -866,12 +983,27 @@ pub(crate) async fn api_git_unstage(
                 return resp;
             }
         }
+        // `-f` as the file may have changed since. It stays where it is.
         let mut args: Vec<&str> = if has_head {
-            vec!["restore", "--staged", "--"]
+            vec![LITERAL, "restore", "--staged", "--"]
         } else {
-            vec!["rm", "--cached", "--"]
+            vec![LITERAL, "rm", "--cached", "-f", "--"]
         };
         args.extend(req.rel_paths.iter().map(String::as_str));
+        // A rename is staged under both names, and shown under the new one.
+        let mut old_names = Vec::new();
+        if has_head {
+            for p in &req.rel_paths {
+                match staged_origin(&repo, &repo.to_repo_rel(p)).await {
+                    Ok(Some(('R', from))) => {
+                        old_names.extend(repo.strip_repo_rel(&from).map(str::to_owned));
+                    }
+                    Ok(_) => {}
+                    Err(e) => return exec_err_response(e),
+                }
+            }
+        }
+        args.extend(old_names.iter().map(String::as_str));
         run_git(ws, &args, None, LOCAL_GIT_TIMEOUT).await
     };
 
@@ -934,7 +1066,7 @@ pub(crate) async fn api_git_discard(
     } else {
         let out = match run_git(
             state.wb.workspace_root(),
-            &["restore", "--worktree", "--", &req.rel_path],
+            &[LITERAL, "restore", "--worktree", "--", &req.rel_path],
             None,
             LOCAL_GIT_TIMEOUT,
         )
@@ -963,6 +1095,9 @@ pub(crate) async fn api_git_discard(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommitReq {
     message: String,
+    /// The person knows that staged files outside the folder go along.
+    #[serde(default)]
+    with_outside: bool,
 }
 
 pub(crate) async fn api_git_commit(
@@ -977,11 +1112,26 @@ pub(crate) async fn api_git_commit(
     if message.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "Commit message cannot be empty");
     }
+    if !req.with_outside {
+        match staged_outside(&repo).await {
+            Ok(outside) if outside.is_empty() => {}
+            Ok(outside) => {
+                return fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Files outside this folder are staged too: {}",
+                        outside.join(", ")
+                    ),
+                );
+            }
+            Err(e) => return exec_err_response(e),
+        }
+    }
     let out = match run_git(
         &repo.repo_root,
         &["commit", "-F", "-"],
         Some(message.as_bytes()),
-        LOCAL_GIT_TIMEOUT,
+        LONG_GIT_TIMEOUT,
     )
     .await
     {
@@ -1084,18 +1234,25 @@ pub(crate) async fn api_git_pull(State(state): State<AppState>) -> Response {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let out = match run_git(
-        &repo.repo_root,
-        &["pull", "--no-edit"],
-        None,
-        NETWORK_GIT_TIMEOUT,
-    )
-    .await
-    {
+    let mut args = remote_options(&repo.repo_root).await;
+    args.extend(["pull", "--no-edit"]);
+    let out = match run_git(&repo.repo_root, &args, None, LONG_GIT_TIMEOUT).await {
         Ok(o) => o,
         Err(e) => return exec_err_response(e),
     };
     if !out.ok() {
+        // Git names the conflicts among its answers, and not as an error.
+        let stdout = out.stdout_str();
+        let conflicts: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.starts_with("CONFLICT"))
+            .collect();
+        if !conflicts.is_empty() {
+            return fail(
+                StatusCode::CONFLICT,
+                format!("The pull stopped. {}", conflicts.join(". ")),
+            );
+        }
         return fail(
             StatusCode::BAD_REQUEST,
             non_empty_err(&out, "git pull failed"),
@@ -1163,8 +1320,9 @@ pub(crate) async fn api_git_push(
         vec!["push".to_owned(), "-u".to_owned(), remote, branch]
     };
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = match run_git(&repo.repo_root, &arg_refs, None, NETWORK_GIT_TIMEOUT).await {
+    let mut arg_refs = remote_options(&repo.repo_root).await;
+    arg_refs.extend(args.iter().map(String::as_str));
+    let out = match run_git(&repo.repo_root, &arg_refs, None, LONG_GIT_TIMEOUT).await {
         Ok(o) => o,
         Err(e) => return exec_err_response(e),
     };

@@ -941,6 +941,10 @@ export interface GitStatus {
   readonly unstaged: readonly GitFileChange[];
   readonly untracked: readonly GitFileChange[];
   readonly conflicts: readonly GitFileChange[];
+  /** Staged files outside the folder that is served. A commit takes them too. */
+  readonly stagedOutside: readonly string[];
+  /** A merge waits to be committed. */
+  readonly merging: boolean;
   readonly branches: readonly GitBranchInfo[];
   readonly recentCommits: readonly GitCommitSummary[];
 }
@@ -1018,13 +1022,16 @@ export const gitDiscard = (relPath: string, untracked: boolean) =>
     `Discard ${relPath} failed`,
   );
 
-export const gitCommit = (message: string) =>
+/** As long as nitpickd gives Git: hooks can run the project's checks. */
+const LONG_GIT_MS = 310_000;
+
+export const gitCommit = (message: string, withOutside = false) =>
   postGit<{
     readonly ok: true;
     readonly oid: string | null;
     readonly summary: string;
     readonly status: GitStatus;
-  }>("commit", { message }, "Commit failed");
+  }>("commit", { message, withOutside }, "Commit failed", LONG_GIT_MS);
 
 export const gitSwitchBranch = (branch: string, create = false) =>
   postGit<{ readonly ok: true; readonly branch: string; readonly status: GitStatus }>(
@@ -1038,7 +1045,7 @@ export const gitPull = () =>
     "pull",
     {},
     "Git pull failed",
-    70_000,
+    LONG_GIT_MS,
   );
 
 export const gitPush = (setUpstream = false) =>
@@ -1046,5 +1053,5 @@ export const gitPush = (setUpstream = false) =>
     "push",
     { setUpstream },
     "Git push failed",
-    70_000,
+    LONG_GIT_MS,
   );

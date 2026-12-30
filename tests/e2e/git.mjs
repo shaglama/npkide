@@ -13,7 +13,7 @@ import { openBrowser, parts, project, serve } from "./workbench.mjs";
 const execFile = promisify(execFileCb);
 
 async function git(cwd, ...args) {
-  await execFile("git", args, {
+  const { stdout } = await execFile("git", args, {
     cwd,
     env: {
       ...process.env,
@@ -23,12 +23,14 @@ async function git(cwd, ...args) {
       GIT_COMMITTER_EMAIL: "test@example.invalid",
     },
   });
+  return stdout;
 }
 
 const work = await project();
 const { root } = work;
 const remoteDir = await mkdtemp(join(tmpdir(), "npk-git-remote-"));
 const peerDir = await mkdtemp(join(tmpdir(), "npk-git-peer-"));
+const toolsDir = await mkdtemp(join(tmpdir(), "npk-git-tools-"));
 
 let daemon, browser, page;
 try {
@@ -46,6 +48,14 @@ try {
   await git(root, "commit", "-m", "Initial commit");
   await git(root, "push", "-u", "origin", "main");
 
+  // Says how it was called, in place of asking a server.
+  await writeFile(
+    join(toolsDir, "ssh"),
+    `#!/bin/sh\necho "$@" > "${toolsDir}/ssh-args"\necho "ssh was called" >&2\nexit 255\n`,
+    { mode: 0o755 },
+  );
+  for (const name of ["GIT_SSH_COMMAND", "GIT_SSH"]) delete process.env[name];
+  process.env.PATH = `${toolsDir}:${process.env.PATH}`;
   daemon = await serve(work);
   const { url, link } = daemon;
 
@@ -215,6 +225,39 @@ try {
   await gitPane.getByText("Working tree clean.", { exact: true }).waitFor();
   assert.equal(await readFile(join(root, "README.md"), "utf8"), "# Git Demo\n");
 
+  // A pull that stops on a conflict shows it, and the merge is finished here.
+  await gitPane.getByLabel("Git branch").selectOption("main");
+  await branchBtn.filter({ hasText: "main" }).waitFor();
+  await writeFile(join(peerDir, "README.md"), "# Theirs\n");
+  await git(peerDir, "commit", "-am", "Their title");
+  await git(peerDir, "push", "origin", "main");
+  await writeFile(join(root, "README.md"), "# Ours\n");
+  await git(root, "commit", "-am", "Our title");
+  await git(root, "config", "pull.rebase", "false");
+  opened.allowed.text = "409 (Conflict)";
+  await gitPane.getByRole("button", { name: /^Pull/ }).click();
+  await gitPane.getByText("Merge conflict in README.md").waitFor();
+  opened.allowed.text = null;
+  await gitRow("README.md", "conflict").waitFor();
+  await gitPane.getByLabel("Commit message").fill("Merge their title");
+  const commit = gitPane.getByRole("button", { name: /^Commit/ });
+  assert.equal(await commit.isDisabled(), true);
+  await writeFile(join(root, "README.md"), "# Ours\n");
+  await gitRow("README.md", "conflict").hover();
+  await gitPane.getByRole("button", { name: "Mark README.md resolved", exact: true }).click();
+  await gitPane.getByText("Commit to finish the merge.", { exact: true }).waitFor();
+  await commit.click();
+  await gitPane.getByText("Working tree clean.", { exact: true }).waitFor();
+  assert.equal((await git(root, "rev-list", "--count", "HEAD^2..HEAD")).trim(), "2");
+
+  // ssh may not ask anything on the terminal that nitpickd was started from.
+  await git(root, "remote", "set-url", "origin", "ssh://git.example.invalid/demo.git");
+  opened.allowed.text = "400 (Bad Request)";
+  await gitPane.getByRole("button", { name: /^Pull/ }).click();
+  await gitPane.getByText("ssh was called").waitFor();
+  opened.allowed.text = null;
+  assert.match(await readFile(join(toolsDir, "ssh-args"), "utf8"), /^-o BatchMode=yes /);
+
   assert.deepEqual(errors, []);
   console.log("Git checks passed");
 } catch (error) {
@@ -226,4 +269,5 @@ try {
   await work.remove();
   await rm(remoteDir, { recursive: true, force: true });
   await rm(peerDir, { recursive: true, force: true });
+  await rm(toolsDir, { recursive: true, force: true });
 }

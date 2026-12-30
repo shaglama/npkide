@@ -459,16 +459,23 @@ mod tests {
         Box<dyn std::error::Error>,
     > {
         let dir = tempfile::tempdir()?;
+        let (dist, app, ui_token) = served_folder(dir.path())?;
+        Ok((dir, dist, app, ui_token))
+    }
+
+    fn served_folder(
+        folder: &std::path::Path,
+    ) -> Result<(tempfile::TempDir, axum::Router, String), Box<dyn std::error::Error>> {
         let dist = tempfile::tempdir()?;
         std::fs::write(dist.path().join("index.html"), "<html></html>")?;
         let state = AppState::build_with_state(
-            dir.path().to_path_buf(),
+            folder.to_path_buf(),
             "cafebabe".repeat(8),
             Some(dist.path().to_path_buf()),
-            dir.path().join("state"),
+            folder.join("state"),
         )?;
         let ui_token = state.ui_token.clone();
-        Ok((dir, dist, build_router(state), ui_token))
+        Ok((dist, build_router(state), ui_token))
     }
 
     async fn post_json(
@@ -1752,6 +1759,227 @@ mod tests {
         )
         .await?;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    /// Runs Git as a person would beside Anvil, and returns what it prints.
+    fn git(cwd: &std::path::Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(cwd)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    fn new_repository(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        git(root, &["init", "-b", "main"])?;
+        git(root, &["config", "user.name", "Test"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        git(root, &["config", "commit.gpgsign", "false"])?;
+        git(root, &["config", "pull.rebase", "false"])?;
+        Ok(())
+    }
+
+    /// The paths in one list of a Git status, each with its letter.
+    fn changes(status: &Value, list: &str) -> Vec<String> {
+        let entries = status[list].as_array().into_iter().flatten();
+        entries
+            .map(|e| {
+                let field = |name: &str| e[name].as_str().unwrap_or_default().to_owned();
+                field("status") + " " + &field("relPath")
+            })
+            .collect()
+    }
+
+    /// Git reads a path as a pattern unless it is told not to, and discarding
+    /// `data[1].txt` then took the changes of `data1.txt` with it.
+    #[tokio::test]
+    async fn git_takes_a_path_for_that_file_only() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+        let root = dir.path();
+        let ask = |action: &str, body: Value| {
+            let uri = format!("/api/workbench/git/{action}");
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, &uri, body.to_string()).await }
+        };
+        new_repository(root)?;
+        for name in ["data1.txt", "data[1].txt"] {
+            std::fs::write(root.join(name), "first\n")?;
+        }
+
+        // Before the first commit, also when the file has changed since.
+        let both = json!({"relPaths": ["data[1].txt"]});
+        let (_, staged) = ask("stage", both.clone()).await?;
+        assert_eq!(changes(&staged["status"], "staged"), ["A data[1].txt"]);
+        std::fs::write(root.join("data[1].txt"), "second\n")?;
+        let (st, unstaged) = ask("unstage", both.clone()).await?;
+        assert_eq!(st, StatusCode::OK, "{unstaged}");
+        assert_eq!(changes(&unstaged["status"], "staged"), [""; 0]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("data[1].txt"))?,
+            "second\n"
+        );
+
+        git(root, &["add", "data1.txt", "data[1].txt"])?;
+        git(root, &["commit", "-m", "first"])?;
+        for name in ["data1.txt", "data[1].txt"] {
+            std::fs::write(root.join(name), "changed\n")?;
+        }
+        git(root, &["add", "data1.txt", "data[1].txt"])?;
+        let (_, unstaged) = ask("unstage", both.clone()).await?;
+        assert_eq!(changes(&unstaged["status"], "staged"), ["M data1.txt"]);
+        git(root, &["reset"])?;
+        let (_, staged) = ask("stage", both).await?;
+        assert_eq!(changes(&staged["status"], "staged"), ["M data[1].txt"]);
+        git(root, &["reset"])?;
+        let (st, _) = ask("discard", json!({"relPath": "data[1].txt"})).await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(root.join("data1.txt"))?,
+            "changed\n",
+            "another file lost its changes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("data[1].txt"))?,
+            "second\n"
+        );
+        Ok(())
+    }
+
+    /// A folder inside a repository is served: what is staged elsewhere in the
+    /// repository is not shown among the changes, and a commit takes it too.
+    #[tokio::test]
+    async fn a_commit_says_what_it_takes_from_outside_the_folder(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let served = root.join("app");
+        std::fs::create_dir(&served)?;
+        new_repository(root)?;
+        std::fs::write(served.join("old.txt"), "1\n2\n3\n4\n5\n")?;
+        std::fs::write(root.join("other.txt"), "other\n")?;
+        git(root, &["add", "-A"])?;
+        git(root, &["commit", "-m", "first"])?;
+        let (_ui, app, token) = served_folder(&served)?;
+        let ask = |action: &str, body: Value| {
+            let uri = format!("/api/workbench/git/{action}");
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, &uri, body.to_string()).await }
+        };
+
+        std::fs::write(root.join("other.txt"), "half done\n")?;
+        git(root, &["add", "other.txt"])?;
+        git(&served, &["mv", "old.txt", "new.txt"])?;
+        let status = get_json(&app, &token, "/api/workbench/git/status").await?.1;
+        assert_eq!(changes(&status, "staged"), ["R new.txt"]);
+        assert_eq!(status["stagedOutside"], json!(["other.txt"]));
+        let head = git(root, &["rev-parse", "HEAD"])?;
+        let (st, refused) = ask("commit", json!({"message": "rename"})).await?;
+        assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+        assert!(refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("other.txt")));
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+
+        // A renamed file is compared with what it was, and unstaged whole.
+        let uri = "/api/workbench/git/diff?relPath=new.txt&staged=true";
+        let diff = get_json(&app, &token, uri).await?.1;
+        assert_eq!(diff["original"], "1\n2\n3\n4\n5\n");
+        let (_, unstaged) = ask("unstage", json!({"relPaths": ["new.txt"]})).await?;
+        let unstaged = &unstaged["status"];
+        assert_eq!(changes(unstaged, "staged"), [""; 0]);
+        assert_eq!(changes(unstaged, "unstaged"), ["D old.txt"]);
+
+        let both = json!({"message": "both", "withOutside": true});
+        ask("stage", json!({"relPaths": ["new.txt"]})).await?;
+        let (st, done) = ask("commit", both).await?;
+        assert_eq!(st, StatusCode::OK, "{done}");
+        assert_eq!(done["status"]["stagedOutside"], json!([]));
+        Ok(())
+    }
+
+    /// A pull that stops on a conflict names it, and the merge can be finished.
+    #[tokio::test]
+    async fn a_pull_with_conflicts_can_be_finished() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+        let root = dir.path();
+        let ask = |action: &str, body: Value| {
+            let uri = format!("/api/workbench/git/{action}");
+            let (app, token) = (app.clone(), token.clone());
+            async move { post_json(&app, &token, &uri, body.to_string()).await }
+        };
+        let (remote, peer) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let remote_path = remote.path().to_string_lossy().into_owned();
+        git(remote.path(), &["init", "--bare", "-b", "main"])?;
+        new_repository(root)?;
+        let file = root.join("a.txt");
+        std::fs::write(&file, "start\n")?;
+        git(root, &["add", "a.txt"])?;
+        git(root, &["commit", "-m", "start"])?;
+        git(root, &["remote", "add", "origin", &remote_path])?;
+        git(root, &["push", "-u", "origin", "main"])?;
+        git(peer.path(), &["clone", &remote_path, "."])?;
+        std::fs::write(peer.path().join("a.txt"), "theirs\n")?;
+        git(peer.path(), &["commit", "-am", "theirs"])?;
+        git(peer.path(), &["push"])?;
+        std::fs::write(&file, "mine\n")?;
+        git(root, &["commit", "-am", "mine"])?;
+
+        let (st, stopped) = ask("pull", json!({})).await?;
+        assert_eq!(st, StatusCode::CONFLICT, "{stopped}");
+        let why = stopped["error"].as_str().unwrap_or_default();
+        assert!(why.contains("Merge conflict in a.txt"), "{why}");
+        let status = get_json(&app, &token, "/api/workbench/git/status").await?.1;
+        assert_eq!(changes(&status, "conflicts"), ["UU a.txt"]);
+        assert_eq!(status["merging"], true);
+        let uri = "/api/workbench/git/diff?relPath=a.txt";
+        let diff = get_json(&app, &token, uri).await?.1;
+        assert_eq!(diff["originalLabel"], "This branch");
+        assert_eq!(diff["original"], "mine\n");
+
+        // With this branch's text nothing is staged, and a commit is due yet.
+        std::fs::write(&file, "mine\n")?;
+        let (_, resolved) = ask("stage", json!({"relPaths": ["a.txt"]})).await?;
+        assert_eq!(changes(&resolved["status"], "conflicts"), [""; 0]);
+        assert_eq!(changes(&resolved["status"], "staged"), [""; 0]);
+        assert_eq!(resolved["status"]["merging"], true);
+        let (st, done) = ask("commit", json!({"message": "merge"})).await?;
+        assert_eq!(st, StatusCode::OK, "{done}");
+        assert_eq!(done["status"]["merging"], false);
+        Ok(())
+    }
+
+    /// The page asks for the status every few seconds, and `git commit` in a
+    /// terminal fails while another command holds the index.
+    #[tokio::test]
+    async fn a_git_status_leaves_the_index_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+        let root = dir.path();
+        new_repository(root)?;
+        let file = root.join("a.txt");
+        std::fs::write(&file, "a\n")?;
+        git(root, &["add", "a.txt"])?;
+        git(root, &["commit", "-m", "a"])?;
+        // Git would now note in the index that the file is still the same.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(earlier)?;
+        let index = std::fs::read(root.join(".git/index"))?;
+        let (st, _) = get_json(&app, &token, "/api/workbench/git/status").await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(std::fs::read(root.join(".git/index"))?, index);
         Ok(())
     }
 
