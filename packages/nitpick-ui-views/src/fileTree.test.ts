@@ -18,6 +18,10 @@ describe("fileTree", () => {
         "src/main.npk": { errors: 2, warnings: 1 },
         "src/util.npk": { errors: 0, warnings: 3 },
       },
+      gitStatuses: {
+        "src/main.npk": "M",
+        "README.md": "?",
+      },
     });
 
     expect(tree.map((n) => `${n.kind}:${n.name}`)).toEqual([
@@ -29,6 +33,9 @@ describe("fileTree", () => {
 
     const src = tree[1]!;
     expect(src.dirty).toBe(true);
+    expect(src.gitChanged).toBe(true);
+    expect(tree[0]!.gitChanged).toBe(false);
+    expect(tree[3]!).toMatchObject({ path: "README.md", gitStatus: "?", gitChanged: true });
     expect(src.errors).toBe(2);
     expect(src.warnings).toBe(4);
     expect(src.children.map((n) => `${n.kind}:${n.name}`)).toEqual([
@@ -38,6 +45,7 @@ describe("fileTree", () => {
       "file:util.npk",
     ]);
     expect(src.children[1]).toMatchObject({ path: "src/fresh.npk", dirty: true, scratch: true });
+    expect(src.children[2]).toMatchObject({ path: "src/main.npk", gitStatus: "M", gitChanged: true });
     expect(src.children[3]).toMatchObject({ path: "src/util.npk", dirty: true, scratch: false });
   });
 

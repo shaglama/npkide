@@ -866,6 +866,44 @@ export function terminalWsUrl(sessionId: string, ticket: string): string {
   return `${proto}//${location.host}/api/workbench/terminal/ws/${id}?ticket=${q}`;
 }
 
+export interface TextSearchMatch {
+  readonly relPath: string;
+  readonly line: number;
+  readonly col: number;
+  readonly endCol: number;
+  readonly lineText: string;
+}
+
+export interface TextSearchResponse {
+  readonly matches: readonly TextSearchMatch[];
+  readonly truncated: boolean;
+  readonly searchedFiles: number;
+}
+
+export async function searchWorkspaceText(opts: {
+  readonly query: string;
+  readonly caseSensitive?: boolean;
+  readonly wholeWord?: boolean;
+  readonly drafts?: Readonly<Record<string, string>>;
+}): Promise<TextSearchResponse | { readonly error: string }> {
+  try {
+    const res = await apiFetch("/api/workbench/search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        query: opts.query,
+        caseSensitive: opts.caseSensitive ?? false,
+        wholeWord: opts.wholeWord ?? false,
+        drafts: opts.drafts ?? {},
+      }),
+    });
+    if (!res.ok) return { error: await refusal(res, "Text search failed") };
+    return (await res.json()) as TextSearchResponse;
+  } catch {
+    return { error: "Text search failed. Check your connection to nitpickd." };
+  }
+}
+
 export interface GitFileChange {
   readonly relPath: string;
   readonly status: string;
@@ -878,6 +916,13 @@ export interface GitBranchInfo {
   readonly upstream: string | null;
   readonly ahead: number;
   readonly behind: number;
+}
+
+export interface GitCommitSummary {
+  readonly oid: string;
+  readonly subject: string;
+  readonly author: string;
+  readonly relativeTime: string;
 }
 
 export interface GitStatus {
@@ -897,6 +942,7 @@ export interface GitStatus {
   readonly untracked: readonly GitFileChange[];
   readonly conflicts: readonly GitFileChange[];
   readonly branches: readonly GitBranchInfo[];
+  readonly recentCommits: readonly GitCommitSummary[];
 }
 
 export interface GitDiffPayload {

@@ -18,6 +18,8 @@ export interface FindGroup {
   readonly rows: readonly FindRow[];
 }
 
+export type FindMode = "names" | "text";
+
 export interface FindPaneProps {
   readonly query: string;
   readonly onQuery: (query: string) => void;
@@ -25,6 +27,12 @@ export interface FindPaneProps {
   readonly summary: string;
   readonly groups: readonly FindGroup[];
   readonly onOpen: (row: FindRow) => void;
+  readonly mode?: FindMode;
+  readonly onModeChange?: (mode: FindMode) => void;
+  readonly caseSensitive?: boolean;
+  readonly onCaseSensitiveChange?: (value: boolean) => void;
+  readonly wholeWord?: boolean;
+  readonly onWholeWordChange?: (value: boolean) => void;
 }
 
 /** The rows a list of any length shows. More are no help to anyone. */
@@ -55,17 +63,80 @@ function Label({ row: { label, mark } }: { row: FindRow }) {
   );
 }
 
-/** Finds files and declarations by name, and lists where a name is used. */
-export function FindPane({ query, onQuery, summary, groups, onOpen }: FindPaneProps) {
+/** Finds files and declarations by name, lists references, and searches text across files. */
+export function FindPane({
+  query,
+  onQuery,
+  summary,
+  groups,
+  onOpen,
+  mode = "names",
+  onModeChange,
+  caseSensitive = false,
+  onCaseSensitiveChange,
+  wholeWord = false,
+  onWholeWordChange,
+}: FindPaneProps) {
   const total = groups.reduce((sum, group) => sum + group.rows.length, 0);
   let left = MAX_ROWS;
+  const textMode = mode === "text";
   return (
     <div className="npk-pane" onKeyDown={moveFocus}>
+      {onModeChange ? (
+        <div className="npk-find-bar">
+          <div className="npk-inline-row npk-find-modes" role="group" aria-label="Search mode">
+            <button
+              type="button"
+              className={`npk-btn npk-btn-xs ${!textMode ? "npk-find-opt-active" : ""}`}
+              aria-pressed={!textMode}
+              onClick={() => onModeChange("names")}
+            >
+              Names &amp; Files
+            </button>
+            <button
+              type="button"
+              className={`npk-btn npk-btn-xs ${textMode ? "npk-find-opt-active" : ""}`}
+              aria-pressed={textMode}
+              onClick={() => onModeChange("text")}
+            >
+              Text in Files
+            </button>
+          </div>
+          {textMode && (onCaseSensitiveChange || onWholeWordChange) ? (
+            <div className="npk-inline-row npk-find-opts">
+              {onCaseSensitiveChange ? (
+                <button
+                  type="button"
+                  className={`npk-btn npk-btn-xs npk-mono ${caseSensitive ? "npk-find-opt-active" : ""}`}
+                  aria-label="Match case"
+                  title="Match case"
+                  aria-pressed={caseSensitive}
+                  onClick={() => onCaseSensitiveChange(!caseSensitive)}
+                >
+                  Aa
+                </button>
+              ) : null}
+              {onWholeWordChange ? (
+                <button
+                  type="button"
+                  className={`npk-btn npk-btn-xs npk-mono ${wholeWord ? "npk-find-opt-active" : ""}`}
+                  aria-label="Match whole word"
+                  title="Match whole word"
+                  aria-pressed={wholeWord}
+                  onClick={() => onWholeWordChange(!wholeWord)}
+                >
+                  ab
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <input
         type="search"
         className="npk-input npk-mono npk-find-query"
-        aria-label="Find a file or a name"
-        placeholder="Find a file or a name…"
+        aria-label={textMode ? "Search text in files" : "Find a file or a name"}
+        placeholder={textMode ? "Search text across workspace…" : "Find a file or a name…"}
         data-stop
         value={query}
         onChange={(event) => onQuery(event.target.value)}

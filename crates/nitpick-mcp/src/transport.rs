@@ -307,6 +307,10 @@ pub fn build_router(state: AppState) -> Router {
                 post(api_names).layer(source_limit()),
             )
             .route(
+                "/api/workbench/search",
+                post(crate::search::api_search).layer(source_limit()),
+            )
+            .route(
                 "/api/workbench/analyze",
                 post(api_analyze).layer(source_limit()),
             )
@@ -613,7 +617,7 @@ const MAX_EDITOR_FILE_BYTES: u64 = 4 * 1024 * 1024;
 ///
 /// Folders near the top are read first and hidden ones last, so what a limit
 /// leaves out is deep down or in a cache, not `src/main.npk`.
-fn list_ws_files(root: &Path, state_dir: &Path) -> (Vec<String>, Vec<String>, bool) {
+pub(crate) fn list_ws_files(root: &Path, state_dir: &Path) -> (Vec<String>, Vec<String>, bool) {
     const MAX_VISITED: usize = 20_000;
     const MAX_DEPTH: usize = 24;
     let mut files = Vec::new();

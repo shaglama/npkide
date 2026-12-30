@@ -691,4 +691,26 @@ describe("FindPane", () => {
     expect(html).toContain("The first 1000 are shown.");
     expect(html).not.toContain("c.npk");
   });
+
+  it("renders mode switches and text-search options when enabled", () => {
+    const html = renderToStaticMarkup(
+      <FindPane
+        query="needle"
+        onQuery={() => {}}
+        summary="1 match"
+        groups={[]}
+        onOpen={() => {}}
+        mode="text"
+        onModeChange={() => {}}
+        caseSensitive={true}
+        onCaseSensitiveChange={() => {}}
+        wholeWord={false}
+        onWholeWordChange={() => {}}
+      />,
+    );
+    expect(html).toContain("Text in Files");
+    expect(html).toContain('aria-label="Search text in files"');
+    expect(html).toContain('aria-label="Match case"');
+    expect(html).toContain('aria-label="Match whole word"');
+  });
 });

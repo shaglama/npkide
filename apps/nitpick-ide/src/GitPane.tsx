@@ -52,6 +52,7 @@ export function GitPane({
   const [message, setMessage] = useState("");
   const [creatingBranch, setCreatingBranch] = useState(false);
   const [newBranch, setNewBranch] = useState("");
+  const [showCommits, setShowCommits] = useState(true);
 
   if (!online) {
     return <div className="npk-pane anvil-empty">Connect to nitpickd to use Git.</div>;
@@ -364,6 +365,41 @@ export function GitPane({
         </div>
 
         {total === 0 && <div className="npk-sub npk-explorer-empty">Working tree clean.</div>}
+
+        {status.recentCommits.length > 0 && (
+          <div className="npk-section npk-git-commits">
+            <div className="npk-git-section-head">
+              <button
+                type="button"
+                className="npk-link-btn npk-section-label npk-git-commits-toggle"
+                aria-expanded={showCommits}
+                onClick={() => setShowCommits((v) => !v)}
+              >
+                {showCommits ? "▾" : "▸"} Recent Commits ({status.recentCommits.length})
+              </button>
+            </div>
+            {showCommits && (
+              <div className="npk-git-commit-list" role="list" aria-label="Recent commits">
+                {status.recentCommits.map((commit) => (
+                  <div
+                    key={commit.oid}
+                    role="listitem"
+                    className="npk-git-commit-row"
+                    title={`${commit.oid} · ${commit.subject} — ${commit.author} (${commit.relativeTime})`}
+                  >
+                    <span className="npk-git-commit-oid npk-mono">{commit.oid}</span>
+                    <span className="npk-git-commit-body">
+                      <span className="npk-git-commit-subject">{commit.subject}</span>
+                      <span className="npk-git-commit-meta">
+                        {commit.author} · {commit.relativeTime}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

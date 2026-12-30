@@ -15,6 +15,10 @@ export interface TreeNode {
   readonly scratch: boolean;
   readonly errors: number;
   readonly warnings: number;
+  /** Single-character Git status badge (`M`, `A`, `D`, `R`, `?`, `!`) for changed files. */
+  readonly gitStatus?: string;
+  /** True for a Git-changed file, or a folder containing Git changes. */
+  readonly gitChanged: boolean;
 }
 
 export interface BuildTreeInput {
@@ -23,6 +27,7 @@ export interface BuildTreeInput {
   readonly drafts?: readonly string[];
   readonly scratchPaths?: readonly string[];
   readonly diagnostics?: Readonly<Record<string, FileDiagnosticCount>>;
+  readonly gitStatuses?: Readonly<Record<string, string>>;
 }
 
 interface MutableDir {
@@ -79,6 +84,7 @@ export function buildFileTree({
   drafts = [],
   scratchPaths = [],
   diagnostics = {},
+  gitStatuses = {},
 }: BuildTreeInput): readonly TreeNode[] {
   const root = makeDir("", "");
   const draftSet = new Set(drafts);
@@ -101,6 +107,7 @@ export function buildFileTree({
       .map((child) => {
         const children = finalize(child, depth + 1);
         const dirty = children.some((c) => c.dirty);
+        const gitChanged = children.some((c) => c.gitChanged);
         const errors = children.reduce((sum, c) => sum + c.errors, 0);
         const warnings = children.reduce((sum, c) => sum + c.warnings, 0);
         return {
@@ -113,6 +120,7 @@ export function buildFileTree({
           scratch: false,
           errors,
           warnings,
+          gitChanged,
         };
       });
 
@@ -120,6 +128,7 @@ export function buildFileTree({
       .sort(([a], [b]) => compareNames(a, b))
       .map(([name, path]) => {
         const diag = diagnostics[path];
+        const gitStatus = gitStatuses[path];
         return {
           kind: "file" as const,
           name,
@@ -130,6 +139,8 @@ export function buildFileTree({
           scratch: scratchSet.has(path),
           errors: diag?.errors ?? 0,
           warnings: diag?.warnings ?? 0,
+          ...(gitStatus ? { gitStatus } : {}),
+          gitChanged: Boolean(gitStatus),
         };
       });
 

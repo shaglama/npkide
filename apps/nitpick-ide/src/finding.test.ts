@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
+import { matchingFiles, referenceGroups, searchGroups, textSearchGroups } from "./finding.js";
 import { Trail } from "./trail.js";
 
 const range = (startLine: number, startCol: number, endCol: number) => ({
@@ -59,6 +59,21 @@ describe("the find pane's lists", () => {
         ],
       },
     ]);
+  });
+
+  it("groups workspace text search matches by file with exact mark spans", () => {
+    const groups = textSearchGroups([
+      { relPath: "src/a.npk", line: 2, col: 5, endCol: 10, lineText: "    hello world" },
+      { relPath: "src/a.npk", line: 9, col: 1, endCol: 6, lineText: "HELLO" },
+      { relPath: "README.md", line: 1, col: 3, endCol: 8, lineText: "# hello" },
+    ]);
+    expect(groups.map((g) => [g.title, g.rows.length])).toEqual([
+      ["src/a.npk", 2],
+      ["README.md", 1],
+    ]);
+    const [first] = groups[0]!.rows;
+    expect(first?.label.slice(...first.mark!)).toBe("hello");
+    expect([first?.line, first?.col, first?.detail]).toEqual([2, 5, "line 2"]);
   });
 });
 

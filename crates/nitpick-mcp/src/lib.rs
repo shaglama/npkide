@@ -8,6 +8,7 @@ mod drafts;
 mod fs_ops;
 mod git_ops;
 mod names;
+mod search;
 pub mod terminal;
 pub mod tools;
 pub mod transport;
@@ -1631,6 +1632,10 @@ mod tests {
         .await?;
         assert_eq!(st, StatusCode::OK, "{committed}");
         assert_eq!(committed["status"]["unborn"], false);
+        assert_eq!(
+            committed["status"]["recentCommits"][0]["subject"],
+            "Initial commit"
+        );
 
         // Modify hello.npk -> check working diff, stage, check staged diff, push to bare remote.
         std::fs::write(root.join("hello.npk"), "mod:hello;\n// v2\n")?;
@@ -1747,6 +1752,87 @@ mod tests {
         )
         .await?;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workspace_search_finds_saved_and_draft_text_skips_binary_and_checks_auth(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(
+            root.join("src/main.npk"),
+            "mod:main;\n// Compute total\nfunc:compute = int32() {\n    pass 42i32;\n}\n",
+        )?;
+        std::fs::write(root.join("README.md"), "Total recall and compute_all\n")?;
+        std::fs::write(root.join("bin.dat"), b"total\0binary")?;
+
+        // Unauthenticated search is rejected.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workbench/search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"query":"total"}"#))?,
+            )
+            .await?;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Case-insensitive search finds disk matches and skips binary file.
+        let (st, body) = post_json(
+            &app,
+            &token,
+            "/api/workbench/search",
+            json!({"query": "total"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["searchedFiles"], 2);
+        let matches = body["matches"].as_array().ok_or("missing matches")?;
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["relPath"], "README.md");
+        assert_eq!(matches[1]["relPath"], "src/main.npk");
+        assert_eq!(matches[1]["line"], 2);
+
+        // Case-sensitive + whole-word filters accurately.
+        let (st, ww) = post_json(
+            &app,
+            &token,
+            "/api/workbench/search",
+            json!({"query": "compute", "caseSensitive": true, "wholeWord": true}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{ww}");
+        let ww_matches = ww["matches"].as_array().ok_or("missing matches")?;
+        assert_eq!(ww_matches.len(), 1);
+        assert_eq!(ww_matches[0]["relPath"], "src/main.npk");
+        assert_eq!(ww_matches[0]["line"], 3);
+        assert_eq!(ww_matches[0]["col"], 6);
+        assert_eq!(ww_matches[0]["endCol"], 13);
+
+        // Unsaved drafts override disk content and include scratch files.
+        let (st, with_drafts) = post_json(
+            &app,
+            &token,
+            "/api/workbench/search",
+            json!({
+                "query": "scratch_needle",
+                "drafts": {
+                    "src/main.npk": "mod:main;\n// scratch_needle here\n",
+                    "unsaved_new.npk": "mod:unsaved_new;\n// scratch_needle too\n"
+                }
+            })
+            .to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{with_drafts}");
+        let draft_matches = with_drafts["matches"].as_array().ok_or("missing matches")?;
+        assert_eq!(draft_matches.len(), 2);
+        assert_eq!(draft_matches[0]["relPath"], "src/main.npk");
+        assert_eq!(draft_matches[1]["relPath"], "unsaved_new.npk");
         Ok(())
     }
 }

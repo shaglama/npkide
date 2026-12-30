@@ -21,6 +21,7 @@ import {
   type DoctorEntry,
   type FileDiagnosticCount,
   type FindGroup,
+  type FindMode,
   trapError,
   trapPlace,
   type OfflineDocsExample,
@@ -66,6 +67,7 @@ import {
   runDualOpt,
   runTrap,
   searchDocs,
+  searchWorkspaceText,
   type ConfigAnswer,
   type ChatSnapshot,
   type GitDiffPayload,
@@ -74,7 +76,7 @@ import {
 } from "./apiClient.js";
 import { Checks, verdict, type Daemon, type Program } from "./checks.js";
 import { format } from "./formatting.js";
-import { matchingFiles, referenceGroups, searchGroups } from "./finding.js";
+import { matchingFiles, referenceGroups, searchGroups, textSearchGroups } from "./finding.js";
 import { connectWorkbench, onMac, textEdit } from "./nameFeatures.js";
 import { findNames, type Place } from "./names.js";
 import { whyNotFolder, whyNotNamed } from "./newFile.js";
@@ -85,7 +87,12 @@ import { changed, useWorkspace, type Document, type Watcher } from "./workspace.
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
 import { GitDiffPane } from "./GitDiffPane.js";
-import { branchDisplayName, splitFilePath, totalGitChanges } from "./gitHelpers.js";
+import {
+  branchDisplayName,
+  gitFileStatusMap,
+  splitFilePath,
+  totalGitChanges,
+} from "./gitHelpers.js";
 import { GitPane } from "./GitPane.js";
 import { markProven } from "./proofUpdate.js";
 import { TerminalPane } from "./TerminalPane.js";
@@ -104,6 +111,8 @@ function readPreference<T extends string>(key: string, choices: readonly T[], fa
 
 const FIND_HELP =
   "Part of a file's or a declaration's name. Find All References (Shift+F12) lists its uses here.";
+const FIND_TEXT_HELP =
+  "Search text across workspace files (Ctrl/Cmd+Shift+F). Unsaved edits are included.";
 
 /** For this long after the last key or click in the editor, a place an agent
  *  points to is offered instead of shown. */
@@ -367,15 +376,18 @@ export function App() {
     workspaceRoot,
     drafts,
     scratchPaths,
+    openTabs,
     unkept,
     front,
     documentAt,
+    allDraftContents,
     texts,
     documentOf,
     load,
     online,
     saving,
     open,
+    closeTab,
     save,
     saveAll,
     discardDraft,
@@ -580,8 +592,28 @@ export function App() {
   // A place an agent pointed to while the person was working in the editor.
   const [pointer, setPointer] = useState<RevealRequest | null>(null);
   const lastInput = useRef(Number.NEGATIVE_INFINITY);
-  const latest = useRef({ path, drafts, goTo, settleJump, step, showReferences, openFind, show });
-  latest.current = { path, drafts, goTo, settleJump, step, showReferences, openFind, show };
+  const latest = useRef({
+    path,
+    drafts,
+    openTabs,
+    goTo,
+    settleJump,
+    step,
+    showReferences,
+    openFind,
+    show,
+  });
+  latest.current = {
+    path,
+    drafts,
+    openTabs,
+    goTo,
+    settleJump,
+    step,
+    showReferences,
+    openFind,
+    show,
+  };
   const syncContext = useCallback(async () => {
     const now = latest.current;
     const position = editor.current?.getPosition();
@@ -596,7 +628,7 @@ export function App() {
       cursorLine: position?.lineNumber ?? 1,
       cursorCol: position?.column ?? 1,
       selectionText: selected ? selected.slice(0, 4000) : null,
-      openTabs: [...new Set([now.path, ...now.drafts].filter(Boolean))],
+      openTabs: [...new Set([now.path, ...now.openTabs, ...now.drafts].filter(Boolean))],
     };
     const encoded = JSON.stringify(view);
     if (encoded !== sentView.current && (await reportView(view))) sentView.current = encoded;
@@ -900,19 +932,63 @@ export function App() {
     else setStatus(way === "back" ? "There is no place to go back to" : "There is no place to go forward to");
   }
 
-  // The Find pane lists what a search found, or where a name is used.
+  // The Find pane lists what a search found, where a name is used, or workspace text matches.
+  const [findMode, setFindMode] = useState<FindMode>("names");
+  const [findCase, setFindCase] = useState(false);
+  const [findWholeWord, setFindWholeWord] = useState(false);
   const [finding, setFinding] = useState<{ query: string; summary: string; groups: FindGroup[] }>(
     { query: "", summary: FIND_HELP, groups: [] },
   );
   const findRequest = useRef(0);
-  async function find(query: string) {
+  async function find(
+    query: string,
+    opts?: {
+      readonly mode?: FindMode;
+      readonly caseSensitive?: boolean;
+      readonly wholeWord?: boolean;
+      readonly immediate?: boolean;
+    },
+  ) {
     const request = ++findRequest.current;
+    const mode = opts?.mode ?? findMode;
+    const caseSensitive = opts?.caseSensitive ?? findCase;
+    const wholeWord = opts?.wholeWord ?? findWholeWord;
     const wanted = query.trim();
-    if (!wanted) return setFinding({ query, summary: FIND_HELP, groups: [] });
+    if (!wanted) {
+      return setFinding({
+        query,
+        summary: mode === "text" ? FIND_TEXT_HELP : FIND_HELP,
+        groups: [],
+      });
+    }
     setFinding((before) => ({ ...before, query }));
-    // One question for a word, not one for each of its letters.
-    await new Promise((resolve) => window.setTimeout(resolve, 150));
-    if (request !== findRequest.current) return;
+    if (!opts?.immediate) {
+      // One question for a word, not one for each of its letters.
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+      if (request !== findRequest.current) return;
+    }
+    if (mode === "text") {
+      const res = await searchWorkspaceText({
+        query,
+        caseSensitive,
+        wholeWord,
+        drafts: allDraftContents(),
+      });
+      if (request !== findRequest.current) return;
+      if ("error" in res) {
+        setFinding({ query, groups: [], summary: res.error });
+        return;
+      }
+      const groups = textSearchGroups(res.matches);
+      setFinding({
+        query,
+        groups,
+        summary: !res.matches.length
+          ? `No matches for "${query}" across ${res.searchedFiles} ${res.searchedFiles === 1 ? "file" : "files"}.`
+          : `${res.matches.length}${res.truncated ? "+" : ""} ${res.matches.length === 1 ? "match" : "matches"} in ${groups.length} ${groups.length === 1 ? "file" : "files"}${res.truncated ? " (first 500 shown)" : ""}.`,
+      });
+      return;
+    }
     const names = await findNames(texts(active), wanted);
     if (request !== findRequest.current) return;
     const groups = searchGroups(matchingFiles(files, wanted, 20), names?.found ?? []);
@@ -930,6 +1006,7 @@ export function App() {
   }
   function showReferences(name: string, places: readonly Place[]) {
     ++findRequest.current;
+    setFindMode("names");
     const groups = referenceGroups(places);
     const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
     setFinding({
@@ -939,7 +1016,19 @@ export function App() {
     });
     show("find");
   }
-  function openFind() {
+  function openFind(mode: FindMode = "names", initialQuery?: string) {
+    setFindMode(mode);
+    if (initialQuery !== undefined) {
+      void find(initialQuery, { mode, immediate: true });
+    } else if (mode !== findMode) {
+      if (finding.query.trim()) void find(finding.query, { mode, immediate: true });
+      else
+        setFinding({
+          query: finding.query,
+          groups: [],
+          summary: mode === "text" ? FIND_TEXT_HELP : FIND_HELP,
+        });
+    }
     show("find");
     // The pane is put on the page first.
     window.setTimeout(() => {
@@ -972,10 +1061,26 @@ export function App() {
         return;
       }
       const command = onMac() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-      if (!command || e.shiftKey || e.altKey || e.key.toLowerCase() !== "p") return;
+      if (!command || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (e.shiftKey && key === "f") {
+        e.preventDefault();
+        if (document.querySelector("dialog[open]")) return;
+        let selected: string | undefined;
+        if (editor.current?.hasTextFocus()) {
+          const sel = editor.current.getSelection();
+          if (sel && !sel.isEmpty() && sel.startLineNumber === sel.endLineNumber) {
+            const text = editor.current.getModel()?.getValueInRange(sel)?.trim();
+            if (text && text.length <= 120) selected = text;
+          }
+        }
+        latest.current.openFind("text", selected);
+        return;
+      }
+      if (e.shiftKey || key !== "p") return;
       // Or the browser prints the page.
       e.preventDefault();
-      if (!document.querySelector("dialog[open]")) latest.current.openFind();
+      if (!document.querySelector("dialog[open]")) latest.current.openFind("names");
     }
     window.addEventListener("keydown", keydown, true);
     return () => window.removeEventListener("keydown", keydown, true);
@@ -1258,6 +1363,7 @@ export function App() {
   }
 
   const gitChanges = totalGitChanges(gitStatus);
+  const gitFileStatuses = useMemo(() => gitFileStatusMap(gitStatus), [gitStatus]);
 
   const prompt = (
     <Empty>
@@ -1287,6 +1393,7 @@ export function App() {
         activePath={path}
         truncated={filesTruncated}
         diagnostics={fileDiagnostics}
+        gitStatuses={gitFileStatuses}
         busy={!online || saving}
         onOpen={(relPath) => {
           show("editor");
@@ -1400,21 +1507,82 @@ export function App() {
       />
     ),
     editor: active ? (
-      <EditorPanel
-        doc={active}
-        editorRef={editor}
-        cursorRef={cursor}
-        theme={theme}
-        onCursorLine={(line) => checks.cursor(line)}
-        onInput={() => {
-          lastInput.current = performance.now();
-        }}
-        onReady={() => latest.current.settleJump()}
-      />
+      <div className="npk-editor-wrap">
+        {openTabs.length > 0 && (
+          <div className="npk-editor-tabs" role="tablist" aria-label="Open files">
+            {openTabs.map((tabPath) => {
+              const isCurrent = tabPath === path;
+              const isDirty = drafts.includes(tabPath);
+              const { name, dir } = splitFilePath(tabPath);
+              const duplicateName = openTabs.some(
+                (other) => other !== tabPath && splitFilePath(other).name === name,
+              );
+              return (
+                <div
+                  key={tabPath}
+                  role="tab"
+                  aria-selected={isCurrent}
+                  tabIndex={0}
+                  data-editor-tab={tabPath}
+                  className={`npk-editor-tab ${isCurrent ? "npk-editor-tab-active" : ""}`}
+                  title={tabPath}
+                  onClick={() => void open(tabPath)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      closeTab(tabPath);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void open(tabPath);
+                    }
+                  }}
+                >
+                  {isDirty && (
+                    <span className="npk-editor-tab-dirty" aria-label="Unsaved">
+                      ●
+                    </span>
+                  )}
+                  <span className="npk-editor-tab-name npk-mono">{name}</span>
+                  {duplicateName && dir && (
+                    <span className="npk-editor-tab-dir npk-mono">{dir}</span>
+                  )}
+                  <button
+                    type="button"
+                    className="npk-editor-tab-close"
+                    aria-label={`Close ${tabPath}`}
+                    title={`Close ${tabPath}`}
+                    disabled={saving}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(tabPath);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <EditorPanel
+          doc={active}
+          editorRef={editor}
+          cursorRef={cursor}
+          theme={theme}
+          onCursorLine={(line) => checks.cursor(line)}
+          onInput={() => {
+            lastInput.current = performance.now();
+          }}
+          onReady={() => latest.current.settleJump()}
+        />
+      </div>
     ) : (
       <Empty>
-        <h2>{online ? "Start a Nitpick project" : "Anvil"}</h2>
-        <p>{status}</p>
+        <h2>{online ? (files.length ? "No open files" : "Start a Nitpick project") : "Anvil"}</h2>
+        <p>{online && files.length ? "Choose a file from Files or create a new one." : status}</p>
         {online && (
           <button className="npk-btn npk-btn-primary" onClick={() => newFile()}>
             New file
@@ -1479,6 +1647,25 @@ export function App() {
     find: (
       <FindPane
         {...finding}
+        mode={findMode}
+        caseSensitive={findCase}
+        wholeWord={findWholeWord}
+        onModeChange={(nextMode) => {
+          setFindMode(nextMode);
+          void find(finding.query, { mode: nextMode, immediate: true });
+        }}
+        onCaseSensitiveChange={(nextCase) => {
+          setFindCase(nextCase);
+          if (finding.query.trim()) {
+            void find(finding.query, { caseSensitive: nextCase, immediate: true });
+          }
+        }}
+        onWholeWordChange={(nextWord) => {
+          setFindWholeWord(nextWord);
+          if (finding.query.trim()) {
+            void find(finding.query, { wholeWord: nextWord, immediate: true });
+          }
+        }}
         onQuery={(query) => void find(query)}
         onOpen={(row) => void goTo(row.relPath, row.line, row.col)}
       />

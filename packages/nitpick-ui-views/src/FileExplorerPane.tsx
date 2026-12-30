@@ -19,6 +19,8 @@ export interface FileExplorerPaneProps {
   readonly activePath: string;
   readonly truncated?: boolean;
   readonly diagnostics?: Readonly<Record<string, FileDiagnosticCount>>;
+  /** Single-character Git status badges keyed by workspace-relative path. */
+  readonly gitStatuses?: Readonly<Record<string, string>>;
   readonly busy?: boolean;
   readonly onOpen: (relPath: string) => void;
   readonly onNewFile: (inDir: string) => void;
@@ -41,6 +43,32 @@ function fileTag(name: string): { readonly label: string; readonly cls: string }
   return { label: "file", cls: "npk-tree-tag-other" };
 }
 
+function treeGitClass(code: string): string {
+  if (code === "A" || code === "?") return "npk-tree-git-add";
+  if (code === "D") return "npk-tree-git-del";
+  if (code === "!") return "npk-tree-git-conflict";
+  return "npk-tree-git-mod";
+}
+
+function treeGitLabel(code: string): string {
+  switch (code) {
+    case "M":
+      return "Modified";
+    case "A":
+      return "Added";
+    case "D":
+      return "Deleted";
+    case "R":
+      return "Renamed";
+    case "?":
+      return "Untracked";
+    case "!":
+      return "Conflict";
+    default:
+      return code;
+  }
+}
+
 function parentOf(path: string): string {
   const cut = path.lastIndexOf("/");
   return cut >= 0 ? path.slice(0, cut) : "";
@@ -56,6 +84,7 @@ export function FileExplorerPane({
   activePath,
   truncated = false,
   diagnostics = {},
+  gitStatuses = {},
   busy = false,
   onOpen,
   onNewFile,
@@ -79,8 +108,8 @@ export function FileExplorerPane({
   const treeRef = useRef<HTMLDivElement>(null);
 
   const fullTree = useMemo(
-    () => buildFileTree({ files, dirs, drafts, scratchPaths, diagnostics }),
-    [files, dirs, drafts, scratchPaths, diagnostics],
+    () => buildFileTree({ files, dirs, drafts, scratchPaths, diagnostics, gitStatuses }),
+    [files, dirs, drafts, scratchPaths, diagnostics, gitStatuses],
   );
 
   // On first load of a small/medium workspace, open top-level folders so files
@@ -379,6 +408,23 @@ export function FileExplorerPane({
                     title={`${node.warnings} warning${node.warnings === 1 ? "" : "s"}`}
                   >
                     {node.warnings}
+                  </span>
+                ) : null}
+                {!isDir && node.gitStatus ? (
+                  <span
+                    className={`npk-tree-git npk-mono ${treeGitClass(node.gitStatus)}`}
+                    title={`Git: ${treeGitLabel(node.gitStatus)}`}
+                    aria-label={`Git ${treeGitLabel(node.gitStatus)}`}
+                  >
+                    {node.gitStatus}
+                  </span>
+                ) : showBadges && isDir && node.gitChanged ? (
+                  <span
+                    className="npk-tree-git-dot"
+                    title="Contains Git changes"
+                    aria-hidden="true"
+                  >
+                    •
                   </span>
                 ) : null}
                 <span

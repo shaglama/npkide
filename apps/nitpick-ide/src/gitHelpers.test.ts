@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GitStatus } from "./apiClient.js";
 import {
   branchDisplayName,
+  gitFileStatusMap,
   gitStatusBadgeClass,
   gitStatusLabel,
   splitFilePath,
@@ -28,6 +29,7 @@ const BASE: GitStatus = {
   untracked: [{ relPath: "notes.txt", status: "?", origPath: null }],
   conflicts: [],
   branches: [],
+  recentCommits: [],
 };
 
 describe("git helpers", () => {
@@ -56,5 +58,21 @@ describe("git helpers", () => {
     );
     expect(splitFilePath("src/math/util.npk")).toEqual({ name: "util.npk", dir: "src/math" });
     expect(splitFilePath("README.md")).toEqual({ name: "README.md", dir: "" });
+  });
+
+  it("maps explorer file statuses with conflict > unstaged > staged > untracked priority", () => {
+    expect(gitFileStatusMap(null)).toEqual({});
+    expect(
+      gitFileStatusMap({
+        ...BASE,
+        staged: [{ relPath: "src/added.npk", status: "A", origPath: null }],
+        conflicts: [{ relPath: "src/b.npk", status: "UU", origPath: null }],
+      }),
+    ).toEqual({
+      "notes.txt": "?",
+      "src/added.npk": "A",
+      "src/a.npk": "M",
+      "src/b.npk": "!",
+    });
   });
 });
