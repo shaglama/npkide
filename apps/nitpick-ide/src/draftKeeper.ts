@@ -56,6 +56,10 @@ interface Kept {
   over: boolean;
   /** When the store last refused, or did not answer. */
   failed: number | null;
+  /** Whether the last failure was a lost connection (for `back()` retries). */
+  unreachable: boolean;
+  /** Previous stored path awaiting drop after a local scratch move succeeds. */
+  oldStored: StoredDraft | null;
   /** Why the text cannot be kept. */
   why: string | null;
 }
@@ -85,8 +89,9 @@ export class DraftKeeper {
   /** nitpickd answers again: retry what could not reach it without waiting. */
   back(): void {
     for (const [doc, mine] of this.all) {
-      if (mine.failed === null || mine.why !== "nitpickd does not answer") continue;
+      if (mine.failed === null || !mine.unreachable) continue;
       mine.failed = null;
+      mine.unreachable = false;
       this.look(doc);
     }
   }
@@ -138,14 +143,17 @@ export class DraftKeeper {
   /** The person threw the document away. */
   forget(doc: Document): void {
     const mine = this.of(doc);
+    mine.saving = false;
     mine.over = true;
+    mine.failed = null;
+    mine.unreachable = false;
     void this.settle(doc, mine);
   }
 
   /** The file moved to `toPath`. When `movedInStore` is true, the daemon
    *  already moved any stored draft row along with the file on disk; when
-   *  false (a scratch draft renamed locally), any old stored row is dropped
-   *  and the draft will be stored under `toPath`. */
+   *  false (a scratch draft renamed locally), the old stored row stays until
+   *  the draft is stored under `toPath`. */
   moved(doc: Document, toPath: string, movedInStore: boolean): void {
     const mine = this.all.get(doc);
     if (!mine) return;
@@ -156,6 +164,8 @@ export class DraftKeeper {
       this.troubled(oldPath, null);
     }
     mine.saving = false;
+    mine.failed = null;
+    mine.unreachable = false;
     if (movedInStore) {
       mine.path = toPath;
       if (oldSha) {
@@ -163,14 +173,19 @@ export class DraftKeeper {
         this.news?.postMessage({ relPath: toPath, sha256: oldSha });
       }
     } else {
-      if (oldSha) {
-        void this.store.drop({ relPath: oldPath, sha256: oldSha });
-        this.news?.postMessage({ relPath: oldPath, sha256: "" });
+      if (mine.oldStored?.relPath === toPath) {
+        mine.path = toPath;
+        mine.sha256 = mine.oldStored.sha256;
+        mine.oldStored = null;
+        mine.state = NONE;
+      } else {
+        if (oldSha && !mine.oldStored) {
+          mine.oldStored = { relPath: oldPath, sha256: oldSha };
+        }
+        mine.path = toPath;
+        mine.sha256 = "";
+        mine.state = NONE;
       }
-      mine.path = toPath;
-      mine.sha256 = "";
-      mine.state = NONE;
-      mine.failed = null;
     }
     this.look(doc);
   }
@@ -185,6 +200,7 @@ export class DraftKeeper {
     mine.over = true;
     mine.saving = false;
     mine.sha256 = "";
+    mine.oldStored = null;
     mine.state = NONE;
     this.all.delete(doc);
     if (sha256) this.news?.postMessage({ relPath: path, sha256: "" });
@@ -223,6 +239,8 @@ export class DraftKeeper {
         saving: false,
         over: false,
         failed: null,
+        unreachable: false,
+        oldStored: null,
         why: null,
       };
       this.all.set(doc, mine);
@@ -237,6 +255,10 @@ export class DraftKeeper {
 
   /** Whether what is stored is what should be. */
   private settled(doc: Document, mine: Kept): boolean {
+    // Undo can return to the last acknowledged version while the store is
+    // replacing or removing it. Wait for that answer before trusting the hash.
+    if (mine.busy) return false;
+    if (mine.oldStored) return false;
     const now = mine.over ? null : wanted(doc);
     if (!now) return !mine.sha256;
     const { version, base } = mine.state;
@@ -251,6 +273,7 @@ export class DraftKeeper {
     mine.state = state;
     mine.since = null;
     mine.failed = null;
+    mine.unreachable = false;
   }
 
   private trouble(mine: Kept, why: string | null): void {
@@ -267,7 +290,7 @@ export class DraftKeeper {
       this.stop(mine);
       mine.since = null;
       this.trouble(mine, null);
-      if (!mine.sha256) this.all.delete(doc);
+      if (!mine.sha256 && !mine.oldStored) this.all.delete(doc);
       return;
     }
     const version = wanted(doc)?.version ?? NONE.version;
@@ -296,7 +319,7 @@ export class DraftKeeper {
     const state = mine.over ? null : wanted(doc);
     const { path, sha256: known } = mine;
     mine.seen = state?.version ?? NONE.version;
-    if (!state && !known) return;
+    if (!state && !known && !mine.oldStored) return;
     let answer: { sha256: string } | DraftRefusal;
     if (state) {
       const draft = { relPath: path, baseSha256: state.base, content: doc.model.getValue() };
@@ -305,17 +328,36 @@ export class DraftKeeper {
       // unsaved still.
       if (typeof answer === "object" && "stored" in answer && !answer.stored && known)
         answer = await this.store.keep(draft, "");
-    } else {
+    } else if (known) {
       answer = await this.store.drop({ relPath: path, sha256: known });
       // One that another window put in its place is not this page's to drop.
-      if (typeof answer === "object" && "stored" in answer) return this.now(doc, mine, "", NONE);
+      if (typeof answer === "object" && "stored" in answer) {
+        this.now(doc, mine, "", NONE);
+        answer = { sha256: "" };
+      }
+    } else {
+      answer = { sha256: "" };
     }
     if (typeof answer === "object" && "sha256" in answer) {
-      this.now(doc, mine, answer.sha256, state ?? NONE);
-      this.news?.postMessage({ relPath: path, sha256: answer.sha256 });
+      if (state || known) {
+        this.now(doc, mine, answer.sha256, state ?? NONE);
+        this.news?.postMessage({ relPath: path, sha256: answer.sha256 });
+      }
+      if (mine.oldStored) {
+        const old = mine.oldStored;
+        const dropped = await this.store.drop(old);
+        if (typeof dropped === "object" && ("sha256" in dropped || "stored" in dropped)) {
+          mine.oldStored = null;
+          if ("sha256" in dropped) this.news?.postMessage({ relPath: old.relPath, sha256: "" });
+        } else {
+          mine.failed = Date.now();
+          mine.unreachable = dropped === "unreachable";
+        }
+      }
       return;
     }
     mine.failed = Date.now();
+    mine.unreachable = answer === "unreachable";
     mine.since = null;
     if (!state) return;
     const why =

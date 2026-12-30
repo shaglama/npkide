@@ -777,6 +777,14 @@ mod tests {
             [(&json!("src/main.npk"), 2), (&json!("src/util.npk"), 1)]
         );
         assert_eq!(
+            renamed["files"][0]["sha256"],
+            nitpick_wb_ipc::sha256_hex(main)
+        );
+        assert_eq!(
+            renamed["files"][1]["sha256"],
+            nitpick_wb_ipc::sha256_hex(util)
+        );
+        assert_eq!(
             std::fs::read_to_string(dir.path().join("src/util.npk"))?,
             util
         );
@@ -1257,6 +1265,71 @@ mod tests {
                 .is_some_and(|s| s.contains("folder")),
             "{dir_err}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moving_a_folder_never_replaces_a_stored_draft(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        std::fs::create_dir(dir.path().join("src"))?;
+        std::fs::write(dir.path().join("src/a.npk"), "mod:a;\n")?;
+        let uri = "/api/workbench/drafts";
+        for (path, text) in [("src/a.npk", "mine"), ("lib/a.npk", "theirs")] {
+            let body = json!({"relPath":path, "content":text, "baseSha256":"", "known":""});
+            assert_eq!(
+                post_json(&app, &token, uri, body.to_string()).await?.0,
+                StatusCode::OK
+            );
+        }
+        let rename = || {
+            post_json(
+                &app,
+                &token,
+                "/api/workbench/fs/rename",
+                json!({"fromRelPath":"src", "toRelPath":"lib"}).to_string(),
+            )
+        };
+        let (status, answer) = rename().await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert!(answer["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("lib/a.npk")));
+        assert!(dir.path().join("src/a.npk").is_file());
+        assert!(!dir.path().join("lib").exists());
+        let stored = get_json(&app, &token, uri).await?.1;
+        assert_eq!(stored["drafts"].as_array().map(Vec::len), Some(2));
+        let known = nitpick_wb_ipc::sha256_hex("theirs");
+        delete(
+            &app,
+            &token,
+            &format!("{uri}?relPath=lib/a.npk&sha256={known}"),
+        )
+        .await?;
+        assert_eq!(rename().await?.0, StatusCode::OK);
+        let stored = get_json(&app, &token, uri).await?.1;
+        assert_eq!(stored["drafts"][0]["relPath"], "lib/a.npk");
+        assert_eq!(stored["drafts"][0]["content"], "mine");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_file_removes_only_the_draft_the_window_knew(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _dist, app, token) = served_workbench()?;
+        let uri = "/api/workbench/drafts";
+        let body = json!({"relPath":"a.npk", "content":"mine", "baseSha256":"", "known":""});
+        let (status, kept) = post_json(&app, &token, uri, body.to_string()).await?;
+        assert_eq!(status, StatusCode::OK);
+        for (hash, remaining) in [(json!("stale"), 1), (kept["sha256"].clone(), 0)] {
+            std::fs::write(dir.path().join("a.npk"), "mod:a;\n")?;
+            let body = json!({"relPath":"a.npk", "knownDrafts":{"a.npk":hash}});
+            let (status, _) =
+                post_json(&app, &token, "/api/workbench/fs/delete", body.to_string()).await?;
+            assert_eq!(status, StatusCode::OK);
+            let stored = get_json(&app, &token, uri).await?.1;
+            assert_eq!(stored["drafts"].as_array().map(Vec::len), Some(remaining));
+        }
         Ok(())
     }
 
@@ -2194,6 +2267,159 @@ mod tests {
         assert_eq!(draft_matches.len(), 2);
         assert_eq!(draft_matches[0]["relPath"], "src/main.npk");
         assert_eq!(draft_matches[1]["relPath"], "unsaved_new.npk");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_entries_handles_draft_manifests_backslashes_and_moved_manifests(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _ui, app, token) = served_workbench()?;
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::create_dir_all(root.join("sub/src"))?;
+        std::fs::write(root.join("src/main.npk"), "mod:main;\n")?;
+        std::fs::write(root.join("sub/src/app.npk"), "mod:app;\n")?;
+        std::fs::write(
+            root.join("sub/nitpick.toml"),
+            "[build]\nentry = '.\\src\\app.npk'\n",
+        )?;
+
+        // 1. Never-saved root nitpick.toml draft receives draftEdits when src/main.npk moves.
+        let draft_toml = "[build]\nentry = \"src/main.npk\"\n";
+        let (st, res) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/rename",
+            json!({
+                "fromRelPath": "src/main.npk",
+                "toRelPath": "src/entry.npk",
+                "manifestDrafts": { "nitpick.toml": draft_toml }
+            })
+            .to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert!(
+            res["draftEdits"]["nitpick.toml"].is_array(),
+            "never-saved nitpick.toml draft must get draftEdits: {res}"
+        );
+
+        // 2. Backslash entry `.\src\app.npk` updates when sub/src/app.npk moves.
+        let (st, res) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/rename",
+            json!({"fromRelPath": "sub/src/app.npk", "toRelPath": "sub/src/run.npk"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        let sub_toml = std::fs::read_to_string(root.join("sub/nitpick.toml"))?;
+        assert!(
+            sub_toml.contains("run.npk"),
+            "backslash entry not updated: {sub_toml}"
+        );
+
+        // 3. Moving sub/nitpick.toml up to root updates its entry to sub/src/run.npk.
+        let (st, res) = post_json(
+            &app,
+            &token,
+            "/api/workbench/fs/rename",
+            json!({"fromRelPath": "sub/nitpick.toml", "toRelPath": "nitpick.toml"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        let root_toml = std::fs::read_to_string(root.join("nitpick.toml"))?;
+        assert!(
+            root_toml.contains("sub"),
+            "moving manifest to parent folder must update entry: {root_toml}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_ws_files_keeps_collecting_dirs_and_other_files_past_primary_cap(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a_docs"))?;
+        std::fs::create_dir_all(root.join("z_other"))?;
+        for i in 0..4_005 {
+            std::fs::write(root.join(format!("a_docs/d{i:04}.md")), "")?;
+        }
+        std::fs::write(root.join("z_other/keep.txt"), "hi")?;
+        let (files, dirs, truncated) =
+            crate::transport::list_ws_files(root, &root.join(".nitpick/state"));
+        assert!(truncated);
+        assert!(dirs.contains(&"z_other".to_owned()), "missing dir z_other");
+        assert!(
+            files.contains(&"z_other/keep.txt".to_owned()),
+            "missing other file z_other/keep.txt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_commit_checks_exact_confirmed_outside_and_diffs_colon_names(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path();
+        new_repository(repo)?;
+        std::fs::create_dir_all(repo.join("sub"))?;
+        std::fs::write(repo.join("sub/a.txt"), "v1\n")?;
+        std::fs::write(repo.join("sub/2:notes.txt"), "one\n")?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-m", "init"])?;
+
+        let (_dist, app, token) = served_folder(&repo.join("sub"))?;
+
+        // Stage a change to `2:notes.txt` and verify diff resolves `:0:` instead of stage 2.
+        std::fs::write(repo.join("sub/2:notes.txt"), "two\n")?;
+        git(repo, &["add", "sub/2:notes.txt"])?;
+        let (st, diff) = get_json(
+            &app,
+            &token,
+            "/api/workbench/git/diff?relPath=2%3Anotes.txt&staged=true",
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{diff}");
+        assert_eq!(
+            diff["modified"], "two\n",
+            "diff misparsed 2:notes.txt: {diff}"
+        );
+
+        // Stage two files outside `sub/`; confirming only one must still be rejected.
+        std::fs::write(repo.join("out1.txt"), "1\n")?;
+        std::fs::write(repo.join("out2.txt"), "2\n")?;
+        git(repo, &["add", "out1.txt", "out2.txt"])?;
+        let (st, denied) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/commit",
+            json!({
+                "message": "commit",
+                "confirmedOutside": ["out1.txt"]
+            })
+            .to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::CONFLICT, "{denied}");
+        assert!(denied["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("out2.txt")));
+
+        // Confirming both succeeds.
+        let (st, ok) = post_json(
+            &app,
+            &token,
+            "/api/workbench/git/commit",
+            json!({
+                "message": "commit",
+                "confirmedOutside": ["out1.txt", "out2.txt"]
+            })
+            .to_string(),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{ok}");
         Ok(())
     }
 }

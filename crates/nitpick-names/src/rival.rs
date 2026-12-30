@@ -36,6 +36,29 @@ impl Project<'_> {
         if let Some(&beside) = beside {
             return Some(Target::new(&target.path, beside));
         }
+        if file.is_emitted(target.decl) {
+            for &scope in &around {
+                let s = &file.scopes[scope];
+                if s.kind == ScopeKind::Members {
+                    if let Some(owner) = s.owner {
+                        if let Some(of) = self.holder_of(&Target::new(&target.path, owner)) {
+                            if let Some(found) =
+                                self.rival_member_of(files, target, &of, &decl.name, alike)
+                            {
+                                return Some(found);
+                            }
+                        }
+                    }
+                }
+            }
+            if around
+                .iter()
+                .any(|&scope| file.scopes[scope].kind == ScopeKind::Module)
+            {
+                return self.rival_in_a_module(files, target, &decl.name, alike);
+            }
+            return None;
+        }
         if decl.kind.is_local() {
             None
         } else if decl.kind.is_member() || is_method(&file, decl) {
@@ -56,23 +79,58 @@ impl Project<'_> {
         alike: &BTreeSet<Target>,
     ) -> Option<Target> {
         let of = self.holder(target)?;
+        self.rival_member_of(files, target, &of, name, alike)
+    }
+
+    fn rival_member_of(
+        &self,
+        files: &[PathBuf],
+        target: &Target,
+        of: &Head,
+        name: &str,
+        alike: &BTreeSet<Target>,
+    ) -> Option<Target> {
         let has_member = |path: &&PathBuf| {
             **path != target.path
                 && self.mentions(path, name)
                 && self.file(path).is_some_and(|file| {
-                    let mut named = file.named(name).iter().map(|&i| &file.decls[i]);
-                    named.any(|d| d.kind.is_member() || is_method(&file, d))
+                    file.named(name).iter().any(|&i| {
+                        let d = &file.decls[i];
+                        d.kind.is_member() || is_method(&file, d) || file.is_emitted(i)
+                    })
                 })
         };
+        let mut heads = vec![of.clone()];
+        if let Head::Declared(tr, _) = of {
+            if self.kind(tr) == Some(DeclKind::Trait) {
+                heads.extend(self.trait_implementors(files, tr));
+            }
+        }
         let called = |t: &Target| self.kind(t) == Some(DeclKind::Function);
-        std::iter::once(&target.path)
-            .chain(files.iter().filter(has_member))
-            .flat_map(|from| self.members_named(from, &of, name))
-            .find(|other| {
-                !alike.contains(other)
-                    && called(other) == called(target)
-                    && self.meet(files, target, other)
-            })
+        let with_name: Vec<&PathBuf> = files.iter().filter(has_member).collect();
+        for head in &heads {
+            let mut from_files: BTreeSet<PathBuf> = BTreeSet::from([target.path.clone()]);
+            from_files.extend(with_name.iter().map(|p| (*p).clone()));
+            if let Head::Declared(type_target, _) = head {
+                for importer in self.importers(files, &type_target.path) {
+                    if self.has_impl_for(&importer, head) {
+                        from_files.insert(importer);
+                    }
+                }
+            }
+            if let Some(found) = from_files
+                .iter()
+                .flat_map(|from| self.members_named(from, head, name))
+                .find(|other| {
+                    !alike.contains(other)
+                        && called(other) == called(target)
+                        && self.meet(files, target, other)
+                })
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Every member of this name that a type has in the program of `from`,
@@ -222,8 +280,14 @@ impl Project<'_> {
             let Some(stem) = module_name(&of) else {
                 continue;
             };
+            // A sibling in the same folder imports `shapes/mod.npk` as
+            // `use "./mod.npk"`, never mentioning `"shapes"`.
+            let is_dir_mod = of.file_stem().is_some_and(|s| s == "mod");
             for file in files {
-                if found.contains(file) || !self.mentions(file, &stem) {
+                if found.contains(file)
+                    || (!self.mentions(file, &stem)
+                        && !(is_dir_mod && self.mentions(file, "mod.npk")))
+                {
                     continue;
                 }
                 let Some(names) = self.file(file) else {

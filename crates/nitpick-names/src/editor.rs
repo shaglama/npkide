@@ -309,15 +309,20 @@ impl<'a> Editor<'a> {
     /// The files whose names can be asked for, and whether some were left out:
     /// those below the open folders, those open in the editor, and everything
     /// that one of these imports. Not all of them may be changed.
-    fn reach(&self, path: &Path) -> (Reach, bool) {
-        let listing = self.view.store.list(self.folders);
+    fn reach(&self, path: &Path, refresh: bool) -> (Reach, Option<String>) {
+        let listing = self.view.store.list_files(self.folders, refresh);
+        let mut unreadable = listing.unreadable.clone();
         let mut reach: Reach = listing.files.iter().collect();
         let mut more: Vec<PathBuf> = vec![path.to_path_buf()];
         more.extend(self.view.open.paths().cloned());
         let mut seen: HashSet<PathBuf> = listing.files.iter().chain(&more).cloned().collect();
         let mut next: Vec<PathBuf> = seen.iter().cloned().collect();
         while let Some(at) = next.pop() {
-            for import in self.view.imports(&at).iter().flat_map(|i| i.iter()) {
+            let Some(imports) = self.view.imports(&at) else {
+                unreadable.get_or_insert(at);
+                continue;
+            };
+            for import in imports.iter() {
                 if !seen.contains(import) && self.view.exists(import) {
                     seen.insert(import.clone());
                     next.push(import.clone());
@@ -346,7 +351,15 @@ impl<'a> Editor<'a> {
                 reach.fixed.insert(real, why);
             }
         }
-        (reach, listing.incomplete)
+        let reason = if listing.incomplete {
+            Some(
+                "there are too many below the open folder; open the project's own folder"
+                    .to_owned(),
+            )
+        } else {
+            unreadable.map(|p| format!("{} could not be read", self.short(&p)))
+        };
+        (reach, reason)
     }
 
     /// Why a file that is not among those below the open folders must not be
@@ -501,7 +514,7 @@ impl<'a> Editor<'a> {
     pub fn references(&self, path: &Path, offset: usize, declarations: bool) -> Vec<Place> {
         let project = Project::new(&self.view);
         let targets = project.meaning_at(path, offset).targets();
-        let (reach, _) = self.reach(path);
+        let (reach, _) = self.reach(path, false);
         project.references(&reach.all(), &targets, declarations)
     }
 
@@ -528,7 +541,7 @@ impl<'a> Editor<'a> {
     /// The name a rename at `offset` would change, or why there can be none.
     pub fn rename_span(&self, path: &Path, offset: usize) -> Result<Span, String> {
         let project = Project::new(&self.view);
-        let (reach, _) = self.reach(path);
+        let (reach, _) = self.reach(path, false);
         project.renamable(&reach, path, offset)?;
         project
             .file(path)
@@ -539,9 +552,22 @@ impl<'a> Editor<'a> {
     /// The places to change so that what is named at `offset` is called `new`,
     /// or why it cannot be.
     pub fn rename(&self, path: &Path, offset: usize, new: &str) -> Result<Vec<Place>, String> {
+        self.rename_files(path, offset, new, |_, _, places| places.to_vec())
+            .map(|files| files.into_iter().flatten().collect())
+    }
+
+    /// Build each file's edits against the exact text used to resolve names.
+    /// Reading again for line offsets could pair old spans with newer text.
+    pub fn rename_files<T>(
+        &self,
+        path: &Path,
+        offset: usize,
+        new: &str,
+        edits: impl Fn(&Path, &str, &[Place]) -> T,
+    ) -> Result<Vec<T>, String> {
         let project = Project::new(&self.view);
-        let (reach, incomplete) = self.reach(path);
-        if incomplete {
+        let (reach, incomplete) = self.reach(path, true);
+        if let Some(why) = incomplete {
             let (targets, old) = project.renamable(&reach, path, offset)?;
             let local = targets.iter().all(|t| {
                 let file = project.file(&t.path);
@@ -549,28 +575,30 @@ impl<'a> Editor<'a> {
             });
             if !local {
                 return Err(format!(
-                    "`{old}` may be used in files that were not read, because there are too many \
-                     below the open folder; open the project's own folder"
+                    "`{old}` may be used in files that were not read, because {why}"
                 ));
             }
         }
         let places = project.rename(&reach, path, offset, new)?;
+        let mut files = Vec::new();
         for in_file in places.chunk_by(|a, b| a.path == b.path) {
             let (Place { path, span }, last) = (&in_file[0], &in_file[in_file.len() - 1].span);
-            let why = match self.view.open.text(path) {
-                Some(_) => None,
-                None => self.with_text(path, |text| hard_to_edit(path, &text[..last.start])),
-            };
-            if let Some(why) = why.flatten() {
-                let old = self.with_text(path, |text| text.get(span.clone()).map(str::to_owned));
-                return Err(format!(
-                    "`{}` is used in {}{why}",
-                    old.flatten().unwrap_or_default(),
-                    self.short(path)
-                ));
+            let file = project
+                .file(path)
+                .ok_or_else(|| format!("{} could not be read", self.short(path)))?;
+            let text = &file.source;
+            if self.view.open.text(path).is_none() {
+                if let Some(why) = hard_to_edit(path, &text[..last.start]) {
+                    return Err(format!(
+                        "`{}` is used in {}{why}",
+                        &text[span.clone()],
+                        self.short(path)
+                    ));
+                }
             }
+            files.push(edits(path, text, in_file));
         }
-        Ok(places)
+        Ok(files)
     }
 
     /// Plans `mod:` header and `use`/`mod:` import updates across the open

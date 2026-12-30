@@ -98,12 +98,30 @@ pub(crate) fn error_code(text: &str) -> Option<String> {
 /// in `a =>! b`. In a table, a bar is written `\|`.
 fn has_sign(text: &str, sign: &str) -> bool {
     let part = |c: char| c.is_ascii_punctuation() && !"`()[]{},;\"'\\".contains(c);
-    let stands = |sign: &str| {
-        text.match_indices(sign).any(|(at, _)| {
-            !text[..at].ends_with(part) && !text[at + sign.len()..].starts_with(part)
+    let end_word = sign.ends_with(is_word);
+    let stands = |haystack: &str, sign: &str| {
+        haystack.match_indices(sign).any(|(at, _)| {
+            !haystack[..at].ends_with(part)
+                && !haystack[at + sign.len()..].starts_with(part)
+                && (!end_word || !haystack[at + sign.len()..].starts_with(is_word))
         })
     };
-    stands(sign) || (sign.contains('|') && stands(&sign.replace('|', "\\|")))
+    if sign == "|" {
+        // Bare `|` separates Markdown table columns; only match escaped `\|`,
+        // inline code spans inside table rows, or non-table lines.
+        return stands(text, "\\|")
+            || text.lines().any(|line| {
+                if line.trim_start().starts_with('|') {
+                    line.split('`')
+                        .skip(1)
+                        .step_by(2)
+                        .any(|code| stands(code, "|"))
+                } else {
+                    stands(line, "|")
+                }
+            });
+    }
+    stands(text, sign) || (sign.contains('|') && stands(text, &sign.replace('|', "\\|")))
 }
 
 /// Words of a question that say nothing about its subject. The ones that are
@@ -123,7 +141,9 @@ pub(crate) fn find(
     let query = query.trim();
     let (mut words, signs): (Vec<&str>, Vec<&str>) = query
         .split_whitespace()
-        .partition(|part| part.contains(char::is_alphanumeric));
+        // SQLite indexes the letter of a claim operator as a word on its
+        // own, so a search for `$$m` would find every variable called `m`.
+        .partition(|part| part.contains(char::is_alphanumeric) && !matches!(*part, "$$m" | "$$i"));
     let small = |word: &&str| SMALL_WORDS.contains(&word.to_lowercase().as_str());
     if !words.iter().all(small) {
         words.retain(|word| !small(word));

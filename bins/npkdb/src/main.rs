@@ -75,11 +75,12 @@ fn main() -> ExitCode {
                 .strip_prefix("0x")
                 .or_else(|| hex_val.strip_prefix("0X"))
                 .unwrap_or(hex_val);
-            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit() || c == '_') {
+            let hex_digits = digits.chars().filter(|c| *c != '_').count();
+            if hex_digits == 0 || !digits.chars().all(|c| c.is_ascii_hexdigit() || c == '_') {
                 eprintln!("`{hex_val}` is not a hexadecimal value");
                 return ExitCode::from(2);
             }
-            if digits.chars().filter(|c| *c != '_').count() > 16 {
+            if hex_digits > 16 {
                 eprintln!("`{hex_val}` is wider than 64 bits");
                 return ExitCode::from(2);
             }

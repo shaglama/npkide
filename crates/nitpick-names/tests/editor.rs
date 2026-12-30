@@ -225,6 +225,72 @@ fn references_and_renames_cover_the_project_and_unsaved_text() {
     assert_eq!(marks("break ou|ter"), (2, 1));
 }
 
+#[test]
+fn rename_includes_a_new_file_even_when_completion_just_listed_the_project() {
+    let work = Work::new();
+    let editor = work.editor();
+    let shapes = work.path("lib/shapes.npk");
+    let origin = at(SHAPES, "func:|origin");
+    editor.rename_span(&shapes, origin).must("a name");
+    work.write(
+        "added.npk",
+        "mod:added;\nuse \"./lib/shapes.npk\".{origin};\n",
+    );
+    let changes = editor.rename(&shapes, origin, "zero").must("a rename");
+    assert!(changes.iter().any(|p| p.path == work.path("added.npk")));
+}
+
+#[test]
+fn a_comment_in_an_import_does_not_hide_a_use_outside_the_source_tree() {
+    let work = Work::new();
+    work.write(
+        ".generated/consumer.npk",
+        "mod:consumer;\nuse \"../lib/shapes.npk\".{origin};\n",
+    );
+    work.write(
+        "entry.npk",
+        "mod:entry;\nuse /* generated */ \"./.generated/consumer.npk\".*;\n",
+    );
+    let editor = work.editor();
+    let result = editor.rename(
+        &work.path("lib/shapes.npk"),
+        at(SHAPES, "func:|origin"),
+        "zero",
+    );
+    assert!(result.is_err_and(|why| why.contains("consumer.npk")));
+    assert!(editor.imports(
+        &work.path("entry.npk"),
+        &work.path(".generated/consumer.npk")
+    ));
+}
+
+#[test]
+fn rename_refuses_when_oversized_imported_file_outside_listing_cannot_be_read(
+) -> std::io::Result<()> {
+    let work = Work::new();
+    work.write(
+        "entry.npk",
+        "mod:entry;\nuse \"./.generated/consumer.npk\".*;\n",
+    );
+    let consumer = work.path(".generated/consumer.npk");
+    if let Some(parent) = consumer.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let f = std::fs::File::create(&consumer)?;
+    f.set_len(16 * 1024 * 1024 + 1)?;
+    let editor = work.editor();
+    let result = editor.rename(
+        &work.path("lib/shapes.npk"),
+        at(SHAPES, "func:|origin"),
+        "zero",
+    );
+    assert!(
+        result.is_err_and(|why| why.contains("consumer.npk")),
+        "oversized imported file outside listing must block non-local rename"
+    );
+    Ok(())
+}
+
 /// A rename that leaves out a file breaks the program without a word, so every
 /// file that uses the name is changed, or the rename is refused.
 #[test]

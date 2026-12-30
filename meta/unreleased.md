@@ -5,8 +5,9 @@ A round of improvements after 0.1.1. Anvil now knows what a name in your program
 Who did the work:
 
 - **Claude Opus 5.6 (Anthropic)**: the review, the changes, their tests and this note.
-- **Gemini 4 Neon (Google)**: finishing checking while typing and verification triggers (in Anvil and `nitpickd --lsp`), fixing background-buffer catch-up and quick-reconnect recovery, building the File Explorer pane (with Nitpick import-aware file/folder moves and Git status badges), integrated PTY Terminal pane, Git pane with side-by-side diffs and recent commit log, workspace full-text search (`Ctrl/Cmd+Shift+F`), open editor tab bar, CI artifact hash/cache hardening, and their tests and docs.
+- **Gemini 4 Neon (Google)**: finishing checking while typing and verification triggers (in Anvil and `nitpickd --lsp`), fixing background-buffer catch-up and quick-reconnect recovery, building the File Explorer pane (with Nitpick import-aware file/folder moves and Git status badges), integrated PTY Terminal pane, Git pane with side-by-side diffs and recent commit log, workspace full-text search (`Ctrl/Cmd+Shift+F`), open editor tab bar, CI artifact hash/cache hardening, completing the cross-family review of PR #5, PR #6 and the post-#10 fixes, and their tests and docs.
 - **Claude via Duet (Anthropic)**: a review of the panes that Gemini added, and the fixes that came of it.
+- **OpenAI Codex (OpenAI)**: cross-family review of PR #5 and PR #6 (proof-cache row mapping, compiler staging of extensionless imports, rename freshness/hash checks, `$$m`/`$$i` Docs search, long-line Compare excerpts, and draft move/delete/undo safety) and their tests.
 
 ## Read this before you update
 
@@ -21,7 +22,7 @@ Who did the work:
 ## Names
 
 - **Every name is followed to its declaration**, through scopes and shadowing, `use` in all its forms, `mod:name;` files, inline modules, generics, traits and `impl` blocks, and members by the type of the value. Before, names were matched by their spelling, so two things with the same name were mixed up. A name that cannot be followed is reported as such and never guessed at.
-- **Rename** changes a name in the whole project, or nothing. The change is tried out first, and refused with the reason when a name would then mean something else, when the compiler does not take two such names beside each other, or when a file that has to change is not the project's own. Text you type while the rename is worked out is not passed over: it changes nothing then and asks you to try again.
+- **Rename** changes a name in the whole project, or nothing. The change is tried out first, and refused with the reason when a name would then mean something else, when the compiler does not take two such names beside each other, or when a file that has to change is not the project's own. Text you type while the rename is worked out is not passed over: it changes nothing then and asks you to try again. The cross-family review closed remaining rename gaps: refreshing the file listing before rename, computing line offsets from the exact resolved text with SHA-256 verification on disk files, refusing non-local renames when an unreadable or oversized imported file is encountered, preserving macro parameter scopes on struct literals (`T{ … }`) and empty struct literals (`Empty{}`), checking `./mod.npk` sibling importers, and detecting rivals across macro-emitted methods, bridge trait `impl`s, and trait default methods.
 - **Completion** offers what fits the place: members after a dot, the remaining fields of a struct literal, the variants or errors of a `pick`, labels, import paths, and otherwise the names in reach. A name of another file brings its `use` line with it.
 - **The signature of the function being called** is shown between its parentheses, with the current parameter marked. A hover says where a name is declared and shows the comment above it.
 - **All open folders are served**, also ones added while the language server runs. Only the first one counted before. The outline has fields, variants and methods below their type.
@@ -45,14 +46,15 @@ Who did the work:
 - **Formatting keeps your place.** Format and an agent's change replaced the whole text, which moved the cursor and took more than one undo to take back. Ctrl/Cmd+K Ctrl/Cmd+F formats only the selected lines, and Shift+Alt+F, which the README promised, works on Linux.
 - **Keywords are explained.** Resting the pointer on any of the 170 keywords shows what it does, and **Read on in the Docs pane** opens the section. For about two thirds of them the hover used to show the record of how a design came about.
 - Suggestions and hovers on the last visible lines were hidden behind the pane below. A pointer that an agent sets while you type is offered, not jumped to. A new file has the keyboard at once.
+- **Cross-family hardening of drafts, moves, terminal, Git, and live checks.** Moving a folder never overwrites another window's stored draft, deleting a file drops only the draft version this window confirmed, scratch moves persist the destination draft before dropping the old one, and Undo while a draft write is in flight keeps the close warning accurate. Moving a file or `nitpick.toml` now handles unsaved `nitpick.toml` drafts, backslash entry paths, moved manifests, and TOML control-character escaping; file listing continues collecting folders and other files after the primary quota fills. Terminal `Kill` gives the shell its 400 ms `SIGHUP` grace period and filters out exited PGIDs before `SIGKILL`, while the frontend serializes resets and replay suppression inside xterm's async write queue. Git commits verify the exact confirmed list of outside-folder staged files and use `:0:` for index diffs of files starting with `0:`..`3:`. Live checks only trigger reconnect retries when contact actually recovers (preventing 4-second retry loops on permanent errors), external disk checks re-validate staleness across awaits, and Redo restores explicit format-on-save opt-in.
 
 ## Analysis
 
-- **A compile reads only the program.** The whole workspace was copied into a temporary folder for each run. A file outside `src` broke relative imports, a second folder with the same names gave false errors, and a large checkout was copied again each time. Now the files that the entry reaches through `use` and `mod` are copied, at their own paths.
+- **A compile reads only the program.** The whole workspace was copied into a temporary folder for each run. A file outside `src` broke relative imports, a second folder with the same names gave false errors, and a large checkout was copied again each time. Now the files that the entry reaches through `use` and `mod` (including extensionless quoted modules with a `mod:` header and `<name>/mod.npk` directory modules) are copied, at their own paths, and proof obligations map cleanly back to directory modules and generic-receiver methods.
 - **A compile ends when nobody waits for it**: when the page goes away, when the daemon or the language server stops, and when a newer save replaces it.
 - **Failsafe asks only for arms a program needs.** A file without `main` was shown with all of its errors missing, and the offered fix added a second `failsafe` that every program using the file refuses. `!!! EBoom;` is reported as `EBoom` and no longer as `Unreachable`. Failure paths and `defer` hazards for errors that cannot happen are gone.
-- **Borrows follows the compiler's rules.** `$$m pr.a` no longer conflicts with `pr.b`, two `$$m x` in a row are reported, and a `wild` pointer that is returned is not a leak. After a compile the compiler's own reports take over. Functions in `impl` blocks, traits and inline modules can be chosen.
-- **Limits claims only what it can read.** It showed "VACANT-ZERO SAFE" for rules with clauses it had skipped, on which the compiler then refused a struct field. It reads more kinds of clauses now, and says **NOT CHECKED** for the rest.
+- **Borrows follows the compiler's rules.** `$$m pr.a` no longer conflicts with `pr.b`, two `$$m x` in a row are reported, and a `wild` pointer that is returned is not a leak. After a compile the compiler's own reports take over. Functions in `impl` blocks, traits and inline modules can be chosen and have their parameters extracted for escape analysis.
+- **Limits claims only what it can read.** It showed "VACANT-ZERO SAFE" for rules with clauses it had skipped, on which the compiler then refused a struct field. It reads more kinds of clauses now (including generic target types such as `Rules<List<int32>>`), respects both rules' target-type bounds during subsumption, rejects truncated float parses on compound clauses, avoids tainting ordinary parameters after `limit<...>` return types, and says **NOT CHECKED** for the rest.
 - **Quick fixes offer only what the compiler takes.** A call whose result is left over was offered `discard(helper());`, which the compiler refuses with the same error. The fix now looks up how the function is declared and offers `drop f();`, `discard(raw f());`, `relay f();` or `f() ?| NIL;`.
 
 ## Proofs
@@ -60,14 +62,15 @@ Who did the work:
 - **Each check has its own time.** One limit held for all the checks of a function, so a few long ones took it from those behind them, which then counted as over budget without having been asked. The time is now counted for each check, and as the solver's own work, so a busy machine does not change the verdicts.
 - **Functions are checked side by side**, on half of the machine's threads and at most eight. `NITPICK_Z3_JOBS` sets another number.
 - A program with recursion no longer fails with "unknown tier `d`".
-- A check over its budget is tried in the compiler's own second form. "Unknown" is remembered too, and the cache has a size limit.
+- A check over its budget is tried in the compiler's own second form. "Unknown" is remembered too, the cache key includes the second form's check-row mapping, SMT-LIB string escapes (`""`) and UTF-8 symbols parse intact in counterexamples, and the cache has a size limit.
 - Every row names its file and opens it there. Unresolved rows stand first, a long table is drawn in parts, and the page asks only for the rows that changed.
 
 ## Trace, Compare and `npkdb`
 
 - **Trace names the error and the line that raised it**, then each `relay` and `?!` the failure went through. For an error raised by `?!`, the call chain alone was only `main`. A machine fault comes with its signal and address; it was "lldb could not run the program".
 - **Leaving a trace ends the program.** Ctrl+C in `npkdb` left it running at full speed. The time limit and closing the page end it too.
-- **Compare looks at whole outputs.** A difference after the first 256 KiB, or in bytes that are not text, was reported as a match. Each run starts in an empty folder at the same path; the second one used to find the files the first had written. The pane shows the first line in which two outputs differ.
+- **Compare looks at whole outputs.** A difference after the first 256 KiB, or in bytes that are not text, was reported as a match. Each run starts in an empty folder at the same path; the second one used to find the files the first had written. The pane shows the first line and differing columns where two outputs part, even far along a long line.
+- **Trace and Compare process cleanup and paths.** Both drain child stdout/stderr before reaping the child PID so grandchildren holding pipes cannot cause PID-reuse hazards on timeout. Trace normalises `..` paths in compiler error sites, and `npkdb --format-value` rejects underscore-only hex inputs with exit status 2.
 - Both take their arguments as a shell would, with quotes to keep blanks.
 - `npkdb --format-value` reads a value in the width of its type, shows `ERR`, and knows the float, `tbb` and `bool` types.
 
@@ -75,12 +78,12 @@ Who did the work:
 
 - **`npkfmt` takes files and folders**, works on several files at once, and lists the ones that need formatting with `--check`. A file that cannot be read no longer stops the others.
 - **A selection can be formatted** in Anvil, VS Code and Neovim, and only the spaces that change are sent, so the cursor, marks and breakpoints stay with their code.
-- **More of what people write is left alone**: brackets opened together on one line indent once, literals keep their fields where they were put, and files with CR LF line ends keep them. A changed or lost comment refuses the file, as a changed token already did.
+- **More of what people write is left alone**: brackets opened together on one line indent once, literals keep their fields where they were put, statement blocks with code on the opening `{` line stay idempotent, files with CR LF line ends keep them, and `npkfmt` verifies actual write permission before replacing a file. A changed or lost comment refuses the file, as a changed token already did.
 
 ## Reference
 
-- **The search finds what is asked for.** What teaches or specifies the language comes before the record of decisions. Operators such as `?!` can be searched for, which found nothing before, and so can error codes in their short form, `REACH-002`.
-- **The Docs pane shows formatted text**, with tables, lists and code, and a link to another document opens it there. It showed the Markdown source.
+- **The search finds what is asked for.** What teaches or specifies the language comes before the record of decisions. Operators such as `?!`, `$$m`, `$$i`, and `|` (without matching Markdown table column separators) can be searched for, which found nothing or noisy hits before, and so can error codes in their short form, `REACH-002`. Excerpts close any open fenced code blocks.
+- **The Docs pane shows formatted text**, with tables, lists and code, and a link to another document opens it there. It showed the Markdown source. Markdown rendering guards entity lookup against `Object.prototype` keys, preserves `<ol start="0">`, avoids nested links on linked images, blocks whitespace/control-prefixed URL schemes, and allows top-level `file.ext:line` references.
 - The bundled reference follows the documentation and the compiler of December 2026: 1,573 sections instead of 1,463.
 
 ## Chat and agents
@@ -89,7 +92,7 @@ Who did the work:
 - **`nitpick-mcp-stdio` survives a restart of `nitpickd`.** It reads the new session and goes on. A compile, a proof or a question to the person runs beside the client's other requests, and a cancelled request stops its work.
 - `initialize` settles on a version instead of failing for one it does not know, and 2025-06-18 is spoken too.
 - Agents can read the last trace with `ide.pane.get_snapshot` and the pane `trap`.
-- **A streamed answer keeps its place in the thread.** Each new part used to move it below everything written meanwhile.
+- **A streamed answer keeps its place in the thread** (including across legacy SQLite schema migrations). Each new part used to move it below everything written meanwhile. Waiting for a user reply registers its Tokio waiter before querying SQLite so concurrent replies never lose wakeups.
 - The message box takes several lines, does not send while an input method composes, and keeps what you typed when you switch threads. A new thread stays in the list as long as it has an unsent message.
 - A proposed diff without carriage returns fits a file with CR LF line ends.
 - An unchanged chat is not sent again. A page that only looked at 100 messages of 45 KB received about 1 MB each second.
@@ -103,7 +106,7 @@ Who did the work:
 
 ## VS Code and Neovim
 
-- **Live compiler diagnostics while typing.** `nitpickd --lsp` now respects `toolchain.shadow_debounce_ms` (default 350 ms; `0` for open and save only), compiling unsaved edits after a pause and skipping live runs for files that take over 10 seconds.
+- **Live compiler diagnostics while typing.** `nitpickd --lsp` now respects `toolchain.shadow_debounce_ms` (default 350 ms; `0` for open and save only), compiling unsaved edits after a pause and skipping live runs for files that take over 10 seconds. Closing a document prevents queued debounced or retry runs from compiling or leaking diagnostics for it, and imported files opened and edited mid-compile drop stale disk diagnostics.
 - **The inspection commands show what the server says.** They read fields it never sends, so a program with nine reachable errors had "Reachable errors (0)", and borrows and rules came out empty.
 - **Errors in an imported file no longer outlive the text they are about.** They stayed, on lines that had moved, until the program that imports it was saved. They go now when you edit the file, and when you save it, the open programs that import it and had problems are compiled again.
 - A rename or a quick fix says which version of each text it is for, so an editor does not apply it to a text that you have typed in since.

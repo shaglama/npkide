@@ -203,7 +203,13 @@ impl Z3VerifierService {
     ) -> ProtoResult<Vec<RowUpdate>> {
         let count = numbers.len();
         let mut parts = vec![script.text.as_str()];
-        parts.extend(script.twin.iter().map(|twin| twin.text.as_str()));
+        // The compiler supplies the row mapping separately from both scripts.
+        // It determines which checks a successful second pass can discharge.
+        let mapping;
+        if let Some(twin) = &script.twin {
+            mapping = format!("{numbers:?}:{:?}", twin.rows);
+            parts.extend([twin.text.as_str(), &mapping]);
+        }
         let key = format!(
             "batch:{}",
             self.cache_key(&parts, effort.tier, effort.rlimit)
@@ -816,6 +822,10 @@ echo sat; echo '((define-fun x () Int 7))'; exit 1;; esac; echo sat"
                 ProofState::Discharged
             ]
         );
+        // Same solver inputs, but the second form now covers checks 1 and 2.
+        let settled = service.settle(&text, &[4, 9, 12], QUICK).await?;
+        assert_eq!(settled[0].state, ProofState::Discharged);
+        assert_eq!(settled[2].state, ProofState::Budget);
         Ok(())
     }
 

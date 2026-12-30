@@ -24,7 +24,7 @@ mod stage;
 pub use process::ProcessTree;
 pub use sidecars::{parse_obligations_dir, parse_reach_file};
 use stage::Stage;
-pub use stage::{names_from, program_files, SourceFile};
+pub use stage::{names_from, normalise, program_files, SourceFile};
 
 /// How long one compiler run may take: `NITPICK_NPKC_TIMEOUT_SECS`, else two minutes.
 fn compiler_deadline() -> Duration {
@@ -659,17 +659,20 @@ mod tests {
         };
         fs::write(ws.join(".nitpick/lib/dep.npk"), one("dep"))?;
         fs::write(ws.join("target/made.npk"), one("made"))?;
+        fs::write(ws.join("src/plain"), one("plain"))?;
         fs::write(root.path().join("shared/outside.npk"), one("outside"))?;
         fs::write(
             ws.join("src/main.npk"),
             r#"mod:main;
 use "../.nitpick/lib/dep.npk".*;
 use "../target/made.npk".*;
+use "./plain".*;
 use "../../shared/outside.npk".*;
 
 func:main = int32(cstring[]:_~argv) {
     discard(raw dep());
     discard(raw made());
+    discard(raw plain());
     exit raw outside();
 };
 

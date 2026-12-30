@@ -169,12 +169,14 @@ pub(crate) enum Head {
 pub(crate) enum As {
     Value,
     Type,
+    Struct,
 }
 
 impl As {
     pub(crate) fn of(role: &Role) -> Self {
         match role {
             Role::Type => Self::Type,
+            Role::Struct => Self::Struct,
             _ => Self::Value,
         }
     }
@@ -186,6 +188,16 @@ impl As {
             // function around it calls by the same name.
             (Self::Type, DeclKind::Local) => false,
             (Self::Type, DeclKind::Parameter) => {
+                let owner = file.scopes[decl.scope].owner;
+                owner.is_some_and(|o| file.decls[o].kind == DeclKind::Macro)
+            }
+            // A struct literal `Point{ ... }` ignores locals, ordinary
+            // parameters, type parameters and associated types, while still
+            // seeing macro parameters in enclosing macro scopes.
+            (Self::Struct, DeclKind::Local | DeclKind::TypeParameter | DeclKind::AssocType) => {
+                false
+            }
+            (Self::Struct, DeclKind::Parameter) => {
                 let owner = file.scopes[decl.scope].owner;
                 owner.is_some_and(|o| file.decls[o].kind == DeclKind::Macro)
             }
@@ -1069,7 +1081,8 @@ impl<'f> Project<'f> {
                     let at = file.token_start(end);
                     let used = file.use_of_token(end);
                     let scope = used.map_or(scope, |used| file.looked_up_from(used));
-                    let found = self.lookup(path, file, scope, at, text, As::Value)?;
+                    let wanted = used.map_or(As::Value, |used| As::of(&used.role));
+                    let found = self.lookup(path, file, scope, at, text, wanted)?;
                     self.place_of(&found, Rc::default())
                 }
                 SyntaxKind::Keyword if text == "Self" => {
@@ -1773,13 +1786,78 @@ impl<'f> Project<'f> {
     /// The type or the trait that a member belongs to.
     pub(crate) fn holder(&self, member: &Target) -> Option<Head> {
         let parent = self.with_decl(member, |_, d| d.parent)??;
-        let holder = Target::new(&member.path, parent);
-        match self.kind(&holder)? {
-            DeclKind::Impl => self.with_decl(&holder, |file, decl| {
-                self.head(&typed_in(&holder, file, decl.ty.as_ref()?))
+        self.holder_of(&Target::new(&member.path, parent))
+    }
+
+    /// Resolves a member scope's owning declaration (`impl`, `struct`, `trait`,
+    /// `enum`) to its `Head`.
+    pub(crate) fn holder_of(&self, holder: &Target) -> Option<Head> {
+        match self.kind(holder)? {
+            DeclKind::Impl => self.with_decl(holder, |file, decl| {
+                self.head(&typed_in(holder, file, decl.ty.as_ref()?))
             })?,
-            _ => Some(Head::Declared(holder, Rc::default())),
+            _ => Some(Head::Declared(holder.clone(), Rc::default())),
         }
+    }
+
+    /// Whether `path` declares an `impl` that applies to `of`.
+    pub(crate) fn has_impl_for(&self, path: &Path, of: &Head) -> bool {
+        let here = self.impls(path);
+        !here.every.is_empty()
+            || match of {
+                Head::Declared(target, _) => here.declared.contains_key(target),
+                Head::BuiltIn(word, _) => here.built_in.contains_key(word),
+            }
+    }
+
+    /// Types implementing `trait_target` and subtraits extending it across
+    /// `files`.
+    pub(crate) fn trait_implementors(&self, files: &[PathBuf], trait_target: &Target) -> Vec<Head> {
+        let mut heads = Vec::new();
+        let mut seen_declared = BTreeSet::new();
+        let mut seen_builtin = BTreeSet::new();
+        let mut seen_traits = BTreeSet::from([trait_target.clone()]);
+        let mut open = vec![trait_target.clone()];
+        let mut push_head = |head: Head| {
+            let fresh = match &head {
+                Head::Declared(target, _) => seen_declared.insert(target.clone()),
+                Head::BuiltIn(word, _) => seen_builtin.insert(word.clone()),
+            };
+            if fresh {
+                heads.push(head);
+            }
+        };
+        while let Some(tr) = open.pop() {
+            for path in self.importers(files, &tr.path) {
+                let Some(file) = self.file(&path) else {
+                    continue;
+                };
+                for (i, decl) in file.decls.iter().enumerate() {
+                    let here = Target::new(&path, i);
+                    if decl.kind == DeclKind::Impl && self.trait_of(&here).as_ref() == Some(&tr) {
+                        if let Some(head) = self.holder_of(&here) {
+                            push_head(head);
+                        }
+                    } else if matches!(
+                        decl.kind,
+                        DeclKind::Trait | DeclKind::Struct | DeclKind::Enum
+                    ) && decl.traits.iter().any(|ty| {
+                        let typed = if decl.kind == DeclKind::Trait {
+                            typed_outside(&here, &file, ty)
+                        } else {
+                            typed_in(&here, &file, ty)
+                        };
+                        self.declared(&typed).as_ref() == Some(&tr)
+                    }) {
+                        push_head(Head::Declared(here.clone(), Rc::default()));
+                        if decl.kind == DeclKind::Trait && seen_traits.insert(here.clone()) {
+                            open.push(here);
+                        }
+                    }
+                }
+            }
+        }
+        heads
     }
 }
 

@@ -169,6 +169,23 @@ describe("Optimization comparison", () => {
     expect(differing(MOCK_DUAL_OPT_DIFF.legO0.stdout)).toContain("The outputs differ after them");
   });
 
+  it("keeps the first difference visible even far along a line", () => {
+    const prefix = "a".repeat(601);
+    const shown = renderToStaticMarkup(
+      <DiffOptLocksPane
+        diffOpt={{
+          ...MOCK_DUAL_OPT_DIFF,
+          identicalBehavior: false,
+          differsIn: ["stdout"],
+          legO0: { ...MOCK_DUAL_OPT_DIFF.legO0, stdout: prefix + "red" },
+          legO2: { ...MOCK_DUAL_OPT_DIFF.legO2, stdout: prefix + "blue" },
+        }}
+      />,
+    );
+    expect(shown).toMatch(/-O0 …a+red</);
+    expect(shown).toMatch(/-O2 …a+blue</);
+  });
+
   it("splits program arguments as a shell does", () => {
     expect(programArgs("")).toEqual([]);
     expect(programArgs("  one\ttwo ")).toEqual(["one", "two"]);

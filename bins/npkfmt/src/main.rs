@@ -131,10 +131,12 @@ fn write_in_place(path: &Path, content: &str) -> io::Result<()> {
         return Err(io::Error::other("not a file"));
     };
     let permissions = fs::metadata(&target)?.permissions();
-    // A rename needs no permission on the file itself.
+    // A rename needs no permission on the file itself; verify actual write
+    // access as well as the readonly bits.
     if permissions.readonly() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
+    let _ = fs::OpenOptions::new().write(true).open(&target)?;
     for attempt in 0..100u32 {
         let temp = dir.join(format!(
             ".{}.npkfmt-{}-{attempt}",

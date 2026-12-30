@@ -1456,7 +1456,7 @@ export function App() {
           )
             return false;
           return runGitAction(
-            () => gitCommit(msg, outside.length > 0),
+            () => gitCommit(msg, outside),
             (res) => {
               setStatus(res.oid ? `Committed ${res.oid}` : res.summary);
               if (gitDiffTarget) {

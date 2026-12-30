@@ -48,6 +48,7 @@ npm test
 npm run verify:contracts
 python3 tests/e2e/run_e2e.py
 python3 tests/e2e/stdio.py
+npm run test:browser
 python3 -B -m unittest discover -s tests/packaging
 ```
 

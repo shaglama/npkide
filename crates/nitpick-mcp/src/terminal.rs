@@ -249,31 +249,43 @@ impl TerminalSession {
     /// not mind that after a moment. A job that was sent to the background with
     /// `nohup` goes on.
     fn kill(session: &Arc<Self>) {
+        session.detach();
         #[cfg(unix)]
         {
-            use rustix::process::{kill_process_group, Signal};
-            let groups = session.groups();
-            for group in &groups {
+            use rustix::process::{kill_process_group, test_kill_process_group, Signal};
+            let mut live = session.groups();
+            for group in &live {
                 let _ = kill_process_group(*group, Signal::HUP);
             }
-            session.terminate();
-            if groups.is_empty() {
+            if live.is_empty() {
+                session.force_kill();
                 return;
             }
+            let session = Arc::clone(session);
             let _ = std::thread::Builder::new()
                 .name("pty-end".to_owned())
                 .spawn(move || {
-                    std::thread::sleep(HANGUP_GRACE);
-                    for group in &groups {
+                    let since = Instant::now();
+                    while !live.is_empty() && since.elapsed() < HANGUP_GRACE {
+                        std::thread::sleep(Duration::from_millis(10));
+                        live.retain(|group| test_kill_process_group(*group).is_ok());
+                    }
+                    for group in &live {
                         let _ = kill_process_group(*group, Signal::KILL);
                     }
+                    session.force_kill();
                 });
         }
         #[cfg(not(unix))]
-        session.terminate();
+        session.force_kill();
     }
 
     fn terminate(&self) {
+        self.detach();
+        self.force_kill();
+    }
+
+    fn detach(&self) {
         // Close stdin writer channel so the writer thread exits cleanly.
         if let Ok(mut tx) = self.input_tx.lock() {
             *tx = None;
@@ -281,14 +293,19 @@ impl TerminalSession {
         if let Ok(mut slot) = self.ticket.lock() {
             *slot = None;
         }
-        if let Ok(mut killer) = self.killer.lock() {
-            if let Some(mut k) = killer.take() {
-                let _ = k.kill();
-            }
-        }
         // Wake any connected WebSocket so it closes promptly.
         let seq = self.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.output_tx.send(TerminalEvent::Superseded(seq));
+    }
+
+    fn force_kill(&self) {
+        if let Ok(mut killer) = self.killer.lock() {
+            if let Some(mut k) = killer.take() {
+                if !self.ended.load(Ordering::SeqCst) {
+                    let _ = k.kill();
+                }
+            }
+        }
     }
 }
 
@@ -334,29 +351,31 @@ impl TerminalManager {
                 drained
             })
             .unwrap_or_default();
+        for session in &all {
+            session.detach();
+        }
         #[cfg(unix)]
         {
-            use rustix::process::{kill_process_group, Signal};
-            let groups: Vec<_> = all.iter().flat_map(|s| s.groups()).collect();
-            for group in &groups {
+            use rustix::process::{kill_process_group, test_kill_process_group, Signal};
+            let mut live: Vec<_> = all.iter().flat_map(|s| s.groups()).collect();
+            live.sort_unstable_by_key(|p| p.as_raw_nonzero());
+            live.dedup();
+            for group in &live {
                 let _ = kill_process_group(*group, Signal::HUP);
             }
-            // A group is gone when there is nobody in it to send a signal to.
-            let left = || {
-                groups
-                    .iter()
-                    .any(|group| rustix::process::test_kill_process_group(*group).is_ok())
-            };
+            // A group is gone when there is nobody in it to send a signal to;
+            // drop it promptly so a reaped PGID is never SIGKILLed later.
             let since = Instant::now();
-            while left() && since.elapsed() < HANGUP_GRACE {
+            while !live.is_empty() && since.elapsed() < HANGUP_GRACE {
                 std::thread::sleep(Duration::from_millis(10));
+                live.retain(|group| test_kill_process_group(*group).is_ok());
             }
-            for group in &groups {
+            for group in &live {
                 let _ = kill_process_group(*group, Signal::KILL);
             }
         }
         for session in all {
-            session.terminate();
+            session.force_kill();
         }
     }
 
@@ -1003,6 +1022,28 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_gives_shell_sighup_grace_period() -> Tested {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let mgr = TerminalManager::new(root.clone());
+        let session = started(&mgr)?;
+        // Replace the shell itself with one that handles HUP after a short pause.
+        let cmd = "exec sh -c 'trap \"sleep 0.1; echo done > hup_ok; exit 0\" HUP; echo rea\"\"dy; sleep 60 & wait'";
+        run(&session, cmd, "ready").await?;
+        assert!(mgr.delete(&session.id));
+        let since = Instant::now();
+        while !root.join("hup_ok").exists() && since.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            root.join("hup_ok").exists(),
+            "shell was SIGKILLed before its SIGHUP handler could finish"
+        );
         Ok(())
     }
 }

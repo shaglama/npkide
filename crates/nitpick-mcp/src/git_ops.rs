@@ -788,7 +788,7 @@ pub(crate) async fn api_git_diff(
 
     let (orig_bytes, mod_bytes, orig_label, mod_label) = if q.staged {
         let head_spec = format!("HEAD:{repo_rel}");
-        let idx_spec = format!(":{repo_rel}");
+        let idx_spec = format!(":0:{repo_rel}");
         let (head_res, idx_res) = tokio::join!(
             git_show_blob(&repo.repo_root, &head_spec),
             git_show_blob(&repo.repo_root, &idx_spec),
@@ -814,7 +814,7 @@ pub(crate) async fn api_git_diff(
         };
         (orig, modi, "HEAD", "Index (staged)")
     } else {
-        let idx_spec = format!(":{repo_rel}");
+        let idx_spec = format!(":0:{repo_rel}");
         let idx = match git_show_blob(&repo.repo_root, &idx_spec).await {
             Ok(v) => v,
             Err(e) => return exec_err_response(e),
@@ -1098,6 +1098,9 @@ pub(crate) struct CommitReq {
     /// The person knows that staged files outside the folder go along.
     #[serde(default)]
     with_outside: bool,
+    /// The exact list of staged files outside the folder the user confirmed.
+    #[serde(default)]
+    confirmed_outside: Option<Vec<String>>,
 }
 
 pub(crate) async fn api_git_commit(
@@ -1112,17 +1115,23 @@ pub(crate) async fn api_git_commit(
     if message.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "Commit message cannot be empty");
     }
-    if !req.with_outside {
+    if req.confirmed_outside.is_some() || !req.with_outside {
         match staged_outside(&repo).await {
             Ok(outside) if outside.is_empty() => {}
             Ok(outside) => {
-                return fail(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "Files outside this folder are staged too: {}",
-                        outside.join(", ")
-                    ),
-                );
+                let confirmed = req.confirmed_outside.as_deref().unwrap_or(&[]);
+                let unconfirmed: Vec<&String> =
+                    outside.iter().filter(|p| !confirmed.contains(p)).collect();
+                if !unconfirmed.is_empty() {
+                    let names: Vec<&str> = unconfirmed.iter().map(|s| s.as_str()).collect();
+                    return fail(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Files outside this folder are staged too: {}",
+                            names.join(", ")
+                        ),
+                    );
+                }
             }
             Err(e) => return exec_err_response(e),
         }

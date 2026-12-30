@@ -9,6 +9,8 @@ pub mod line_index;
 pub mod parser;
 pub mod syntax_kind;
 
+use std::path::{Path, PathBuf};
+
 use nitpick_proto::domain::{
     ByteSpan, CodeFix, LineColRange, LosslessCstHandle, SemanticTokenRow, SyntaxToken, TextEditHunk,
 };
@@ -25,6 +27,49 @@ pub use crate::lexer::{
 pub use crate::line_index::LineIndex;
 pub use crate::parser::parse_to_green_node;
 pub use crate::syntax_kind::{NitpickLanguage, SyntaxKind, SyntaxNode, SyntaxTokenNode};
+
+/// File paths a source file can load, relative to its own directory unless
+/// written absolutely. A sibling module has two possible locations. Keep
+/// compiler staging, rename and imported-file diagnostics in agreement.
+pub fn file_imports(source: &str) -> Vec<PathBuf> {
+    let (tokens, _) = lex(source);
+    let code: Vec<_> = tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+    let mut found = Vec::new();
+    // A file's first item is its own name (`mod:main;`), which loads nothing.
+    let mut in_first_item = true;
+    for (i, token) in code.iter().enumerate() {
+        let is = |at: usize, kind: SyntaxKind| code.get(at).is_some_and(|t| t.kind == kind);
+        if token.kind == SyntaxKind::Keyword && token.text == "use" {
+            // `use std.math.*;` names no file.
+            if let Some(path) = code
+                .get(i + 1)
+                .filter(|t| t.kind == SyntaxKind::StringLit)
+                .and_then(|t| string_value(t.text))
+            {
+                let absolute = Path::new(&path).is_absolute();
+                if absolute || path.starts_with("./") || path.starts_with("../") {
+                    found.push(PathBuf::from(path));
+                }
+            }
+        }
+        if token.kind == SyntaxKind::Keyword && token.text == "mod" && is(i + 1, SyntaxKind::Colon)
+        {
+            // A module without members is the file of that name.
+            let empty = is(i + 3, SyntaxKind::Semi)
+                || (is(i + 3, SyntaxKind::Eq)
+                    && is(i + 4, SyntaxKind::LBrace)
+                    && is(i + 5, SyntaxKind::RBrace));
+            if let Some(name) = code.get(i + 2).filter(|_| empty && !in_first_item) {
+                found.push(PathBuf::from(format!("{}.npk", name.text)));
+                found.push(Path::new(name.text).join("mod.npk"));
+            }
+        }
+        if matches!(token.kind, SyntaxKind::Semi | SyntaxKind::LBrace) {
+            in_first_item = false;
+        }
+    }
+    found
+}
 
 /// The name a function declaration binds: `main` for `pub func:main = int32() {`.
 /// Reads tokens, so `func:main2` and a `func:main` inside a comment do not match.

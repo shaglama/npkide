@@ -47,6 +47,7 @@ export function TerminalPane({
   // in it (where the cursor is, what terminal this is) once more. The program
   // that asked is gone, and the shell would take the answer for typed text.
   const replayingRef = useRef(false);
+  const replayIdRef = useRef(0);
   const themeRef = useRef(theme);
   themeRef.current = theme;
 
@@ -86,10 +87,14 @@ export function TerminalPane({
   const connectWithTicket = useCallback(
     (ticketInfo: TerminalTicket) => {
       const seq = ++connectingRef.current;
+      ++replayIdRef.current;
       closeSocket();
       const term = termRef.current;
       if (term) {
-        term.reset();
+        term.write("", () => {
+          if (seq !== connectingRef.current) return;
+          term.reset();
+        });
       }
       setActiveId(ticketInfo.sessionId);
       setErrorMsg(null);
@@ -117,14 +122,26 @@ export function TerminalPane({
         if (seq !== connectingRef.current) return;
         if (event.data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(event.data);
+          const currentTerm = termRef.current;
+          if (!currentTerm) return;
           if (!replayNext) {
-            termRef.current?.write(bytes);
+            currentTerm.write(bytes);
             return;
           }
           replayNext = false;
-          replayingRef.current = true;
-          termRef.current?.write(bytes, () => {
-            if (seq === connectingRef.current) replayingRef.current = false;
+          const id = ++replayIdRef.current;
+          // Serialize reset and replay suppression inside xterm's async
+          // write queue so prior buffered chunks flush before the reset,
+          // and overlapping replays cannot clear suppression early.
+          currentTerm.write("", () => {
+            if (seq !== connectingRef.current) return;
+            currentTerm.reset();
+            replayingRef.current = true;
+          });
+          currentTerm.write(bytes, () => {
+            if (seq === connectingRef.current && id === replayIdRef.current) {
+              replayingRef.current = false;
+            }
           });
           return;
         }
@@ -132,7 +149,6 @@ export function TerminalPane({
           const ctrl = parseTerminalControl(event.data);
           if (ctrl?.type === "replay") {
             replayNext = true;
-            termRef.current?.reset();
           } else if (ctrl?.type === "exit") {
             exited = true;
             setConnState("exited");
@@ -200,7 +216,7 @@ export function TerminalPane({
       try {
         const ticket = await attachTerminalSession(sessionId);
         if ("error" in ticket) {
-          setConnState("error");
+          if (!wsRef.current) setConnState("error");
           setErrorMsg(ticket.error);
           // nitpickd may have been started again, without the shells of before.
           const running = await listTerminalSessions();

@@ -155,7 +155,9 @@ async fn run_program(
     let mut tree = ProcessTree::new(child.id());
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let ended = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        tokio::join!(child.wait(), capture(stdout), capture(stderr))
+        let (stdout, stderr) = tokio::join!(capture(stdout), capture(stderr));
+        let status = child.wait().await;
+        (status, stdout, stderr)
     })
     .await;
     let Ok((status, stdout, stderr)) = ended else {

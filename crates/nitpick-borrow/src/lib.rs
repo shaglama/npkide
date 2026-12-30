@@ -381,6 +381,16 @@ fn extract_params(
     } else {
         &nt[..]
     };
+    extract_params_from_tokens(inner, base, file_lines, bindings_map, nodrop_bindings);
+}
+
+fn extract_params_from_tokens(
+    inner: &[LexToken<'_>],
+    base: usize,
+    file_lines: &LineIndex<'_>,
+    bindings_map: &mut BTreeMap<String, BindingLifecycle>,
+    nodrop_bindings: &mut BTreeSet<String>,
+) {
     let mut seg_start = 0usize;
     let mut depth = 0usize;
     for i in 0..=inner.len() {
@@ -634,9 +644,11 @@ impl BorrowModelPort for BorrowAnalyzer {
         let file_lines = LineIndex::new(&self.source_text);
 
         if let Some(fn_node) = self.find_function_node(fn_name) {
+            let mut had_param_list = false;
             for child in fn_node.children() {
                 if child.kind() == SyntaxKind::ParamList {
                     extract_params(&child, &file_lines, &mut bindings_map, &mut nodrop_bindings);
+                    had_param_list = true;
                     break;
                 }
             }
@@ -654,6 +666,39 @@ impl BorrowModelPort for BorrowAnalyzer {
 
             // Start scanning at the function body's opening `{`.
             let body_start_idx = nt_all.iter().position(|t| t.kind == SyntaxKind::LBrace);
+            // Functions inside `impl`, `trait`, or inline `mod` blocks are
+            // parsed as flat `Stmt` nodes without a `ParamList` child.
+            if !had_param_list {
+                let sig = &nt_all[..body_start_idx.unwrap_or(nt_all.len())];
+                let after_eq = sig
+                    .iter()
+                    .position(|t| t.kind == SyntaxKind::Eq)
+                    .map_or(0, |eq| eq + 1);
+                if let Some(lp_rel) = sig[after_eq..]
+                    .iter()
+                    .position(|t| t.kind == SyntaxKind::LParen)
+                {
+                    let lp = after_eq + lp_rel;
+                    let mut depth = 0usize;
+                    if let Some(rp_rel) = sig[lp..].iter().position(|t| {
+                        match t.kind {
+                            SyntaxKind::LParen => depth += 1,
+                            SyntaxKind::RParen => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        depth == 0
+                    }) {
+                        let rp = lp + rp_rel;
+                        extract_params_from_tokens(
+                            &sig[lp + 1..rp],
+                            fn_base,
+                            &file_lines,
+                            &mut bindings_map,
+                            &mut nodrop_bindings,
+                        );
+                    }
+                }
+            }
             let body_tokens = body_start_idx.map_or(&[][..], |idx| &nt_all[idx..]);
             let stmts = split_body_statements(body_tokens);
 
@@ -1352,6 +1397,29 @@ mod tests {
                 .any(|d| d.code == "NITPICK-WILDX-003"),
             "expected use-after-free on <-code: {:?}",
             m.wildx_violations
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn impl_trait_and_mod_functions_extract_parameters_and_flag_escapes() -> ProtoResult<()> {
+        let src = "impl:Box = {\n    func:bad = int32->(int32:x) never fails {\n        pass (@x);\n    };\n};\n";
+        let m = BorrowAnalyzer::with_source(src).compute_borrow_swimlanes(
+            &empty_bundle(),
+            "a.npk",
+            "Box.bad",
+        )?;
+        assert!(
+            m.bindings.iter().any(|b| b.name == "x"),
+            "expected parameter x in bindings: {:?}",
+            m.bindings
+        );
+        assert!(
+            m.escape_violations
+                .iter()
+                .any(|d| d.code == "NITPICK-BORROW-001"),
+            "expected BORROW-001 for escaping impl parameter: {:?}",
+            m.escape_violations
         );
         Ok(())
     }

@@ -1097,7 +1097,7 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
             // What a line in parentheses or under a literal's first field opens
             // goes with that line, wherever the author put it. A continued
             // statement may open its body instead, which goes with the statement.
-            line_hangs = closers == 0 && (!in_block || hangs.is_some());
+            line_hangs = closers == 0 && !in_block;
             line_places = (line_hangs || closers > 0).then_some(current_col);
             line_floor = enclosing.len();
             comment_col = comment_above.filter(|_| goes_on.is_some());
@@ -1206,8 +1206,9 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                 (_, Some(col)) if !on_this_line => col,
                 (around, _) => around.map_or(0, |o| o.inner),
             };
+            let block = tok.kind == SyntaxKind::LBrace && !roles[i].hanging_open;
             open.push(OpenBracket {
-                block: tok.kind == SyntaxKind::LBrace && !roles[i].hanging_open,
+                block,
                 outer,
                 inner: if roles[i].chain {
                     outer
@@ -1218,7 +1219,7 @@ fn format_internal(source: &str, cfg: &FormatConfig) -> String {
                 line_indent,
                 line_hangs,
                 anchor: None,
-                awaiting_anchor: true,
+                awaiting_anchor: !block,
             });
         } else if is_closer(tok.kind) {
             open.pop();
@@ -1986,6 +1987,14 @@ func:f = prot(prot:x) never fails { pass x; };
     fn contract_clause_never_splits_a_one_line_block() -> ProtoResult<()> {
         let source = "trait:LongTraitNameForTheWidthLimit = { async func:take = SomeRatherLongReturnTypeName(Self->:self) acquires <= 2i32; };\n";
         assert_eq!(fmt(source)?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn statement_on_block_open_line_stays_idempotent() -> ProtoResult<()> {
+        let source = "func:f = NIL() {\n    defer { x = 1i32;\n        int32:y = 1i32\n        + Point{\n            v: 1i32,\n        };\n    };\n};\n";
+        let once = fmt(source)?;
+        assert_eq!(fmt(&once)?, once);
         Ok(())
     }
 }

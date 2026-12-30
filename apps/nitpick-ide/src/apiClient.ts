@@ -288,12 +288,13 @@ export async function createFolder(
 export async function deletePath(
   relPath: string,
   recursive = false,
+  knownDrafts: Readonly<Record<string, string>> = {},
 ): Promise<DeleteResult | { readonly error: string }> {
   try {
     const res = await apiFetch("/api/workbench/fs/delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ relPath, recursive }),
+      body: JSON.stringify({ relPath, recursive, knownDrafts }),
     });
     if (!res.ok) return { error: await refusal(res, `Could not delete ${relPath}`) };
     return (await res.json()) as DeleteResult;
@@ -1034,13 +1035,13 @@ export const gitDiscard = (relPath: string, untracked: boolean) =>
 /** As long as nitpickd gives Git: hooks can run the project's checks. */
 const LONG_GIT_MS = 310_000;
 
-export const gitCommit = (message: string, withOutside = false) =>
+export const gitCommit = (message: string, confirmedOutside: readonly string[] = []) =>
   postGit<{
     readonly ok: true;
     readonly oid: string | null;
     readonly summary: string;
     readonly status: GitStatus;
-  }>("commit", { message, withOutside }, "Commit failed", LONG_GIT_MS);
+  }>("commit", { message, confirmedOutside }, "Commit failed", LONG_GIT_MS);
 
 export const gitSwitchBranch = (branch: string, create = false) =>
   postGit<{ readonly ok: true; readonly branch: string; readonly status: GitStatus }>(

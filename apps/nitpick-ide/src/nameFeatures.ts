@@ -12,6 +12,7 @@ import {
   renameAt,
   signatureAt,
   type Candidate,
+  type FileEdits,
   type NameKind,
   type OutlineEntry,
   type Place,
@@ -265,22 +266,29 @@ async function renameTo(
   ]);
   if ("refused" in here) return here.refused;
   if ("refused" in answer) return answer.refused;
-  const changes: { doc: Document; edits: monaco.editor.IIdentifiedSingleEditOperation[] }[] = [];
+  const changes: { doc: Document; file: FileEdits; edits: monaco.editor.IIdentifiedSingleEditOperation[] }[] = [];
   for (const file of answer.files) {
-    const doc = file.relPath === at.doc.path ? at.doc : await at.bench.load(file.relPath);
+    const doc = file.relPath === at.texts.relPath ? at.doc : await at.bench.load(file.relPath);
     if (!doc) return `${file.relPath} could not be opened. Nothing was renamed.`;
     changes.push({
       doc,
+      file,
       edits: file.edits.map(textEdit),
     });
   }
   // A text can have changed since the daemon read it: someone typed, and the
   // new text may use the name as well, or another program wrote the file.
-  const stale =
-    overtaken(at.texts, at.bench.texts(at.doc)) ??
-    changes.find(({ doc, edits }) =>
-      edits.some(({ range }) => doc.model.getValueInRange(range) !== here.name),
-    )?.doc.path;
+  const stale = at.bench.documentOf(model) !== at.doc
+    ? at.texts.relPath
+    : overtaken(at.texts, at.bench.texts(at.doc)) ??
+      changes.find(({ doc, file, edits }) => {
+        if (doc.path !== file.relPath || at.bench.documentOf(doc.model) !== doc) return true;
+        // The request supplied the editor text and drafts. For everything
+        // read from disk, an added reference can leave every old range intact.
+        const fromDisk = doc !== at.doc && !Object.hasOwn(at.texts.moduleDrafts, doc.path);
+        if (fromDisk && doc.sha256 !== file.sha256) return true;
+        return edits.some(({ range }) => doc.model.getValueInRange(range) !== here.name);
+      })?.file.relPath;
   if (stale) return `${stale} changed meanwhile. Nothing was renamed; try again.`;
   let places = 0;
   for (const { doc, edits } of changes) {

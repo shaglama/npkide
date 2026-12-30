@@ -99,11 +99,11 @@ Files emitted: `index.txt`, `rows.txt`, and `NNNN.smt2` (`0001.smt2`, `0002.smt2
 
 ## 4. Analysis and verification
 
-**Analyze** and **Verify Z3** are explicit actions. Anvil sends the active `content` and a `moduleDrafts` map of workspace-relative Nitpick paths to text. The active entry wins, then a draft, then a buffer that an MCP client holds, then the file on disk. The daemon validates the paths. The combined JSON body limit for this route is 16 MiB.
+Anvil checks the open `.npk` file automatically on open and after `toolchain.shadow_debounce_ms` while typing (unless set to `0` or the compile takes longer than 10 seconds), and verifies automatically according to `verify.trigger` (`"on_save"` by default, or `"on_type"` / `"manual"`). **Analyze** and **Verify Z3** also trigger either action on demand. Anvil sends the active `content` and a `moduleDrafts` map of workspace-relative Nitpick paths to text. The active entry wins, then a draft, then a buffer that an MCP client holds, then the file on disk. The daemon validates the paths. The combined JSON body limit for this route is 16 MiB.
 
 ### What the compiler reads
 
-The compiler runs on a private copy, which is removed when the run ends. Nothing is written into the project. The copy holds the files the entry reaches through `use "…"` and `mod:name;`, each at its own path below a folder that stands in for `/`, and no others. So an import that leaves the workspace works as it does on the command line, a second folder with the same names cannot interfere, and a large checkout costs nothing. An import written as an absolute path is read in place. Diagnostics come back under the name the editor knows the file by, with columns in UTF-16 units.
+The compiler runs on a private copy, which is removed when the run ends. Nothing is written into the project. The copy holds the files the entry reaches through `use "…"` (including extensionless modules that start with a `mod:` header) and `mod:name;` (including `<name>/mod.npk` directory modules), each at its own path below a folder that stands in for `/`, and no others. So an import that leaves the workspace works as it does on the command line, a second folder with the same names cannot interfere, and a large checkout costs nothing. An import written as an absolute path is read in place. Diagnostics come back under the name the editor knows the file by, with columns in UTF-16 units.
 
 A run ends after `NITPICK_NPKC_TIMEOUT_SECS` (120 by default), and as soon as nobody waits for it: when the request goes away, when the daemon or the language server stops, and when a newer save replaces it. The compiler's own subprocesses end with it. The stdio language server runs at most two compilers at once.
 
@@ -117,7 +117,7 @@ The two limits of a tier hold for each check: `rlimit` counts Z3's steps, and `t
 
 A check that is over its budget is tried in the compiler's second form, where it wrote one (`index.t2.txt`). That form can only show that a check holds. For each open check a second run finds a counterexample, in shares that free solvers take on. `/api/workbench/proof/repro` writes a program that declares its values.
 
-A script that Z3 got through is remembered with all its verdicts, "unknown" included, under the text, the tier, the limit and the solver's own identity. The cache is `z3_cache.sqlite3` in the user's state folder, `$XDG_STATE_HOME/nitpick-ide/`, and keeps the last 50,000 scripts. One that a project ships is never read; 0.0.8 kept it in the project's `.nitpick/state/`.
+A script that Z3 got through is remembered with all its verdicts, "unknown" included, under the text (plus any second-form script and its check-row mapping), the tier, the limit and the solver's own identity. The cache is `z3_cache.sqlite3` in the user's state folder, `$XDG_STATE_HOME/nitpick-ide/`, and keeps the last 50,000 scripts. One that a project ships is never read; 0.0.8 kept it in the project's `.nitpick/state/`.
 
 ### The interface
 

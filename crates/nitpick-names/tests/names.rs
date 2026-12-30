@@ -1757,3 +1757,150 @@ fn broken_and_hostile_files_are_read_to_their_end() {
     }
     assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }
+
+#[test]
+fn struct_literal_resolves_macro_parameter_and_empty_struct_literal() {
+    let macro_src = "mod:main;\n\
+struct:T = { int32:x; };\n\
+macro:make = (T) {\n\
+    func:f = T() never fails {\n\
+        T:p = T{ x: 1i32 };\n\
+        pass p;\n\
+    };\n\
+};\n";
+    let p = program(&[("main.npk", macro_src)]);
+    let main = Path::new("/p/main.npk");
+    let project = Project::new(&p);
+    let reach: Reach = p.paths().iter().collect();
+    let places = project
+        .rename(&reach, main, p.offset("main.npk", "(|T)"), "U")
+        .must("renaming macro parameter T -> U");
+    // Must rename declaration `(T)`, return `T()`, local type `T:p`, and struct literal `T{`.
+    assert_eq!(
+        places.len(),
+        4,
+        "macro param rename missed struct literal: {places:?}"
+    );
+
+    let empty_src = "mod:main;\n\
+struct:Empty = {};\n\
+func:f = Empty(int32:Empty) never fails {\n\
+    pass Empty{};\n\
+};\n";
+    let p2 = program(&[("main.npk", empty_src)]);
+    let project2 = Project::new(&p2);
+    let reach2: Reach = p2.paths().iter().collect();
+    let places2 = project2
+        .rename(&reach2, main, p2.offset("main.npk", "int32:|Empty"), "n")
+        .must("renaming parameter Empty -> n");
+    assert_eq!(
+        places2.len(),
+        1,
+        "parameter rename must not rewrite Empty{{}}: {places2:?}"
+    );
+}
+
+#[test]
+fn rename_checks_importers_of_sibling_mod_npk() {
+    let mod_src = "mod:shapes;\npub func:helper = int32() never fails { pass 1i32; };\n";
+    let other_src =
+        "mod:other;\nuse \"./mod.npk\".{helper};\nfunc:clash = int32() never fails { pass 2i32; };\n";
+    let p = program(&[("shapes/mod.npk", mod_src), ("shapes/other.npk", other_src)]);
+    let project = Project::new(&p);
+    let reach: Reach = p.paths().iter().collect();
+    let mod_path = Path::new("/p/shapes/mod.npk");
+    let res = project.rename(
+        &reach,
+        mod_path,
+        p.offset("shapes/mod.npk", "func:|helper"),
+        "clash",
+    );
+    assert!(
+        res.is_err_and(|err| err.contains("clash")),
+        "must detect clash in sibling importing ./mod.npk"
+    );
+    let res_main = project.rename(
+        &reach,
+        mod_path,
+        p.offset("shapes/mod.npk", "func:|helper"),
+        "main",
+    );
+    assert!(
+        res_main.is_err_and(|err| err.contains("main")),
+        "must refuse renaming imported directory module function to main"
+    );
+}
+
+#[test]
+fn rename_checks_macro_emitted_methods_and_trait_default_rivals() {
+    // Gap 1: macro-emitted method colliding with another impl block on the same type.
+    let m1 = "mod:main;\n\
+struct:Two = { int32:x; };\n\
+macro:shows = () { func:shown = int32(Two:self) never fails { pass self.x; }; };\n\
+impl:Two = { #shows(); };\n\
+impl:Two = { func:other = int32(Two:self) never fails { pass 3i32; }; };\n";
+    let p1 = program(&[("main.npk", m1)]);
+    let reach1: Reach = p1.paths().iter().collect();
+    assert!(
+        Project::new(&p1)
+            .rename(
+                &reach1,
+                Path::new("/p/main.npk"),
+                p1.offset("main.npk", "func:|shown"),
+                "other"
+            )
+            .is_err(),
+        "macro-emitted method must detect rival in second impl block"
+    );
+
+    // Gap 2: ordinary method colliding with macro-emitted method in another file.
+    let a = "mod:a;\npub struct:Two = { int32:x; };\nimpl:Two = { pub func:other = int32(Two:self) never fails { pass 1i32; }; };\n";
+    let b = "mod:b;\nuse \"./a.npk\".{Two};\nmacro:shows = () { pub func:shown = int32(Two:self) never fails { pass self.x; }; };\nimpl:Two = { #shows(); };\n";
+    let main = "mod:main;\nuse \"./a.npk\".*;\nuse \"./b.npk\".*;\n";
+    let p2 = program(&[("a.npk", a), ("b.npk", b), ("main.npk", main)]);
+    let reach2: Reach = p2.paths().iter().collect();
+    assert!(
+        Project::new(&p2)
+            .rename(
+                &reach2,
+                Path::new("/p/a.npk"),
+                p2.offset("a.npk", "func:|other"),
+                "shown"
+            )
+            .is_err(),
+        "ordinary method must detect macro-emitted rival in another file"
+    );
+
+    // Bridge impl file inheriting trait default method, and renaming a trait default directly.
+    let shapes = "mod:shapes;\npub struct:Point = { int32:x; };\nimpl:Point = { pub func:measure = int32(Point:self) never fails { pass self.x; }; };\n";
+    let traits = "mod:traits;\npub trait:Show = { func:clash = int32(Self:self) never fails { pass 0i32; }; };\n";
+    let bridge = "mod:bridge;\nuse \"./shapes.npk\".{Point};\nuse \"./traits.npk\".{Show};\nimpl:Point:Show = {};\n";
+    let p3 = program(&[
+        ("shapes.npk", shapes),
+        ("traits.npk", traits),
+        ("bridge.npk", bridge),
+    ]);
+    let reach3: Reach = p3.paths().iter().collect();
+    assert!(
+        Project::new(&p3)
+            .rename(
+                &reach3,
+                Path::new("/p/shapes.npk"),
+                p3.offset("shapes.npk", "func:|measure"),
+                "clash",
+            )
+            .is_err_and(|err| err.contains("clash")),
+        "method rename must detect trait default rival via bridge impl"
+    );
+    assert!(
+        Project::new(&p3)
+            .rename(
+                &reach3,
+                Path::new("/p/traits.npk"),
+                p3.offset("traits.npk", "func:|clash"),
+                "measure",
+            )
+            .is_err_and(|err| err.contains("measure")),
+        "trait default method rename must detect rival on implementing type"
+    );
+}
