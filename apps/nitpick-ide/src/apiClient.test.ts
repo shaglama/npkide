@@ -13,8 +13,16 @@ import {
   fetchDrafts,
   fetchFileResult,
   fetchFiles,
+  fetchGitDiff,
+  fetchGitStatus,
   fetchOllamaModels,
   formatCode,
+  gitCommit,
+  gitPull,
+  gitPush,
+  gitStage,
+  gitSwitchBranch,
+  gitUnstage,
   keepDraft,
   listTerminalSessions,
   renamePath,
@@ -390,5 +398,76 @@ describe("terminal routes", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
     expect(await deleteTerminalSession("abc123")).toBe(true);
     expect(vi.mocked(fetch).mock.calls[0]?.[1]?.keepalive).toBe(true);
+  });
+});
+
+describe("git routes", () => {
+  it("calls status, diff, stage, unstage, commit, branch switch, pull, and push", async () => {
+    const emptyStatus = {
+      available: true,
+      isRepo: true,
+      repoRoot: "/repo",
+      branch: "main",
+      headOid: "abc1234",
+      detached: false,
+      unborn: false,
+      upstream: "origin/main",
+      ahead: 0,
+      behind: 0,
+      hasRemote: true,
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      conflicts: [],
+      branches: [],
+    };
+    answerWith(200, JSON.stringify(emptyStatus), "application/json");
+    expect(await fetchGitStatus()).toEqual(emptyStatus);
+
+    answerWith(
+      200,
+      JSON.stringify({
+        relPath: "src/a.npk",
+        staged: false,
+        originalLabel: "Index (staged)",
+        modifiedLabel: "Working tree",
+        original: "mod:a;\n",
+        modified: "mod:a;\n// hi\n",
+        binary: false,
+        truncated: false,
+      }),
+      "application/json",
+    );
+    const diff = await fetchGitDiff("src/a.npk", false);
+    expect(diff).toMatchObject({ relPath: "src/a.npk", binary: false });
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe(
+      "/api/workbench/git/diff?relPath=src%2Fa.npk&staged=false",
+    );
+
+    answerWith(200, JSON.stringify({ ok: true, status: emptyStatus }), "application/json");
+    expect(await gitStage({ relPaths: ["src/a.npk"] })).toEqual({ ok: true, status: emptyStatus });
+    expect(await gitUnstage({ all: true })).toEqual({ ok: true, status: emptyStatus });
+
+    answerWith(
+      200,
+      JSON.stringify({ ok: true, oid: "def5678", summary: "ok", status: emptyStatus }),
+      "application/json",
+    );
+    expect(await gitCommit("Fix bug")).toMatchObject({ ok: true, oid: "def5678" });
+
+    answerWith(
+      200,
+      JSON.stringify({ ok: true, branch: "dev", status: emptyStatus }),
+      "application/json",
+    );
+    expect(await gitSwitchBranch("dev", true)).toMatchObject({ ok: true, branch: "dev" });
+
+    answerWith(
+      200,
+      JSON.stringify({ ok: true, output: "Already up to date.", status: emptyStatus }),
+      "application/json",
+    );
+    expect(await gitPull()).toMatchObject({ ok: true, output: "Already up to date." });
+    expect(await gitPush()).toMatchObject({ ok: true });
   });
 });

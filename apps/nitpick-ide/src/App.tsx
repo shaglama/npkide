@@ -47,9 +47,18 @@ import {
   fetchConfig,
   fetchDocSection,
   fetchDoctor,
+  fetchGitDiff,
+  fetchGitStatus,
   fetchOllamaModels,
   fetchProofRepro,
   fetchReveal,
+  gitCommit,
+  gitDiscard,
+  gitPull,
+  gitPush,
+  gitStage,
+  gitSwitchBranch,
+  gitUnstage,
   patchConfig,
   postChat,
   proofProgress,
@@ -59,6 +68,8 @@ import {
   searchDocs,
   type ConfigAnswer,
   type ChatSnapshot,
+  type GitDiffPayload,
+  type GitStatus,
   type RevealRequest,
 } from "./apiClient.js";
 import { Checks, verdict, type Daemon, type Program } from "./checks.js";
@@ -73,6 +84,9 @@ import { Trail, type Spot } from "./trail.js";
 import { changed, useWorkspace, type Document, type Watcher } from "./workspace.js";
 import { editTargetMismatch } from "./editTarget.js";
 import { ActionRuns, IDLE_ACTIONS, withBusy } from "./actionRuns.js";
+import { GitDiffPane } from "./GitDiffPane.js";
+import { branchDisplayName, splitFilePath, totalGitChanges } from "./gitHelpers.js";
+import { GitPane } from "./GitPane.js";
 import { markProven } from "./proofUpdate.js";
 import { TerminalPane } from "./TerminalPane.js";
 
@@ -108,6 +122,8 @@ const components = {
 };
 const titles = {
   explorer: "Files",
+  git: "Git",
+  diff: "Diff",
   problems: "Problems",
   find: "Find",
   terminal: "Terminal",
@@ -144,6 +160,7 @@ function layout(api: Api, preset: string, title: string) {
       position: { referencePanel: ref, direction },
     });
   const explorer = add("explorer", editor, "left");
+  add("git", explorer, "within");
   const first = preset === "formal-audit" ? "z3" : preset === "learner" ? "docs" : "failsafe";
   const side = add(first, editor, "right");
   for (const id of ["failsafe", "borrows", "limits", "z3", "docs", "chat"] as const) {
@@ -312,6 +329,7 @@ export function App() {
   // retire or lock another.
   const [busy, setBusy] = useState(IDLE_ACTIONS);
   const [runs] = useState(() => new ActionRuns());
+  const onSavedRef = useRef<(path: string) => void>(() => {});
   const [watcher] = useState<Watcher>(() => {
     /** What was found out by running a program is of the text it had then. */
     const retire = () => {
@@ -333,7 +351,10 @@ export function App() {
         if (!jumped) retire();
         checks.opened(jumped);
       },
-      saved: (path, sha256) => checks.saved(path, sha256),
+      saved: (path, sha256) => {
+        checks.saved(path, sha256);
+        onSavedRef.current(path);
+      },
       watch: (open) => checks.watch(open),
       back: () => checks.back(),
     };
@@ -397,6 +418,17 @@ export function App() {
   const [models, setModels] = useState<string[] | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const [terminalVisible, setTerminalVisible] = useState(false);
+  const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
+  const [gitBusy, setGitBusy] = useState(false);
+  const [gitError, setGitError] = useState<string | null>(null);
+  const [gitDiffTarget, setGitDiffTarget] = useState<{
+    readonly relPath: string;
+    readonly staged: boolean;
+  } | null>(null);
+  const [gitDiff, setGitDiff] = useState<GitDiffPayload | null>(null);
+  const [gitDiffLoading, setGitDiffLoading] = useState(false);
+  const [gitDiffError, setGitDiffError] = useState<string | null>(null);
+  const gitDiffReq = useRef(0);
   const deciding = useRef(false);
   const path = active?.path ?? "";
   const dirty = !!active && changed(active);
@@ -420,13 +452,53 @@ export function App() {
     }
     if (id === "explorer") {
       const editorPanel = api.getPanel("editor");
+      const gitPanel = api.getPanel("git");
       api
         .addPanel({
           id: "explorer",
           component: "panel",
           title: titles.explorer,
           initialWidth: explorerWidth(),
-          ...(editorPanel ? { position: { referencePanel: editorPanel, direction: "left" } } : {}),
+          ...(gitPanel
+            ? { position: { referencePanel: gitPanel, direction: "within" } }
+            : editorPanel
+              ? { position: { referencePanel: editorPanel, direction: "left" } }
+              : {}),
+        })
+        .api.setActive();
+      return;
+    }
+    if (id === "git") {
+      const explorerPanel = api.getPanel("explorer");
+      const editorPanel = api.getPanel("editor");
+      api
+        .addPanel({
+          id: "git",
+          component: "panel",
+          title: titles.git,
+          ...(explorerPanel
+            ? { position: { referencePanel: explorerPanel, direction: "within" } }
+            : editorPanel
+              ? {
+                  initialWidth: explorerWidth(),
+                  position: { referencePanel: editorPanel, direction: "left" },
+                }
+              : {}),
+        })
+        .api.setActive();
+      return;
+    }
+    if (id === "diff") {
+      const editorPanel = api.getPanel("editor");
+      const diffTitle = gitDiffTarget
+        ? `Diff · ${splitFilePath(gitDiffTarget.relPath).name}`
+        : titles.diff;
+      api
+        .addPanel({
+          id: "diff",
+          component: "panel",
+          title: diffTitle,
+          ...(editorPanel ? { position: { referencePanel: editorPanel, direction: "within" } } : {}),
         })
         .api.setActive();
       return;
@@ -552,13 +624,70 @@ export function App() {
     void refreshChat();
     void syncContext();
   }, [threadId, online, refreshChat, syncContext]);
+  const refreshGit = useCallback(async (reportError = false) => {
+    const data = await fetchGitStatus();
+    if ("error" in data) {
+      if (reportError) setGitError(data.error);
+      return;
+    }
+    setGitStatus(data);
+    if (reportError) setGitError(null);
+  }, []);
+
+  const loadGitDiff = useCallback(
+    async (relPath: string, staged: boolean, activate = true) => {
+      const req = ++gitDiffReq.current;
+      setGitDiffTarget({ relPath, staged });
+      setGitDiffLoading(true);
+      setGitDiffError(null);
+      if (activate) {
+        const panel = dock.current?.getPanel("diff");
+        const diffTitle = `Diff · ${splitFilePath(relPath).name}`;
+        if (panel) {
+          panel.api.setTitle(diffTitle);
+          panel.api.setActive();
+        } else {
+          const editorPanel = dock.current?.getPanel("editor");
+          dock.current
+            ?.addPanel({
+              id: "diff",
+              component: "panel",
+              title: diffTitle,
+              ...(editorPanel
+                ? { position: { referencePanel: editorPanel, direction: "within" } }
+                : {}),
+            })
+            .api.setActive();
+        }
+      }
+      const res = await fetchGitDiff(relPath, staged);
+      if (req !== gitDiffReq.current) return;
+      setGitDiffLoading(false);
+      if ("error" in res) {
+        setGitDiffError(res.error);
+        setStatus(res.error);
+        return;
+      }
+      setGitDiff(res);
+    },
+    [],
+  );
+
+  onSavedRef.current = (savedPath: string) => {
+    void refreshGit();
+    if (gitDiffTarget && !gitDiffTarget.staged && gitDiffTarget.relPath === savedPath) {
+      void loadGitDiff(savedPath, false, false);
+    }
+  };
+
   useEffect(() => {
     if (!online) return;
     void fetchDoctor().then((data) => setDoctor(data ?? undefined));
     void fetchConfig().then(setSettings);
     void search("failsafe");
     void fetchOllamaModels().then(setModels);
-  }, [online, search]);
+    void refreshGit();
+  }, [online, refreshGit, search]);
   // This goes on while the daemon is away, or its return would go unnoticed.
   useEffect(() => {
     let polling = false;
@@ -566,14 +695,15 @@ export function App() {
       if (document.hidden || polling) return;
       polling = true;
       try {
-        if (await refreshFiles()) await Promise.allSettled([refreshChat(), syncContext()]);
+        if (await refreshFiles())
+          await Promise.allSettled([refreshChat(), syncContext(), refreshGit()]);
       } finally {
         polling = false;
       }
     };
     const timer = window.setInterval(() => void poll(), 4000);
     return () => window.clearInterval(timer);
-  }, [refreshChat, syncContext, refreshFiles]);
+  }, [refreshChat, refreshGit, syncContext, refreshFiles]);
   // An answer that is being written is followed more closely while in sight.
   useEffect(() => {
     if (!online) return;
@@ -1064,6 +1194,71 @@ export function App() {
     return counts as Readonly<Record<string, FileDiagnosticCount>>;
   }, [analysis?.diagnostics, known.path]);
 
+  async function runGitAction<T extends { readonly status: GitStatus }>(
+    work: () => Promise<T | { readonly error: string }>,
+    after: (res: T) => void | Promise<void>,
+  ): Promise<boolean> {
+    if (gitBusy) return false;
+    setGitBusy(true);
+    setGitError(null);
+    try {
+      const res = await work();
+      if ("error" in res) {
+        setGitError(res.error);
+        setStatus(res.error);
+        return false;
+      }
+      setGitStatus(res.status);
+      await after(res);
+      return true;
+    } finally {
+      setGitBusy(false);
+    }
+  }
+
+  async function stageFile(relPath: string, fromDiff = false) {
+    await runGitAction(
+      () => gitStage({ relPaths: [relPath] }),
+      () => {
+        setStatus(`Staged ${relPath}`);
+        if (gitDiffTarget?.relPath === relPath) {
+          void loadGitDiff(relPath, fromDiff ? true : gitDiffTarget.staged, false);
+        }
+      },
+    );
+  }
+
+  async function unstageFile(relPath: string, fromDiff = false) {
+    await runGitAction(
+      () => gitUnstage({ relPaths: [relPath] }),
+      () => {
+        setStatus(`Unstaged ${relPath}`);
+        if (gitDiffTarget?.relPath === relPath) {
+          void loadGitDiff(relPath, fromDiff ? false : gitDiffTarget.staged, false);
+        }
+      },
+    );
+  }
+
+  async function discardGitFile(relPath: string, untracked: boolean) {
+    const prompt = untracked
+      ? `Delete untracked file ${relPath}? This cannot be undone.`
+      : `Discard all unstaged changes to ${relPath}? This cannot be undone.`;
+    if (!window.confirm(prompt)) return;
+    await runGitAction(
+      () => gitDiscard(relPath, untracked),
+      async () => {
+        await refreshFiles();
+        setStatus(untracked ? `Deleted ${relPath}` : `Discarded changes to ${relPath}`);
+        if (gitDiffTarget?.relPath === relPath) {
+          void loadGitDiff(relPath, gitDiffTarget.staged, false);
+        }
+      },
+    );
+  }
+
+  const gitChanges = totalGitChanges(gitStatus);
+
   const prompt = (
     <Empty>
       {!isNpk ? (
@@ -1102,6 +1297,106 @@ export function App() {
         onRename={(relPath, entryKind) => setDialog({ kind: "rename", path: relPath, entryKind })}
         onDelete={confirmDelete}
         onMove={moveFromTree}
+      />
+    ),
+    git: (
+      <GitPane
+        online={online}
+        status={gitStatus}
+        busy={gitBusy}
+        error={gitError}
+        unsavedDraftCount={drafts.length}
+        selectedDiff={gitDiffTarget}
+        onRefresh={() => void refreshGit(true)}
+        onSelectDiff={(relPath, staged) => void loadGitDiff(relPath, staged, true)}
+        onOpenFile={(relPath) => {
+          show("editor");
+          void open(relPath);
+        }}
+        onStage={(relPath) => void stageFile(relPath)}
+        onStageAll={() =>
+          void runGitAction(
+            () => gitStage({ all: true }),
+            () => {
+              setStatus("Staged all changes");
+              if (gitDiffTarget) void loadGitDiff(gitDiffTarget.relPath, true, false);
+            },
+          )
+        }
+        onUnstage={(relPath) => void unstageFile(relPath)}
+        onUnstageAll={() =>
+          void runGitAction(
+            () => gitUnstage({ all: true }),
+            () => {
+              setStatus("Unstaged all changes");
+              if (gitDiffTarget) void loadGitDiff(gitDiffTarget.relPath, false, false);
+            },
+          )
+        }
+        onDiscard={(relPath, untracked) => void discardGitFile(relPath, untracked)}
+        onCommit={(msg) =>
+          runGitAction(
+            () => gitCommit(msg),
+            (res) => {
+              setStatus(res.oid ? `Committed ${res.oid}` : res.summary);
+              if (gitDiffTarget) {
+                void loadGitDiff(gitDiffTarget.relPath, gitDiffTarget.staged, false);
+              }
+            },
+          )
+        }
+        onSwitchBranch={(branch, create) =>
+          runGitAction(
+            () => gitSwitchBranch(branch, create),
+            async (res) => {
+              await refreshFiles();
+              setStatus(
+                create ? `Created and switched to branch ${res.branch}` : `Switched to ${res.branch}`,
+              );
+              if (gitDiffTarget) {
+                void loadGitDiff(gitDiffTarget.relPath, gitDiffTarget.staged, false);
+              }
+            },
+          )
+        }
+        onPull={() =>
+          void runGitAction(
+            () => gitPull(),
+            async (res) => {
+              await refreshFiles();
+              setStatus(`Pulled · ${res.output}`);
+              if (gitDiffTarget) {
+                void loadGitDiff(gitDiffTarget.relPath, gitDiffTarget.staged, false);
+              }
+            },
+          )
+        }
+        onPush={() =>
+          void runGitAction(
+            () => gitPush(),
+            (res) => {
+              setStatus(`Pushed · ${res.output}`);
+            },
+          )
+        }
+      />
+    ),
+    diff: (
+      <GitDiffPane
+        diff={gitDiff}
+        loading={gitDiffLoading}
+        error={gitDiffError}
+        theme={theme}
+        busy={gitBusy}
+        onStage={(relPath) => void stageFile(relPath, true)}
+        onUnstage={(relPath) => void unstageFile(relPath, true)}
+        onOpenFile={(relPath) => {
+          show("editor");
+          void open(relPath);
+        }}
+        onRefresh={() => {
+          if (gitDiffTarget) void loadGitDiff(gitDiffTarget.relPath, gitDiffTarget.staged, false);
+        }}
       />
     ),
     editor: active ? (
@@ -1671,6 +1966,23 @@ export function App() {
       </main>
       <footer className="anvil-statusbar">
         <span ref={cursor} />
+        {gitStatus?.isRepo && (
+          <button
+            type="button"
+            className="npk-link-btn anvil-git-branch"
+            aria-label="Current Git branch"
+            title={`Git branch: ${branchDisplayName(gitStatus)}${gitStatus.upstream ? ` (${gitStatus.upstream})` : ""} · Click to open Git pane`}
+            onClick={() => {
+              show("git");
+              void refreshGit(true);
+            }}
+          >
+            ⎇ {branchDisplayName(gitStatus)}
+            {gitStatus.ahead > 0 ? ` ↑${gitStatus.ahead}` : ""}
+            {gitStatus.behind > 0 ? ` ↓${gitStatus.behind}` : ""}
+            {gitChanges > 0 ? ` · ${gitChanges}` : ""}
+          </button>
+        )}
         {isNpk && (
           <button
             className={`npk-link-btn anvil-verdict ${counter.worst ? `npk-text-${counter.worst === "error" ? "err" : "warn"}` : ""}`}
